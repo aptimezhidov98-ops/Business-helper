@@ -7,9 +7,8 @@ import type { Unit } from '../../../packages/domain/src/orders.ts';
 import { DirectoryRevisionConflictError } from './directory-store.ts';
 import type { LocalStore } from './local-store.ts';
 import { UNITS } from './order-view.ts';
-import { CATALOG_KIND_LABELS,PRICE_MODE_LABELS,makeClientForm,makeCatalogForm,formFromDirectory,prepareDirectoryCommand,makeDirectoryConflict,resolveDirectoryConflict,previewCatalog,searchClients,filterCatalog,directoryFields,switchCatalogPriceMode,type PriceDrafts,type DirectoryEntry,type DirectoryEdit,type DirectoryCommand,type DirectoryConflict,type ClientForm,type CatalogForm,type CatalogFilter } from './directory-view.ts';
+import { DIRECTORY_CHANNEL,CATALOG_KIND_LABELS,PRICE_MODE_LABELS,makeClientForm,makeCatalogForm,formFromDirectory,prepareDirectoryCommand,makeDirectoryConflict,resolveDirectoryConflict,previewCatalog,searchClients,filterCatalog,directoryFields,switchCatalogPriceMode,type PriceDrafts,type DirectoryEntry,type DirectoryEdit,type DirectoryCommand,type DirectoryConflict,type ClientForm,type CatalogForm,type CatalogFilter } from './directory-view.ts';
 
-const CHANNEL='bh-directory-v4';
 type Kind='client'|'catalog';
 type Props={kind:Kind;profile:ProfileId;parentBusy:boolean;isParentBusy:()=>boolean;store:LocalStore|null;businessId:string;demo:boolean;demoEntries:readonly DirectoryEntry[];onDemoEntry:(entry:DirectoryEntry)=>void;onInteractionState:(dirty:boolean,busy:boolean)=>void};
 const isClient=(entry:DirectoryEntry):entry is Client=>'phone'in entry;
@@ -47,7 +46,7 @@ export function DirectoryPanel({kind,profile,parentBusy,isParentBusy,store,busin
  }
  useEffect(()=>{
   if(demo){setLoading(false);return;}
-  if('BroadcastChannel'in window){const bc=new BroadcastChannel(CHANNEL);channel.current=bc;bc.onmessage=e=>{if(e.data?.businessId===businessId&&e.data?.kind===kind)void refresh();};}
+  if('BroadcastChannel'in window){const bc=new BroadcastChannel(DIRECTORY_CHANNEL);channel.current=bc;bc.onmessage=e=>{if(e.data?.businessId===businessId&&e.data?.kind===kind)void refresh();};}
   void refresh();const focus=()=>void refresh();window.addEventListener('focus',focus);
   return()=>{loadSeq.current++;channel.current?.close();channel.current=null;window.removeEventListener('focus',focus);};
  },[store,businessId,kind,demo]);

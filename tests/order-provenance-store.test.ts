@@ -159,3 +159,57 @@ test('a same-name same-ID same-revision client from a different business cannot 
  await assert.rejects(a.applyLocalOrder({businessId,orderId:local.id,opId:'foreign-edit',expectedRevision:0,action:{type:'set_details',title:'Торт',dueDate:null,notes:'',clientId:foreignSnapshot.clientId,clientSnapshot:foreignSnapshot}}),/бизнес/i);
  assert.deepEqual(await a.readLocalOrder(local.id),local);a.close();
 });
+test('deterministic directory history inconsistency after selection permits explicit detach, but never commits the linked attempt',async()=>{
+ const {OrderSourceConflictError}=await import('../apps/web/src/order-store.ts');
+ const {makeOrderForm,captureOrderCreation,detachCatalogLine}=await import('../apps/web/src/order-view.ts');
+ for(const damaged of ['missing','bad-revision']){
+  const f=new IDBFactory(),{a,customer,snapshot}=await seededSources(f);
+  const form={...makeOrderForm('selected','attempt'),title:'Торт',clientId:customer.clientId,clientSnapshot:customer,lines:[{id:'one',label:'Торт',unit:'piece' as const,quantity:'1',price:'900',cost:'450',catalogSnapshot:snapshot}]};
+  const attempt=captureOrderCreation(form,businessId),raw=await rawOpen(f,4);
+  await new Promise<void>((resolve,reject)=>{
+   const tx=raw.transaction('directory_operations','readwrite'),store=tx.objectStore('directory_operations');
+   if(damaged==='missing')store.delete([businessId,'source-catalog']);
+   else{const request=store.get([businessId,'source-catalog']);request.onsuccess=()=>{store.put({...request.result,revision:-1});};}
+   tx.oncomplete=()=>resolve();tx.onabort=()=>reject(tx.error);
+  });
+  raw.close();
+  await assert.rejects(a.createLocalOrder(attempt.input,attempt.opId),e=>e instanceof OrderSourceConflictError&&e.sourceKind==='catalog'&&e.sourceId==='catalog'&&e.reason==='unavailable');
+  await assertNoOrderWrites(f,a);
+  const detached=captureOrderCreation({...form,opId:'explicit-detach',lines:[detachCatalogLine(form.lines[0])]},businessId);
+  const saved=await a.createLocalOrder(detached.input,detached.opId);
+  assert.equal(Object.hasOwn(saved.lines[0],'catalogSnapshot'),false);assert.equal(saved.lines[0].unitPrice,90000);assert.equal(saved.lines[0].unitCost,45000);assert.deepEqual(saved.clientSnapshot,customer);
+  const check=await rawOpen(f,4);assert.equal((await receiptRows(check)).length,1);check.close();a.close();
+ }
+});
+test('unknown source request failure is not classified as a deterministic selection conflict',async()=>{
+ const {OrderSourceConflictError}=await import('../apps/web/src/order-store.ts');
+ const f=new IDBFactory(),{a,customer,snapshot}=await seededSources(f),input=linkedInput(customer,snapshot),raw=await rawOpen(f,4);
+ const proto=Object.getPrototypeOf(raw.transaction('directory_records').objectStore('directory_records')) as IDBObjectStore,get=proto.get;
+ proto.get=function(this:IDBObjectStore,...args:Parameters<IDBObjectStore['get']>){if(this.name==='directory_records')throw new DOMException('Temporary request failure','UnknownError');return get.apply(this,args);};
+ try{await assert.rejects(a.createLocalOrder(input,'same-id'),e=>e instanceof DOMException&&e.name==='UnknownError'&&!(e instanceof OrderSourceConflictError));}finally{proto.get=get;raw.close();}
+ await assertNoOrderWrites(f,a);assert.equal((await a.createLocalOrder(input,'same-id')).revision,0);a.close();
+});
+test('mixed catalog revisions identify only stale line IDs and allow correcting A without resetting valid B',async()=>{
+ const {OrderSourceConflictError}=await import('../apps/web/src/order-store.ts');
+ const {makeOrderForm,captureOrderCreation,selectCatalogLine}=await import('../apps/web/src/order-view.ts');
+ const f=new IDBFactory(),{a,customer,snapshot}=await seededSources(f);
+ const current=await a.updateLocalCatalogItem({...catalogInput,unitCost:60000,priceRule:{kind:'manual',unitPrice:120000}},0,'catalog-edit');
+ const newest=snapshotCatalogItem(current,businessId);
+ const lineA={id:'A',label:'Торт A',unit:'piece' as const,quantity:'1',price:'900',cost:'450',catalogSnapshot:snapshot};
+ const lineB={id:'B',label:'Торт B',unit:'piece' as const,quantity:'1',price:'88',cost:'55',catalogSnapshot:newest};
+ const form={...makeOrderForm('mixed','attempt'),title:'Два торта',clientId:customer.clientId,clientSnapshot:customer,lines:[lineA,lineB]};
+ const attempt=captureOrderCreation(form,businessId);
+ await assert.rejects(a.createLocalOrder(attempt.input,attempt.opId),e=>{
+  assert.ok(e instanceof OrderSourceConflictError);assert.equal(e.reason,'changed');assert.equal(e.sourceId,'catalog');assert.deepEqual(e.affectedLineIds,['A']);return true;
+ });
+ await assertNoOrderWrites(f,a);
+ const corrected=captureOrderCreation({...form,opId:'correct-A',lines:[selectCatalogLine(lineA,current,businessId),lineB]},businessId);
+ const saved=await a.createLocalOrder(corrected.input,corrected.opId);
+ assert.equal(saved.lines[0].catalogSnapshot?.catalogVersion,1);
+ assert.equal(saved.lines[1].label,'Торт B');assert.equal(saved.lines[1].unitPrice,8800);assert.equal(saved.lines[1].unitCost,5500);assert.deepEqual(saved.lines[1].catalogSnapshot,newest);
+ await a.updateLocalCatalogItem({...catalogInput,unitCost:60000,priceRule:{kind:'manual',unitPrice:120000},active:false},1,'inactive');
+ await assert.rejects(a.createLocalOrder({...attempt.input,id:'inactive-order'},'inactive-attempt'),e=>{
+  assert.ok(e instanceof OrderSourceConflictError);assert.equal(e.reason,'inactive');assert.deepEqual(e.affectedLineIds,['A','B']);return true;
+ });
+ assert.deepEqual(await a.listLocalOrders(),[saved]);a.close();
+});

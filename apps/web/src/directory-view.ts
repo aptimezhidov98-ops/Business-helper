@@ -5,6 +5,7 @@ import type { Unit } from '../../../packages/domain/src/orders.ts';
 import { UNITS } from './order-view.ts';
 import type { ProfileId } from '../../../packages/domain/src/workspace.ts';
 
+export const DIRECTORY_CHANNEL='bh-directory-v4';
 export const CATALOG_KIND_LABELS:Record<CatalogKind,string>={product:'Товар',service:'Услуга',recipe:'Рецепт',kit:'Комплект'};
 export const PRICE_MODE_LABELS:Record<PriceRule['kind'],string>={manual:'Ручная цена',markup:'Себестоимость + наценка',fixed_profit:'Себестоимость + желаемая прибыль'};
 export type ClientForm={kind:'client';id:string;opId:string;name:string;phone:string;contact:string;note:string};

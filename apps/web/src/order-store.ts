@@ -72,9 +72,11 @@ type TxContext={
 };
 export class OrderSourceConflictError extends Error{
  readonly sourceKind:'client'|'catalog';readonly sourceId:string;readonly reason:'missing'|'inactive'|'changed'|'unavailable';
- constructor(sourceKind:'client'|'catalog',sourceId:string,reason:'missing'|'inactive'|'changed'|'unavailable'){
+ readonly affectedLineIds?:readonly string[];
+ constructor(sourceKind:'client'|'catalog',sourceId:string,reason:'missing'|'inactive'|'changed'|'unavailable',affectedLineIds?:readonly string[]){
   const messages={missing:'Выбранная запись справочника больше недоступна.',inactive:'Выбранная позиция каталога неактивна.',changed:'Выбранная запись справочника изменилась. Проверьте и явно выберите актуальный вариант.',unavailable:'Справочник недоступен для проверки новой связи.'};
   super(messages[reason]);this.name='OrderSourceConflictError';this.sourceKind=sourceKind;this.sourceId=sourceId;this.reason=reason;
+  if(affectedLineIds!==undefined)this.affectedLineIds=[...affectedLineIds];
  }
 }
 function sameClientSource(a:ClientSnapshot|undefined,b:ClientSnapshot):boolean{
@@ -87,32 +89,36 @@ function sameCatalogSource(a:CatalogLineSnapshot|undefined,b:CatalogLineSnapshot
 function attestNewSources(ctx:TxContext,previous:Order|null,next:Order,done:()=>void){
  const client=next.clientSnapshot&&!sameClientSource(previous?.clientSnapshot,next.clientSnapshot)?next.clientSnapshot:undefined;
  const previousCatalog=new Map<string,CatalogLineSnapshot|undefined>(previous?.lines.map(line=>[line.id,line.catalogSnapshot])??[]);
- const byCatalog=new Map<string,CatalogLineSnapshot[]>();
+ const byCatalog=new Map<string,{lineId:string;source:CatalogLineSnapshot}[]>();
  for(const line of next.lines){
   const source=line.catalogSnapshot;
   if(!source||sameCatalogSource(previousCatalog.get(line.id),source))continue;
-  const group=byCatalog.get(source.catalogId)??[];group.push(source);byCatalog.set(source.catalogId,group);
+  const group=byCatalog.get(source.catalogId)??[];group.push({lineId:line.id,source});byCatalog.set(source.catalogId,group);
  }
  const catalogs=[...byCatalog.entries()];
  if(!client&&!catalogs.length){done();return;}
- if(!DIRECTORY_STORES.every(name=>ctx.transaction.objectStoreNames.contains(name)))throw new OrderSourceConflictError(client?'client':'catalog',client?.clientId??catalogs[0][0],'unavailable');
+ if(!DIRECTORY_STORES.every(name=>ctx.transaction.objectStoreNames.contains(name))){
+  if(client)throw new OrderSourceConflictError('client',client.clientId,'unavailable');
+  const [catalogId,expected]=catalogs[0];throw new OrderSourceConflictError('catalog',catalogId,'unavailable',expected.map(row=>row.lineId));
+ }
  function checkCatalog(index:number){
   const selected=catalogs[index];if(!selected){done();return;}
-  const [catalogId,expected]=selected;
+  const [catalogId,expected]=selected,lineIds=expected.map(row=>row.lineId);
   readValidatedDirectoryEntry(ctx.transaction,ctx.businessId,'catalog',catalogId,ctx.read,current=>{
-   if(!current)throw new OrderSourceConflictError('catalog',catalogId,'missing');
-   if(!current.active)throw new OrderSourceConflictError('catalog',catalogId,'inactive');
+   if(!current)throw new OrderSourceConflictError('catalog',catalogId,'missing',lineIds);
+   if(!current.active)throw new OrderSourceConflictError('catalog',catalogId,'inactive',lineIds);
    const actual=snapshotCatalogItem(current,ctx.businessId);
-   if(expected.some(source=>!sameCatalogSource(actual,source)))throw new OrderSourceConflictError('catalog',catalogId,'changed');
+   const mismatches=expected.filter(row=>!sameCatalogSource(actual,row.source)).map(row=>row.lineId);
+   if(mismatches.length)throw new OrderSourceConflictError('catalog',catalogId,'changed',mismatches);
    checkCatalog(index+1);
-  });
+  },()=>{throw new OrderSourceConflictError('catalog',catalogId,'unavailable',lineIds);});
  }
  if(client){
   readValidatedDirectoryEntry(ctx.transaction,ctx.businessId,'client',client.clientId,ctx.read,current=>{
    if(!current)throw new OrderSourceConflictError('client',client.clientId,'missing');
    if(!sameClientSource(snapshotClient(current,ctx.businessId),client))throw new OrderSourceConflictError('client',client.clientId,'changed');
    checkCatalog(0);
-  });
+  },()=>{throw new OrderSourceConflictError('client',client.clientId,'unavailable');});
  }else checkCatalog(0);
 }
 export interface LocalOrderStore{

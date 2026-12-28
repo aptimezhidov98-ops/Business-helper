@@ -1,6 +1,9 @@
 import { createOrder,orderSummary,businessSummary,type Order,type OrderAction,type OrderCommand,type OrderInput,type OrderStatus,type Unit } from '../../../packages/domain/src/orders.ts';
 import { parseMoney,parseQuantity,formatMoney } from '../../../packages/domain/src/money.ts';
 
+import { snapshotClient,type Client,type ClientSnapshot } from '../../../packages/domain/src/clients.ts';
+import { snapshotCatalogItem,type CatalogItem,type CatalogLineSnapshot } from '../../../packages/domain/src/catalog.ts';
+
 export const ORDER_STATUSES:readonly {id:OrderStatus;label:string}[]=[
  {id:'draft',label:'Черновики'},{id:'confirmed',label:'Подтверждённые'},{id:'in_progress',label:'В работе'},
  {id:'completed',label:'Выполненные'},{id:'partially_completed',label:'Выполнены частично'},{id:'cancelled',label:'Отменённые'},
@@ -9,9 +12,9 @@ export const STATUS_LABEL:Record<OrderStatus,string>={
  draft:'Черновик',confirmed:'Подтверждён',in_progress:'В работе',completed:'Выполнен',partially_completed:'Выполнен частично',cancelled:'Отменён',
 };
 export const UNITS:Record<Unit,string>={piece:'шт.',kg:'кг',g:'г',liter:'л',meter:'м',hour:'ч',service:'услуга'};
-export type LineForm={id:string;label:string;unit:Unit;quantity:string;price:string;cost:string};
+export type LineForm={id:string;label:string;unit:Unit;quantity:string;price:string;cost:string;catalogSnapshot?:CatalogLineSnapshot|null};
 export type OrderForm={
- id:string;opId:string;createdAt:string|null;title:string;dueDate:string;notes:string;clientId:string|null;lines:LineForm[];
+ id:string;opId:string;createdAt:string|null;title:string;dueDate:string;notes:string;clientId:string|null;clientSnapshot?:ClientSnapshot|null;lines:LineForm[];
 };
 export function makeLineForm(id:string=crypto.randomUUID()):LineForm{return {id,label:'',unit:'piece',quantity:'1',price:'',cost:''};}
 export function makeOrderForm(id:string=crypto.randomUUID(),opId:string=crypto.randomUUID(),createdAt:string|null=new Date().toISOString()):OrderForm{
@@ -25,17 +28,35 @@ function moneyField(value:number|null):string{
  if(value===null)return '';
  return (Math.floor(value/100))+','+String(value%100).padStart(2,'0');
 }
+export function selectOrderClient(form:OrderForm,client:Client,businessId:string):OrderForm{
+ const snapshot=snapshotClient(client,businessId);
+ return {...form,clientId:snapshot.clientId,clientSnapshot:snapshot};
+}
+export function clearOrderClient(form:OrderForm):OrderForm{return {...form,clientId:null,clientSnapshot:null};}
+export function selectCatalogLine(line:LineForm,item:CatalogItem,businessId:string):LineForm{
+ const snapshot=snapshotCatalogItem(item,businessId);
+ return {...line,label:snapshot.name,unit:snapshot.unit,price:moneyField(snapshot.unitPrice),cost:moneyField(snapshot.unitCost),catalogSnapshot:snapshot};
+}
+export function detachCatalogLine(line:LineForm):LineForm{return {...line,catalogSnapshot:null};}
 export function formFromOrder(order:Order,opId:string=crypto.randomUUID()):OrderForm{
- return {id:order.id,opId,createdAt:order.createdAt,title:order.title,dueDate:order.dueDate??'',notes:order.notes,clientId:order.clientId,
- lines:order.lines.map(l=>({id:l.id,label:l.label,unit:l.unit,quantity:formatQuantity(l.quantityMilli),price:moneyField(l.unitPrice),cost:moneyField(l.unitCost)}))};
+ return {id:order.id,opId,createdAt:order.createdAt,title:order.title,dueDate:order.dueDate??'',notes:order.notes,clientId:order.clientId,...(order.clientSnapshot?{clientSnapshot:{...order.clientSnapshot}}:{}),
+ lines:order.lines.map(l=>({id:l.id,label:l.label,unit:l.unit,quantity:formatQuantity(l.quantityMilli),price:moneyField(l.unitPrice),cost:moneyField(l.unitCost),...(l.catalogSnapshot?{catalogSnapshot:{...l.catalogSnapshot}}:{})}))};
 }
 export function toOrderInput(form:OrderForm,businessId:string):OrderInput{
  const input:OrderInput={businessId,id:form.id,clientId:form.clientId,title:form.title.trim()||undefined,
   dueDate:form.dueDate||null,notes:form.notes,createdAt:form.createdAt,lines:form.lines.map(l=>({id:l.id,label:l.label,unit:l.unit,
-   quantityMilli:parseQuantity(l.quantity),unitPrice:l.price.trim()?parseMoney(l.price):null,unitCost:l.cost.trim()?parseMoney(l.cost):null}))};
+   quantityMilli:parseQuantity(l.quantity),unitPrice:l.price.trim()?parseMoney(l.price):null,unitCost:l.cost.trim()?parseMoney(l.cost):null,...(l.catalogSnapshot!==undefined?{catalogSnapshot:l.catalogSnapshot?{...l.catalogSnapshot}:null}:{})})),
+  ...(form.clientSnapshot!==undefined?{clientSnapshot:form.clientSnapshot?{...form.clientSnapshot}:null}:{})};
  createOrder(input);
  return input;
 }
+export function orderEditAction(form:OrderForm,businessId:string,detailsOnly:boolean):OrderAction{
+ const input=toOrderInput(form,businessId),preview=createOrder(input);
+ const details={title:preview.title,dueDate:preview.dueDate,notes:preview.notes,clientId:preview.clientId,...(input.clientSnapshot!==undefined?{clientSnapshot:input.clientSnapshot}:{})};
+ return detailsOnly?{type:'set_details',...details}:{type:'replace_draft',...details,lines:input.lines};
+}
+export type OrderCreationAttempt={readonly input:OrderInput;readonly opId:string};
+export function captureOrderCreation(form:OrderForm,businessId:string):OrderCreationAttempt{return {input:toOrderInput(form,businessId),opId:form.opId};}
 export function createOrderPreview(form:OrderForm,businessId:string){
  try{return orderSummary(createOrder(toOrderInput(form,businessId)));}catch{return null;}
 }
@@ -75,7 +96,22 @@ export function makeEditConflict(previous:Order,actual:Order,proposed:OrderForm)
 export function resolveOrderEdit(conflict:OrderEditConflict,choice:'current'|'proposed',opId:string=crypto.randomUUID()){
  const actual=conflict.actual,base=formFromOrder(actual,opId);
  if(choice==='current')return {form:base,existing:actual,detailsOnly:actual.confirmed};
- const proposed=conflict.proposed;
- return {form:{...base,title:proposed.title,dueDate:proposed.dueDate,notes:proposed.notes,clientId:proposed.clientId,
-   lines:actual.confirmed?base.lines:proposed.lines.map(l=>({...l}))},existing:actual,detailsOnly:actual.confirmed};
+ const proposed=conflict.proposed,{clientSnapshot:_actualClient,...withoutClient}=base;
+ // Choosing a proposed freeform value must not inherit a newly linked source from the current revision.
+ // A legacy ID-only client cannot inherit that source either: explicit selection or clear is then required.
+ const clientSource=proposed.clientSnapshot!==undefined?{clientSnapshot:proposed.clientSnapshot?{...proposed.clientSnapshot}:null}:actual.clientSnapshot?{clientSnapshot:null}:{};
+ const currentLines=new Map(base.lines.map(line=>[line.id,line]));
+ const lines=actual.confirmed?base.lines:proposed.lines.map(line=>({...line,...(line.catalogSnapshot!==undefined?{catalogSnapshot:line.catalogSnapshot?{...line.catalogSnapshot}:null}:currentLines.get(line.id)?.catalogSnapshot?{catalogSnapshot:null}:{})}));
+ return {form:{...withoutClient,title:proposed.title,dueDate:proposed.dueDate,notes:proposed.notes,clientId:proposed.clientId,...clientSource,lines},existing:actual,detailsOnly:actual.confirmed};
+}
+
+/** For recovery UI only: a copied historical source on the same line is not a new selection. */
+export function affectedCatalogLineIds(form:OrderForm,original:Order|null,sourceId:string):string[]{
+ const previous=new Map(original?.lines.map(line=>[line.id,line.catalogSnapshot])??[]);
+ return form.lines.filter(line=>{
+  const source=line.catalogSnapshot;
+  if(!source||source.catalogId!==sourceId)return false;
+  const old=previous.get(line.id);
+  return !old||old.businessId!==source.businessId||old.catalogId!==source.catalogId||old.catalogVersion!==source.catalogVersion||old.name!==source.name||old.unit!==source.unit||old.unitPrice!==source.unitPrice||old.unitCost!==source.unitCost;
+ }).map(line=>line.id);
 }

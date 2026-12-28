@@ -26,7 +26,10 @@ function id(value:unknown):string{
  if(typeof value!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(value))throw new Error('Некорректный идентификатор справочника.');
  return value;
 }
-function integrity():Error{return new Error('Запись справочника и журнал операций не согласованы. Данные не изменены.');}
+export class DirectoryIntegrityError extends Error{
+ constructor(){super('Запись справочника и журнал операций не согласованы. Данные не изменены.');this.name='DirectoryIntegrityError';}
+}
+function integrity():DirectoryIntegrityError{return new DirectoryIntegrityError();}
 const operationKey=(businessId:string,opId:string)=>businessId+':'+opId;
 function sameShape(value:unknown,canonical:unknown):boolean{
  if(!obj(canonical))return value===canonical;
@@ -83,7 +86,8 @@ function validateEnvelope<K extends Kind>(kind:K,businessId:string,entityId:stri
  const history=new Map<number,Receipt>(),ids=new Set<string>();
  for(const row of receipts){
   if(!exact(row,['businessId','kind','entityId','opId','revision','fingerprint'])||row.businessId!==businessId||row.kind!==kind||row.entityId!==entityId||typeof row.opId!=='string'||typeof row.revision!=='number'||typeof row.fingerprint!=='string')throw integrity();
-  const revision=nonNegativeInteger(row.revision,'Версия'),opId=id(row.opId);
+  let revision:number,opId:string;
+  try{revision=nonNegativeInteger(row.revision,'Версия');opId=id(row.opId);}catch{throw integrity();}
   if(revision>entry.revision||history.has(revision)||ids.has(opId))throw integrity();
   const historical=decodeFingerprint(kind,row.fingerprint);
   if(historical.businessId!==businessId||historical.id!==entityId||historical.revision!==revision)throw integrity();
@@ -136,17 +140,25 @@ type TxContext={
  read:<T>(request:IDBRequest<T>,success:(value:T)=>void)=>void;
 };
 type Loaded<K extends Kind>={envelope:Envelope;entry:EntryByKind[K]};
- function readEnvelope<K extends Kind>(ctx:TxContext,kind:K,entityId:string,then:(loaded:Loaded<K>|null)=>void){
-  const key=[ctx.businessId,kind,entityId];
-  ctx.read(ctx.records.get(key),raw=>ctx.read(ctx.operations.index(ENTITY).getAll(key),receipts=>{
-   if(raw===undefined){if(receipts.length)throw integrity();then(null);return;}
-   then(validateEnvelope(kind,ctx.businessId,entityId,raw,receipts));
-  }));
- }
- /** Read through the caller's active transaction, with the same canonical record/receipt checks. */
-export function readValidatedDirectoryEntry<K extends Kind>(tx:IDBTransaction,businessId:string,kind:K,entityId:string,read:TxContext['read'],then:(entry:EntryByKind[K]|null)=>void){
- readEnvelope({businessId,records:tx.objectStore(RECORDS),operations:tx.objectStore(OPERATIONS),read},kind,id(entityId),loaded=>then(loaded?.entry??null));
+ function readEnvelope<K extends Kind>(ctx:TxContext,kind:K,entityId:string,then:(loaded:Loaded<K>|null)=>void,onIntegrityError?:(error:DirectoryIntegrityError)=>never){
+ const key=[ctx.businessId,kind,entityId];
+ ctx.read(ctx.records.get(key),raw=>ctx.read(ctx.operations.index(ENTITY).getAll(key),receipts=>{
+  let loaded:Loaded<K>|null;
+  try{
+   if(raw===undefined){if(receipts.length)throw integrity();loaded=null;}
+   else loaded=validateEnvelope(kind,ctx.businessId,entityId,raw,receipts);
+  }catch(error){
+   if(error instanceof DirectoryIntegrityError&&onIntegrityError)return onIntegrityError(error);
+   throw error;
+  }
+  then(loaded);
+ }));
 }
+/** Read through the caller's active transaction, with the same canonical record/receipt checks. */
+export function readValidatedDirectoryEntry<K extends Kind>(tx:IDBTransaction,businessId:string,kind:K,entityId:string,read:TxContext['read'],then:(entry:EntryByKind[K]|null)=>void,onIntegrityError?:(error:DirectoryIntegrityError)=>never){
+ readEnvelope({businessId,records:tx.objectStore(RECORDS),operations:tx.objectStore(OPERATIONS),read},kind,id(entityId),loaded=>then(loaded?.entry??null),onIntegrityError);
+}
+
 export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=>string,isClosed:()=>boolean):LocalDirectoryStore{
  function run<T>(write:boolean,work:(ctx:TxContext,finish:(value:T)=>void)=>void):Promise<T>{
   return new Promise((resolve,reject)=>{
