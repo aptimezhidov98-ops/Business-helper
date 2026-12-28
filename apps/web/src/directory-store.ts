@@ -8,6 +8,12 @@ type Kind='client'|'catalog';
 type EntryByKind={client:Client;catalog:CatalogItem};
 type InputByKind={client:ClientInput;catalog:CatalogInput};
 type Entry=EntryByKind[Kind];
+export class DirectoryRevisionConflictError extends Error{
+ readonly current:Client|CatalogItem|null;
+ constructor(current:Client|CatalogItem|null){
+  super('Версия записи изменилась. Проверьте текущие данные.');this.name='DirectoryRevisionConflictError';this.current=current;
+ }
+}
 type Envelope={businessId:string;kind:Kind;entityId:string;operationKeys:readonly string[];record:Entry};
 type Receipt={businessId:string;kind:Kind;entityId:string;opId:string;revision:number;fingerprint:string};
 const CLIENT_FIELDS=['businessId','id','name','phone','contact','note'];
@@ -174,7 +180,7 @@ export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=
      if(allocated!==undefined)throw integrity();
      readEnvelope(ctx,kind,entityId,loaded=>{
       if(expected===null&&loaded!==null)throw new Error('Запись с таким идентификатором уже существует.');
-      if(expected!==null&&(!loaded||loaded.entry.revision!==expected))throw new Error('Версия записи изменилась. Проверьте текущие данные.');
+      if(expected!==null&&(!loaded||loaded.entry.revision!==expected))throw new DirectoryRevisionConflictError(loaded?.entry??null);
       const envelope:Envelope={businessId,kind,entityId,operationKeys:[...(loaded?.envelope.operationKeys??[]),key],record:next};
       if(expected===null)ctx.records.add(envelope);else ctx.records.put(envelope);
       ctx.operations.add(receipt);finish(next);

@@ -5,6 +5,8 @@ import {
   type CardSize, type ModuleId, type PageId, type ProfileId, type ThemeId, type WorkspaceState,
 } from '../../../packages/domain/src/workspace.ts';
 import { OrdersPanel, ORDER_CHANNEL } from './OrdersPanel.tsx';
+import { DirectoryPanel } from './DirectoryPanel.tsx';
+import type { DirectoryEntry } from './directory-view.ts';
 import { orderDashboard } from './order-view.ts';
 import { formatMoney } from '../../../packages/domain/src/money.ts';
 import type { Order } from '../../../packages/domain/src/orders.ts';
@@ -29,6 +31,7 @@ export function App() {
   const busyRef = useRef(false);
   const [record, setRecord] = useState<StateRecord>({ revision: 0, state: initialState() });
   const [demo, setDemo] = useState<WorkspaceState | null>(null);
+  const [demoDirectory,setDemoDirectory]=useState<DirectoryEntry[]>([]);
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
@@ -154,21 +157,32 @@ export function App() {
     return()=>{bc?.close();orderRefreshSeq.current++;window.removeEventListener('focus',focus);};
   },[ready,record.state.workspace?.id,demo,page]);
   function canLeaveOrders(){
-    if(page!=='orders')return true;
-    if(orderInteraction.current.busy){setErr('Дождитесь сохранения заказа.');return false;}
-    return !orderInteraction.current.dirty||window.confirm('В заказах есть несохранённые данные. Уйти без сохранения?');
+    if(page!=='orders'&&page!=='clients'&&page!=='catalog')return true;
+    if(orderInteraction.current.busy){setErr(page==='orders'?'Дождитесь сохранения заказа.':'Сначала завершите или проверьте сохранение записи.');return false;}
+    return !orderInteraction.current.dirty||window.confirm(page==='orders'?'В заказах есть несохранённые данные. Уйти без сохранения?':'В справочнике есть несохранённые данные. Уйти без сохранения?');
   }
   function navigate(target: PageId) {
     if(target!==page&&!canLeaveOrders())return;
     setAllNav(false);
-    void commit(s => selectPage(s, target)).then(ok=>{if(ok&&!demo)setWindowPage(target);});
+    void commit(s => selectPage(s, target)).then(ok=>{
+      if(!ok||demo)return;
+      if(target!==page&&(page==='clients'||page==='catalog')&&orderInteraction.current.busy){setErr('Сначала завершите сохранение записи.');return;}
+      setWindowPage(target);
+    });
+  }
+  function saveDemoDirectory(entry:DirectoryEntry){
+    if(!demo||entry.businessId!==demo.workspace?.id)throw new Error('Запись не относится к демо-бизнесу.');
+    setDemoDirectory(current=>{
+      const same=(row:DirectoryEntry)=>row.id===entry.id&&('phone'in row)===('phone'in entry);
+      return current.some(same)?current.map(row=>same(row)?entry:row):[...current,entry];
+    });
   }
   function enterDemo() {
-    setErr(''); setAllNav(false); setDemo(createDemoState(record.state.theme));
+    setErr(''); setAllNav(false); setDemoDirectory([]); setDemo(createDemoState(record.state.theme));
   }
   function leaveDemo() {
     if(!canLeaveOrders())return;
-    setErr(''); setDemo(null); setAllNav(false);
+    setErr(''); setDemoDirectory([]); setDemo(null); setAllNav(false);
   }
   async function download() {
     try {
@@ -253,7 +267,7 @@ export function App() {
     </aside>
     <main className="content">
       <header className="top"><div><p className="eyebrow">{demo?'Пример':PROFILES[w.profile].tag}</p><strong>{w.name}</strong></div><div className="top-actions">{demo ? <button className="btn secondary" onClick={leaveDemo}>{record.state.workspace?'Вернуться к бизнесу':'Вернуться к созданию бизнеса'}</button>:<span className="status" role="status">{status}</span>}</div></header>
-      {demo && <div className="notice"><strong>Демонстрационный режим</strong><p>Изменения не затрагивают реальный бизнес.</p><button className="btn secondary" onClick={()=>setDemo(createDemoState(record.state.theme))}>Сбросить демо</button></div>}
+      {demo && <div className="notice"><strong>Демонстрационный режим</strong><p>Изменения не затрагивают реальный бизнес.</p><button className="btn secondary" onClick={()=>{if(canLeaveOrders()){setDemoDirectory([]);setDemo(createDemoState(record.state.theme));}}}>Сбросить демо</button></div>}
       {notice}
       {page==='home' ? <>
         <div className="heading"><div><p className="eyebrow">Ваш бизнес</p><h1>{view.theme==='desk'?'Рабочий стол':THEMES[view.theme]}</h1><p className="muted">{PROFILES[w.profile].description}</p></div><button className="btn secondary" onClick={()=>navigate('settings')}>Настроить главную</button></div>
@@ -266,7 +280,7 @@ export function App() {
           </section>)}
         </div>
         {!overview.widgets.length && <section className="card"><h2>Показатели скрыты</h2><button className="btn" onClick={()=>navigate('settings')}>Настроить карточки</button></section>}
-      </> : page==='orders' ? <OrdersPanel key={(demo?'demo':'local')+':'+w.id} store={demo?null:repository.current} businessId={w.id} demo={!!demo} onChanged={()=>void refreshOrders()} onInteractionState={(dirty,busy)=>{orderInteraction.current={dirty,busy};}}/> : page==='settings' ? <><div className="heading"><div><h1>Настройки</h1><p className="muted">Данные, оформление и разделы</p></div></div>
+      </> : page==='orders' ? <OrdersPanel key={(demo?'demo':'local')+':'+w.id} store={demo?null:repository.current} businessId={w.id} demo={!!demo} onChanged={()=>void refreshOrders()} onInteractionState={(dirty,busy)=>{orderInteraction.current={dirty,busy};}}/> : (page==='clients'||page==='catalog') ? <DirectoryPanel key={(demo?'demo':'local')+':'+w.id+':'+page} kind={page==='clients'?'client':'catalog'} profile={w.profile} parentBusy={busy} isParentBusy={()=>busyRef.current} store={demo?null:repository.current} businessId={w.id} demo={!!demo} demoEntries={demoDirectory} onDemoEntry={saveDemoDirectory} onInteractionState={(dirty,busy)=>{orderInteraction.current={dirty,busy};}}/> : page==='settings' ? <><div className="heading"><div><h1>Настройки</h1><p className="muted">Данные, оформление и разделы</p></div></div>
         <div className="grid settings-grid">
         <section className="card"><h2>Сфера бизнеса</h2><label className="form">Профиль<select disabled={busy} value={w.profile} onChange={e=>{const profile=e.target.value as ProfileId;void commit(s=>setProfile(s,profile));}}>{profiles.map(([id,p])=><option key={id} value={id}>{p.name}</option>)}</select></label><p className="muted">Профиль меняет меню, но сохраняет рабочие данные.</p></section>
         <section className="card"><h2>Оформление</h2>{themePicker}</section>

@@ -1,0 +1,92 @@
+import { createClient,phoneSuggestionKey,type Client,type ClientInput } from '../../../packages/domain/src/clients.ts';
+import { createCatalogItem,type CatalogItem,type CatalogInput,type CatalogKind,type PriceRule } from '../../../packages/domain/src/catalog.ts';
+import { formatMoney,nonNegativeInteger,parseMoney,positiveInteger } from '../../../packages/domain/src/money.ts';
+import type { Unit } from '../../../packages/domain/src/orders.ts';
+import { UNITS } from './order-view.ts';
+import type { ProfileId } from '../../../packages/domain/src/workspace.ts';
+
+export const CATALOG_KIND_LABELS:Record<CatalogKind,string>={product:'Товар',service:'Услуга',recipe:'Рецепт',kit:'Комплект'};
+export const PRICE_MODE_LABELS:Record<PriceRule['kind'],string>={manual:'Ручная цена',markup:'Себестоимость + наценка',fixed_profit:'Себестоимость + желаемая прибыль'};
+export type ClientForm={kind:'client';id:string;opId:string;name:string;phone:string;contact:string;note:string};
+export type CatalogForm={kind:'catalog';id:string;opId:string;name:string;itemKind:CatalogKind;unit:Unit;active:boolean;cost:string;priceMode:PriceRule['kind'];priceValue:string};
+export type DirectoryForm=ClientForm|CatalogForm;
+export type DirectoryEntry=Client|CatalogItem;
+export type DirectoryEdit={form:DirectoryForm;original:DirectoryEntry|null};
+export type DirectoryCommand=
+ | {readonly kind:'client';readonly input:Required<ClientInput>;readonly expectedRevision:number|null;readonly opId:string}
+ | {readonly kind:'catalog';readonly input:Required<CatalogInput>;readonly expectedRevision:number|null;readonly opId:string};
+export type DirectoryConflict={original:DirectoryEntry;current:DirectoryEntry;proposed:DirectoryEntry};
+export type CatalogFilter='active'|'inactive'|'all';
+export function makeClientForm(id:string=crypto.randomUUID(),opId:string=crypto.randomUUID()):ClientForm{return {kind:'client',id,opId,name:'',phone:'',contact:'',note:''};}
+export function makeCatalogForm(id:string=crypto.randomUUID(),opId:string=crypto.randomUUID(),profile?:ProfileId):CatalogForm{
+ const service=profile==='services'||profile==='salon';
+ return {kind:'catalog',id,opId,name:'',itemKind:service?'service':'product',unit:service?'service':'piece',active:true,cost:'',priceMode:'manual',priceValue:''};
+}
+export type PriceDrafts=Partial<Record<PriceRule['kind'],string>>;
+export function switchCatalogPriceMode(form:CatalogForm,mode:PriceRule['kind'],drafts:PriceDrafts){
+ const next={...drafts,[form.priceMode]:form.priceValue};
+ return {form:{...form,priceMode:mode,priceValue:next[mode]??''},drafts:next};
+}
+const moneyField=(value:number|null)=>value===null?'':formatMoney(value).replace(' ₽','');
+export function formFromDirectory(entry:DirectoryEntry,opId:string=crypto.randomUUID()):DirectoryForm{
+ if('phone'in entry)return {kind:'client',id:entry.id,opId,name:entry.name,phone:entry.phone??'',contact:entry.contact??'',note:entry.note??''};
+ const rule=entry.priceRule;
+ const priceValue=moneyField(rule.kind==='manual'?rule.unitPrice:rule.kind==='markup'?rule.basisPoints:rule.profit);
+ return {kind:'catalog',id:entry.id,opId,name:entry.name,itemKind:entry.kind,unit:entry.unit,active:entry.active,cost:moneyField(entry.unitCost),priceMode:rule.kind,priceValue};
+}
+export function toClientInput(form:ClientForm,businessId:string):Required<ClientInput>{
+ const client=createClient({businessId,id:form.id,name:form.name,phone:form.phone,contact:form.contact,note:form.note});
+ return {businessId:client.businessId,id:client.id,name:client.name,phone:client.phone,contact:client.contact,note:client.note};
+}
+export function parseMarkupPercent(value:string):number{return parseMoney(value.trim().replace(/\s*%$/,''));}
+function priceRule(form:CatalogForm):PriceRule{
+ switch(form.priceMode){
+  case 'manual':return {kind:'manual',unitPrice:form.priceValue.trim()?parseMoney(form.priceValue):null};
+  case 'markup':return {kind:'markup',basisPoints:parseMarkupPercent(form.priceValue)};
+  case 'fixed_profit':return {kind:'fixed_profit',profit:parseMoney(form.priceValue)};
+ }
+}
+export function toCatalogInput(form:CatalogForm,businessId:string):Required<CatalogInput>{
+ const entry=createCatalogItem({businessId,id:form.id,name:form.name,kind:form.itemKind,unit:form.unit,active:form.active,unitCost:form.cost.trim()?parseMoney(form.cost):null,priceRule:priceRule(form)});
+ return {businessId:entry.businessId,id:entry.id,name:entry.name,kind:entry.kind,unit:entry.unit,active:entry.active,unitCost:entry.unitCost,priceRule:entry.priceRule};
+}
+export function previewCatalog(form:CatalogForm,businessId:string):CatalogItem|null{
+ try{return createCatalogItem(toCatalogInput(form,businessId));}catch{return null;}
+}
+const folded=(text:string)=>text.toLocaleLowerCase('ru-RU');
+function byName(a:DirectoryEntry,b:DirectoryEntry){return a.name.localeCompare(b.name,'ru-RU')||a.id.localeCompare(b.id);}
+export function searchClients(rows:readonly Client[],query:string):Client[]{
+ const term=folded(query.trim()),key=phoneSuggestionKey(query),digits=query.trim().replace(/[ +\u00a0\u202f()-]/g,'');
+ return rows.filter(row=>{
+  if(!term||[row.name,row.phone??'',row.contact??''].some(text=>folded(text).includes(term)))return true;
+  const phone=phoneSuggestionKey(row.phone);
+  return phone!==null&&(key!==null?phone===key:/^[0-9]+$/.test(digits)&&phone.includes(digits));
+ }).sort(byName);
+}
+export function filterCatalog(rows:readonly CatalogItem[],filter:CatalogFilter,query:string):CatalogItem[]{
+ const term=folded(query.trim());
+ return rows.filter(row=>(filter==='all'||row.active===(filter==='active'))&&(!term||folded(row.name).includes(term))).sort(byName);
+}
+export function directoryFields(entry:DirectoryEntry):{label:string;value:string}[]{
+ const field=(label:string,value:string|null)=>({label,value:value??'Не указано'});
+ if('phone'in entry)return [field('Имя',entry.name),field('Телефон',entry.phone),field('Другой контакт',entry.contact),field('Заметка',entry.note)];
+ const rule=entry.priceRule,mode=rule.kind==='markup'?PRICE_MODE_LABELS.markup+' · '+moneyField(rule.basisPoints)+' %':rule.kind==='fixed_profit'?PRICE_MODE_LABELS.fixed_profit+' · '+formatMoney(rule.profit):PRICE_MODE_LABELS.manual;
+ return [field('Название',entry.name),field('Вид',CATALOG_KIND_LABELS[entry.kind]),field('Единица',UNITS[entry.unit]),field('Доступность',entry.active?'Активна':'Неактивна'),field('Себестоимость за единицу',entry.unitCost===null?'Неизвестна':formatMoney(entry.unitCost)),field('Способ расчёта',mode),field('Цена за единицу',entry.unitPrice===null?'Уточняется':formatMoney(entry.unitPrice))];
+}
+const entryKind=(entry:DirectoryEntry)=>'phone'in entry?'client':'catalog';
+export function prepareDirectoryCommand(editing:DirectoryEdit,businessId:string):DirectoryCommand{
+ const {form,original}=editing;
+ if(original&&(entryKind(original)!==form.kind||original.id!==form.id||original.businessId!==businessId))throw new Error('Запись относится к другому бизнесу или справочнику.');
+ const expectedRevision=original?nonNegativeInteger(original.revision,'Версия'):null;
+ if(expectedRevision!==null)positiveInteger(expectedRevision+1,'Версия');
+ if(form.kind==='client')return {kind:form.kind,input:toClientInput(form,businessId),opId:form.opId,expectedRevision};
+ return {kind:form.kind,input:toCatalogInput(form,businessId),opId:form.opId,expectedRevision};
+}
+export function makeDirectoryConflict(original:DirectoryEntry,current:DirectoryEntry|null,command:DirectoryCommand):DirectoryConflict{
+ if(!current||entryKind(original)!==command.kind||entryKind(current)!==command.kind||current.id!==original.id||current.businessId!==original.businessId||command.input.id!==original.id||command.input.businessId!==original.businessId||command.expectedRevision!==original.revision||current.revision<=original.revision)throw new Error('Не удалось подтвердить актуальную версию записи.');
+ const proposed=command.kind==='client'?createClient(command.input):createCatalogItem(command.input);
+ return {original,current,proposed:{...proposed,revision:positiveInteger(original.revision+1,'Версия')}};
+}
+export function resolveDirectoryConflict(conflict:DirectoryConflict,choice:'current'|'proposed',opId:string=crypto.randomUUID()):DirectoryEdit{
+ return {original:conflict.current,form:formFromDirectory(choice==='current'?conflict.current:conflict.proposed,opId)};
+}

@@ -154,3 +154,12 @@ test('all directory operations reject an absent workspace without allocating rec
  assert.deepEqual(await a.listLocalClients(),[]);assert.deepEqual(await a.listLocalCatalogItems(),[]);
  assert.equal((await a.createLocalClient(client(),'new-client')).revision,0);a.close();
 });
+test('stale full edit returns a typed deterministic conflict with exact canonical current record',async()=>{
+ const {DirectoryRevisionConflictError}=await import('../apps/web/src/directory-store.ts');
+ const f=new IDBFactory(),a=await seeded(f);await a.createLocalClient(client(),'new');
+ const current=await a.updateLocalClient({...client(),note:'Актуальная заметка'},0,'first');
+ await assert.rejects(a.updateLocalClient({...client(),name:'Устаревший вариант'},0,'stale'),error=>{
+  assert.ok(error instanceof DirectoryRevisionConflictError);assert.deepEqual(error.current,current);return true;
+ });
+ assert.deepEqual(await a.readLocalClient('one'),current);a.close();
+});
