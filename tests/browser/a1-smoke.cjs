@@ -24,6 +24,17 @@ const { readFile } = require('node:fs/promises');
         await page.evaluate(() => { document.documentElement.style.fontSize = '200%'; });
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, theme + ' 200% ' + width);
         await page.evaluate(() => { document.documentElement.style.fontSize = ''; });
+        await page.getByRole('navigation',{name:'Меню телефона'}).getByRole('button',{name:'Главная',exact:true}).click();
+        await page.getByRole('heading',{name:theme,exact:true}).waitFor();
+        const widgetIds=await page.locator('[data-widget]').evaluateAll(nodes=>nodes.map(node=>node.getAttribute('data-widget')));
+        assert.equal(widgetIds.length,new Set(widgetIds).size);
+        assert.equal(await page.locator('[data-widget] button').count(),0);
+        assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true,theme+' overview '+width);
+        await page.evaluate(()=>{document.documentElement.style.fontSize='200%';});
+        assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true,theme+' overview 200% '+width);
+        await page.evaluate(()=>{document.documentElement.style.fontSize='';});
+        await page.getByRole('button',{name:'Настроить главную',exact:true}).click();
+
       }
     }
     const downloadPromise=page.waitForEvent('download');

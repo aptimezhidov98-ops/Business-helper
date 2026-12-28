@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
-  createDemoState, createWorkspace, getCards, initialState, MODULES, moveCard, navItems, PROFILES, resetCards,
+  createDemoState, createWorkspace, initialState, MODULES, moveCard, navItems, PROFILES, resetCards,
   selectPage, setCard, setModuleEnabled, setProfile, setTheme, THEMES,
   type CardSize, type ModuleId, type PageId, type ProfileId, type ThemeId, type WorkspaceState,
 } from '../../../packages/domain/src/workspace.ts';
+import { dashboardOverview, dashboardTitle } from '../../../packages/domain/src/dashboard.ts';
 import { openLocalStore, validateBackup, DraftConflictError, type LocalBackup, type LocalStore, type StateRecord, type SetupDraft } from './local-store.ts';
 
 const pageName = (page: PageId) => page === 'home' ? 'Главная' : page === 'settings' ? 'Настройки' : MODULES[page];
@@ -203,10 +204,8 @@ export function App() {
   const pages = navItems(view);
   const navButton = (target: PageId) => <button type="button" key={target} disabled={busy} className={'nav '+(target===page?'active':'')} aria-current={target===page?'page':undefined} onClick={()=>navigate(target)}><span aria-hidden="true">{icons[target]}</span><span>{pageName(target)}</span></button>;
   const mobilePages = [...new Set<PageId>(['home',...PROFILES[w.profile].primary.filter(m=>w.modules.includes(m)).slice(0,3)])];
-  const cards = getCards(view);
+  const overview = dashboardOverview(view);
   const rawCards = w.cards;
-  const featured: ModuleId | null = view.theme==='calendar'?'calendar':view.theme==='finance'?'finance':null;
-  const featuredVisible=featured!==null&&cards.some(c=>c.module===featured&&c.visible);
 
   return <div className="layout">
     <aside className="sidebar"><div className="brand"><span className="mark">БХ</span><span>Бизнес-хелпер<small>Рабочее пространство</small></span></div>
@@ -219,16 +218,21 @@ export function App() {
       {notice}
       {page==='home' ? <>
         <div className="heading"><div><p className="eyebrow">Ваш бизнес</p><h1>{view.theme==='desk'?'Рабочий стол':THEMES[view.theme]}</h1><p className="muted">{PROFILES[w.profile].description}</p></div><button className="btn secondary" onClick={()=>navigate('settings')}>Настроить главную</button></div>
-        <div className="notice"><strong>Рабочее пространство создано</strong><p>Настройте разделы под себя. Заказы, суммы и другие рабочие данные пока не реализованы в этой версии.</p></div>
-        {featuredVisible&&featured&&<section className={'feature '+view.theme}><div><p className="eyebrow">{view.theme==='calendar'?'Расписание прежде всего':'Управленческий учёт'}</p><h2>{view.theme==='calendar'?'Календарь и сроки':'Движение денег'}</h2><p>{view.theme==='calendar'?'Рабочие записи появятся после подключения календаря.':'Суммы появятся после подключения учёта, сейчас данных нет.'}</p></div><button className="btn secondary" onClick={()=>navigate(featured)}>{view.theme==='calendar'?'Открыть календарь':'Открыть финансы'}</button></section>}
-        <div className={'grid card-grid layout-'+view.theme}>{cards.filter(c=>c.visible).map(c=><section key={c.module} className={'card module '+c.size}><span className="module-icon" aria-hidden="true">{icons[c.module]}</span><h2>{MODULES[c.module]}</h2><p className="muted">{descriptions[c.module]}</p><button className="btn secondary" onClick={()=>navigate(c.module)} disabled={busy} aria-label={'Открыть: '+MODULES[c.module]}>Открыть раздел</button></section>)}</div>
-        {!cards.some(c=>c.visible) && <section className="card"><h2>Карточки скрыты</h2><button className="btn" onClick={()=>navigate('settings')}>Настроить карточки</button></section>}
+        <section className="overview-intro"><div><p className="eyebrow">Сводка бизнеса</p><h2>{new Date().toLocaleDateString('ru-RU',{weekday:'long',day:'numeric',month:'long'})}</h2><p className="muted">Рабочие показатели появятся после подключения модулей. Сейчас можно настроить рабочее пространство.</p></div><span className="status">Локальная версия</span></section>
+        <div className={'grid card-grid layout-'+view.theme} aria-label="Сводка показателей">
+          {overview.widgets.map(widget=><section key={widget.module} className={'card overview-card '+widget.size+(widget.featured?' featured':'')} data-widget={widget.module}>
+            <div className="overview-heading"><span className="overview-icon" aria-hidden="true">{icons[widget.module]}</span><h2>{widget.title}</h2></div>
+            <div className="overview-value"><span aria-hidden="true">—</span><span className="muted">{widget.status}</span></div>
+            <p className="muted">{widget.detail}</p>
+          </section>)}
+        </div>
+        {!overview.widgets.length && <section className="card"><h2>Показатели скрыты</h2><button className="btn" onClick={()=>navigate('settings')}>Настроить карточки</button></section>}
       </> : page==='settings' ? <><div className="heading"><div><h1>Настройки</h1><p className="muted">Данные, оформление и разделы</p></div></div>
         <div className="grid settings-grid">
         <section className="card"><h2>Сфера бизнеса</h2><label className="form">Профиль<select disabled={busy} value={w.profile} onChange={e=>{const profile=e.target.value as ProfileId;void commit(s=>setProfile(s,profile));}}>{profiles.map(([id,p])=><option key={id} value={id}>{p.name}</option>)}</select></label><p className="muted">Профиль меняет меню, но сохраняет рабочие данные.</p></section>
         <section className="card"><h2>Оформление</h2>{themePicker}</section>
         <section className="card"><h2>Разделы</h2>{modules.map(([id,label])=><label key={id} className="check"><input type="checkbox" checked={w.modules.includes(id)} disabled={busy} onChange={e=>{const checked=e.target.checked; void commit(s=>setModuleEnabled(s,id,checked));}}/>{label}</label>)}</section>
-        <section className="card"><h2>Карточки главной</h2>{rawCards.map((c,index)=><div className="card-config" key={c.module}><label className="check"><input type="checkbox" checked={c.visible} disabled={busy||!w.modules.includes(c.module)} onChange={e=>{const visible=e.target.checked;void commit(s=>setCard(s,c.module,{visible}));}}/>{MODULES[c.module]}</label><div className="card-controls"><label>Размер<select aria-label={'Размер: '+MODULES[c.module]} value={c.size} disabled={busy} onChange={e=>{const size=e.target.value as CardSize;void commit(s=>setCard(s,c.module,{size}));}}><option value="normal">Обычный</option><option value="wide">Широкий</option></select></label><button className="btn secondary" aria-label={'Выше: '+MODULES[c.module]} disabled={busy||index===0} onClick={()=>void commit(s=>moveCard(s,c.module,index-1))}>↑</button><button className="btn secondary" aria-label={'Ниже: '+MODULES[c.module]} disabled={busy||index===rawCards.length-1} onClick={()=>void commit(s=>moveCard(s,c.module,index+1))}>↓</button></div></div>)}<button className="btn secondary" disabled={busy} onClick={()=>void commit(resetCards)}>Вернуть исходный вид</button></section>
+        <section className="card"><h2>Карточки главной</h2>{rawCards.map((c,index)=><div className="card-config" key={c.module}><label className="check"><input type="checkbox" checked={c.visible} disabled={busy||!w.modules.includes(c.module)} onChange={e=>{const visible=e.target.checked;void commit(s=>setCard(s,c.module,{visible}));}}/>{dashboardTitle(c.module)}</label><div className="card-controls"><label>Размер<select aria-label={'Размер: '+dashboardTitle(c.module)} value={c.size} disabled={busy} onChange={e=>{const size=e.target.value as CardSize;void commit(s=>setCard(s,c.module,{size}));}}><option value="normal">Обычный</option><option value="wide">Широкий</option></select></label><button className="btn secondary" aria-label={'Выше: '+dashboardTitle(c.module)} disabled={busy||index===0} onClick={()=>void commit(s=>moveCard(s,c.module,index-1))}>↑</button><button className="btn secondary" aria-label={'Ниже: '+dashboardTitle(c.module)} disabled={busy||index===rawCards.length-1} onClick={()=>void commit(s=>moveCard(s,c.module,index+1))}>↓</button></div></div>)}<button className="btn secondary" disabled={busy} onClick={()=>void commit(resetCards)}>Вернуть исходный вид</button></section>
         <section className="card"><h2>Копия настроек</h2><p className="muted">Локальная копия профиля и оформления. Рабочие заказы появятся на следующем этапе.</p><div className="actions"><button className="btn secondary" disabled={busy||!!demo} onClick={()=>void download()}>Скачать копию</button><button className="btn secondary" disabled={busy||!!demo} onClick={()=>importInput.current?.click()}>Восстановить</button></div>{restoreInput}</section>
         {!demo && <section className="card"><h2>Пример</h2><button className="btn secondary" onClick={enterDemo}>Открыть демо</button></section>}
         </div></> : <><div className="heading"><div><h1>{pageName(page)}</h1><p className="muted">{descriptions[page]}</p></div></div><section className="card"><h2>Раздел пока не подключён</h2><p className="muted">На данном этапе готовится локальное рабочее пространство. Здесь появятся рабочие функции на следующем этапе.</p><button className="btn secondary" onClick={()=>navigate('home')}>На главную</button></section></>}
