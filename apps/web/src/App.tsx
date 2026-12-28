@@ -1,0 +1,245 @@
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import {
+  createDemoState, createWorkspace, initialState, MODULES, moveCard, navItems, PROFILES, resetCards,
+  selectPage, setCard, setModuleEnabled, setProfile, setTheme, THEMES,
+  type CardSize, type ModuleId, type PageId, type ProfileId, type ThemeId, type WorkspaceState,
+} from '../../../packages/domain/src/workspace.ts';
+import { dashboardOverview, dashboardTitle } from '../../../packages/domain/src/dashboard.ts';
+import { openLocalStore, validateBackup, DraftConflictError, type LocalBackup, type LocalStore, type StateRecord, type SetupDraft } from './local-store.ts';
+
+const pageName = (page: PageId) => page === 'home' ? 'Главная' : page === 'settings' ? 'Настройки' : MODULES[page];
+const message = (error: unknown) => error instanceof Error ? error.message : 'Не удалось сохранить данные.';
+const themes = Object.entries(THEMES) as [ThemeId, string][];
+const profiles = Object.entries(PROFILES) as [ProfileId, (typeof PROFILES)[ProfileId]][];
+const modules = Object.entries(MODULES) as [ModuleId, string][];
+const icons: Record<PageId, string> = { home:'⌂',orders:'▤',clients:'♙',catalog:'▦',calculator:'≈',stock:'▣',finance:'₽',calendar:'▧',documents:'▱',settings:'⚙' };
+const descriptions: Record<ModuleId, string> = {
+  orders:'Заказы и сроки выполнения', clients:'Карточки и история клиентов', catalog:'Товары, услуги и цены',
+  calculator:'Материалы и расчёт себестоимости', stock:'Остатки и закупки', finance:'Доходы, расходы и оплаты',
+  calendar:'Записи и сроки', documents:'Сметы, счета и отчёты',
+};
+
+export function App() {
+  const repository = useRef<LocalStore | null>(null);
+  const channel = useRef<BroadcastChannel | null>(null);
+  const busyRef = useRef(false);
+  const [record, setRecord] = useState<StateRecord>({ revision: 0, state: initialState() });
+  const [demo, setDemo] = useState<WorkspaceState | null>(null);
+  const [ready, setReady] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const [saved, setSaved] = useState(false);
+  const [name, setName] = useState('');
+  const [profile, setNewProfile] = useState<ProfileId>('universal');
+  const [allNav, setAllNav] = useState(false);
+  const [backup, setBackup] = useState<{ value: LocalBackup; revision: number } | null>(null);
+  const [retry, setRetry] = useState(0);
+  const [draftStatus,setDraftStatus] = useState('');
+  const draftSequence = useRef(0);
+  const draftPending = useRef(false);
+  const pendingDraft = useRef<Partial<SetupDraft>>({});
+  const pendingRefresh=useRef(false);
+  const nameInput = useRef<HTMLInputElement>(null);
+  const importInput = useRef<HTMLInputElement>(null);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const view = demo ?? record.state;
+  const w = view.workspace;
+  const page = w?.page ?? 'home';
+
+  async function refreshFromStore() {
+    const store=repository.current;
+    if(!store)return;
+    if(busyRef.current){pendingRefresh.current=true;return;}
+    pendingRefresh.current=false;
+    try {
+      const next=await store.readState();
+      if(repository.current===store) setRecord(prev=>prev.revision<=next.revision?next:prev);
+    } catch(e) {if(repository.current===store)setErr(message(e));}
+  }
+  useEffect(() => {
+    let cancelled = false;
+    async function init() {
+      try {
+        const store = await openLocalStore();
+        if (cancelled) { store.close(); return; }
+        repository.current = store;
+        if ('BroadcastChannel' in window) {
+          const bc = new BroadcastChannel('business-helper-local');
+          channel.current = bc;
+          bc.onmessage = () => { if(!cancelled) void refreshFromStore(); };
+        }
+        const current = await store.readState();
+        const draft = current.state.workspace ? null : await store.readSetupDraft();
+        if (cancelled) return;
+        setRecord(prev=>prev.revision<=current.revision?current:prev);
+        if(draft){setName(draft.name);setNewProfile(draft.profile);setDraftStatus('Черновик сохранён на устройстве');}
+        setReady(true); setErr('');
+      } catch (e) { if (!cancelled) setErr(message(e)); }
+    }
+    void init();
+    const refresh=()=>void refreshFromStore();
+    window.addEventListener('focus',refresh);
+    return () => { window.removeEventListener('focus',refresh);cancelled = true; channel.current?.close(); channel.current = null; repository.current?.close(); repository.current = null; };
+  }, [retry]);
+  useEffect(() => { document.documentElement.dataset.theme = view.theme; }, [view.theme]);
+  useEffect(() => {
+    const warn = (event: BeforeUnloadEvent) => {
+      if (busyRef.current || draftPending.current) { event.preventDefault(); event.returnValue=''; }
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [record.state.workspace, name]);
+
+  async function commit(change: (s: WorkspaceState) => WorkspaceState, draftCreation?:{id:string;expected:SetupDraft}) {
+    if (busyRef.current) return false;
+    setErr(''); setSaved(false);
+    if (demo) {
+      try { setDemo(change(demo)); return true; } catch (e) { setErr(message(e)); return false; }
+    }
+    const store = repository.current;
+    if (!store) { setErr('Хранилище недоступно. Повторите открытие.'); return false; }
+    busyRef.current = true; setBusy(true);
+    try {
+      const next = draftCreation?await store.createFromDraft(draftCreation.id,draftCreation.expected):await store.updateState(change);
+      setRecord(prev=>prev.revision<=next.revision?next:prev); setSaved(true); channel.current?.postMessage({ revision: next.revision });
+      return true;
+    } catch (e) {
+      if(e instanceof DraftConflictError){
+        draftSequence.current++;draftPending.current=false;pendingDraft.current={};
+        setName(e.current.name);setNewProfile(e.current.profile);setDraftStatus('Черновик обновлён из другого окна');
+      }
+      setErr(message(e)); return false;
+    }
+    finally { busyRef.current = false; setBusy(false); if(pendingRefresh.current)void refreshFromStore(); }
+  }
+  function saveDraft(patch:Partial<SetupDraft>) {
+    const store=repository.current;
+    if(!store)return;
+    const sequence=++draftSequence.current;
+    draftPending.current=true;pendingDraft.current={...pendingDraft.current,...patch};setDraftStatus('Сохраняем черновик…');
+    void store.saveSetupDraft({...pendingDraft.current}).then(()=>{
+      if(sequence===draftSequence.current){draftPending.current=false;pendingDraft.current={};setDraftStatus('Черновик сохранён на устройстве');}
+    }).catch(e=>{
+      if(sequence===draftSequence.current){setDraftStatus('Черновик не сохранён');setErr(message(e));}
+    });
+  }
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!name.trim()) { setErr('Введите название бизнеса.'); nameInput.current?.focus(); return; }
+    const id = crypto.randomUUID();
+    if(await commit(s => createWorkspace(s, id, name, profile),{id,expected:{name,profile}})) {draftSequence.current++;draftPending.current=false;pendingDraft.current={};setDraftStatus('');}
+  }
+  function navigate(target: PageId) {
+    setAllNav(false);
+    void commit(s => selectPage(s, target));
+  }
+  function enterDemo() {
+    setErr(''); setAllNav(false); setDemo(createDemoState(record.state.theme));
+  }
+  function leaveDemo() {
+    setErr(''); setDemo(null); setAllNav(false);
+  }
+  async function download() {
+    try {
+      const value = await repository.current?.exportBackup();
+      if (!value) throw new Error('Хранилище недоступно.');
+      const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type:'application/json' }));
+      const anchor = document.createElement('a'); anchor.href = url; anchor.download = 'business-helper-settings.json'; anchor.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (e) { setErr(message(e)); }
+  }
+  async function preview(file: File | undefined) {
+    if (!file) return;
+    try {
+      if (file.size > 2_000_000) throw new Error('Этот файл настроек слишком большой.');
+      const value = validateBackup(JSON.parse(await file.text()));
+      const current = await repository.current?.readState();
+      if (!current) throw new Error('Хранилище недоступно.');
+      if (current.state.workspace && current.state.workspace.id !== value.state.workspace?.id)
+        throw new Error('Это копия другого бизнеса. Текущие данные сохранены.');
+      setBackup({ value, revision: current.revision });
+      setErr('');
+      dialog.current?.showModal();
+    } catch (e) { setErr(message(e)); }
+    finally { if (importInput.current) importInput.current.value = ''; }
+  }
+  async function restore() {
+    if (!backup || busyRef.current || !repository.current) return;
+    busyRef.current = true; setBusy(true); setErr(''); setSaved(false);
+    try {
+      const next = await repository.current.restoreBackup(backup.value, backup.revision);
+      setRecord(prev=>prev.revision<=next.revision?next:prev); setSaved(true); channel.current?.postMessage({ revision: next.revision });
+      dialog.current?.close(); setBackup(null);
+    } catch (e) { setErr(message(e)); }
+    finally { busyRef.current = false; setBusy(false); if(pendingRefresh.current)void refreshFromStore(); }
+  }
+  async function recheckBackup() {
+    if(!backup||busyRef.current||!repository.current)return;
+    try {
+      const current=await repository.current.readState();
+      if(current.state.workspace&&current.state.workspace.id!==backup.value.state.workspace?.id)
+        throw new Error('Бизнес изменился. Выберите подходящую копию.');
+      setBackup({...backup,revision:current.revision});setErr('');
+    } catch(e){setErr(message(e));}
+  }
+  const status = busy ? 'Сохранение…' : saved ? 'Сохранено на устройстве' : ready ? 'Локальный режим · без облака' : 'Открываем данные…';
+  const notice = err && <div className="notice error" role="alert">{err}</div>;
+  const themePicker = <div className="theme-grid">{themes.map(([id,label]) => <button key={id} type="button" className={'theme-option '+(view.theme===id?'selected':'')} aria-pressed={view.theme===id} disabled={busy} onClick={() => void commit(s => setTheme(s,id))}><span className={'swatch '+id}><i/><i/><i/></span>{label}</button>)}</div>;
+
+  const backupDialog = <dialog ref={dialog} onClose={()=>setBackup(null)} onCancel={e=>{if(busyRef.current)e.preventDefault();}} aria-labelledby="backup-title"><h2 id="backup-title">Проверить копию настроек</h2>{backup && <p>Бизнес: {backup.value.state.workspace?.name ?? 'Без бизнеса'} · {THEMES[backup.value.state.theme]}. Текущие настройки будут заменены.</p>}{busy&&<p role="status">Восстанавливаем… Дождитесь окончания операции.</p>}{err&&<p role="alert" className="notice error">{err}</p>}<div className="actions"><button className="btn secondary" disabled={busy} onClick={()=>dialog.current?.close()}>Отмена</button>{err&&<button className="btn secondary" disabled={busy} onClick={()=>void recheckBackup()}>Перепроверить копию</button>}<button className="btn" disabled={busy||!!err} onClick={()=>void restore()}>Подтвердить восстановление</button></div></dialog>;
+  const restoreInput = <input hidden type="file" accept=".json,application/json" ref={importInput} onChange={e=>void preview(e.target.files?.[0])}/>;
+
+  if (!ready) return <main className="welcome"><div className="brand"><span className="mark">БХ</span> Бизнес-хелпер</div><section className="card"><h1>Открываем рабочее пространство</h1>{notice}{err && <button className="btn" onClick={() => {setErr('');setRetry(x=>x+1);}}>Повторить</button>}</section></main>;
+  if (!w) return <main className="welcome">
+    <div className="brand"><span className="mark">БХ</span> Бизнес-хелпер</div>
+    <section className="card setup"><p className="eyebrow">Ваше рабочее пространство</p><h1>Начните с вашего бизнеса</h1><p className="muted">Без регистрации. Название и сферу можно выбрать сейчас, остальные настройки заполнить позже.</p>
+      <form className="form" onSubmit={submit}>
+        <label>Название бизнеса<input ref={nameInput} value={name} onChange={e => {setName(e.target.value);saveDraft({name:e.target.value});}} disabled={busy} maxLength={100} required autoComplete="organization" /></label>
+        <label>Сфера бизнеса<select value={profile} disabled={busy} onChange={e=>{const selected=e.target.value as ProfileId;setNewProfile(selected);saveDraft({profile:selected});}}>{profiles.map(([id,p])=><option key={id} value={id}>{p.name}</option>)}</select></label>
+        {draftStatus&&<p className="muted" role="status">{draftStatus}</p>}{draftStatus==='Черновик не сохранён'&&<button type="button" className="btn secondary" onClick={()=>saveDraft({})}>Повторить сохранение черновика</button>}{notice}<button className="btn" type="submit" disabled={busy}>Создать бизнес</button><button type="button" className="btn secondary" disabled={busy} onClick={()=>importInput.current?.click()}>Восстановить копию</button><button type="button" className="btn secondary" disabled={busy} onClick={enterDemo}>Открыть демо</button>
+      </form>{restoreInput}{backupDialog}
+    </section>
+  </main>;
+
+  const pages = navItems(view);
+  const navButton = (target: PageId) => <button type="button" key={target} disabled={busy} className={'nav '+(target===page?'active':'')} aria-current={target===page?'page':undefined} onClick={()=>navigate(target)}><span aria-hidden="true">{icons[target]}</span><span>{pageName(target)}</span></button>;
+  const mobilePages = [...new Set<PageId>(['home',...PROFILES[w.profile].primary.filter(m=>w.modules.includes(m)).slice(0,3)])];
+  const overview = dashboardOverview(view);
+  const rawCards = w.cards;
+
+  return <div className="layout">
+    <aside className="sidebar"><div className="brand"><span className="mark">БХ</span><span>Бизнес-хелпер<small>Рабочее пространство</small></span></div>
+      <div className="workspace"><strong>{w.name}</strong><small>{PROFILES[w.profile].tag}</small></div>
+      <nav aria-label="Основное меню">{pages.map(navButton)}</nav><footer>{demo?'Демо · не сохраняется':'Данные на этом устройстве'}</footer>
+    </aside>
+    <main className="content">
+      <header className="top"><div><p className="eyebrow">{demo?'Пример':PROFILES[w.profile].tag}</p><strong>{w.name}</strong></div><div className="top-actions">{demo ? <button className="btn secondary" onClick={leaveDemo}>{record.state.workspace?'Вернуться к бизнесу':'Вернуться к созданию бизнеса'}</button>:<span className="status" role="status">{status}</span>}</div></header>
+      {demo && <div className="notice"><strong>Демонстрационный режим</strong><p>Изменения не затрагивают реальный бизнес.</p><button className="btn secondary" onClick={()=>setDemo(createDemoState(record.state.theme))}>Сбросить демо</button></div>}
+      {notice}
+      {page==='home' ? <>
+        <div className="heading"><div><p className="eyebrow">Ваш бизнес</p><h1>{view.theme==='desk'?'Рабочий стол':THEMES[view.theme]}</h1><p className="muted">{PROFILES[w.profile].description}</p></div><button className="btn secondary" onClick={()=>navigate('settings')}>Настроить главную</button></div>
+        <section className="overview-intro"><div><p className="eyebrow">Сводка бизнеса</p><h2>{new Date().toLocaleDateString('ru-RU',{weekday:'long',day:'numeric',month:'long'})}</h2><p className="muted">Рабочие показатели появятся после подключения модулей. Сейчас можно настроить рабочее пространство.</p></div><span className="status">Локальная версия</span></section>
+        <div className={'grid card-grid layout-'+view.theme} aria-label="Сводка показателей">
+          {overview.widgets.map(widget=><section key={widget.module} className={'card overview-card '+widget.size+(widget.featured?' featured':'')} data-widget={widget.module}>
+            <div className="overview-heading"><span className="overview-icon" aria-hidden="true">{icons[widget.module]}</span><h2>{widget.title}</h2></div>
+            <div className="overview-value"><span aria-hidden="true">—</span><span className="muted">{widget.status}</span></div>
+            <p className="muted">{widget.detail}</p>
+          </section>)}
+        </div>
+        {!overview.widgets.length && <section className="card"><h2>Показатели скрыты</h2><button className="btn" onClick={()=>navigate('settings')}>Настроить карточки</button></section>}
+      </> : page==='settings' ? <><div className="heading"><div><h1>Настройки</h1><p className="muted">Данные, оформление и разделы</p></div></div>
+        <div className="grid settings-grid">
+        <section className="card"><h2>Сфера бизнеса</h2><label className="form">Профиль<select disabled={busy} value={w.profile} onChange={e=>{const profile=e.target.value as ProfileId;void commit(s=>setProfile(s,profile));}}>{profiles.map(([id,p])=><option key={id} value={id}>{p.name}</option>)}</select></label><p className="muted">Профиль меняет меню, но сохраняет рабочие данные.</p></section>
+        <section className="card"><h2>Оформление</h2>{themePicker}</section>
+        <section className="card"><h2>Разделы</h2>{modules.map(([id,label])=><label key={id} className="check"><input type="checkbox" checked={w.modules.includes(id)} disabled={busy} onChange={e=>{const checked=e.target.checked; void commit(s=>setModuleEnabled(s,id,checked));}}/>{label}</label>)}</section>
+        <section className="card"><h2>Карточки главной</h2>{rawCards.map((c,index)=><div className="card-config" key={c.module}><label className="check"><input type="checkbox" checked={c.visible} disabled={busy||!w.modules.includes(c.module)} onChange={e=>{const visible=e.target.checked;void commit(s=>setCard(s,c.module,{visible}));}}/>{dashboardTitle(c.module)}</label><div className="card-controls"><label>Размер<select aria-label={'Размер: '+dashboardTitle(c.module)} value={c.size} disabled={busy} onChange={e=>{const size=e.target.value as CardSize;void commit(s=>setCard(s,c.module,{size}));}}><option value="normal">Обычный</option><option value="wide">Широкий</option></select></label><button className="btn secondary" aria-label={'Выше: '+dashboardTitle(c.module)} disabled={busy||index===0} onClick={()=>void commit(s=>moveCard(s,c.module,index-1))}>↑</button><button className="btn secondary" aria-label={'Ниже: '+dashboardTitle(c.module)} disabled={busy||index===rawCards.length-1} onClick={()=>void commit(s=>moveCard(s,c.module,index+1))}>↓</button></div></div>)}<button className="btn secondary" disabled={busy} onClick={()=>void commit(resetCards)}>Вернуть исходный вид</button></section>
+        <section className="card"><h2>Копия настроек</h2><p className="muted">Локальная копия профиля и оформления. Рабочие заказы появятся на следующем этапе.</p><div className="actions"><button className="btn secondary" disabled={busy||!!demo} onClick={()=>void download()}>Скачать копию</button><button className="btn secondary" disabled={busy||!!demo} onClick={()=>importInput.current?.click()}>Восстановить</button></div>{restoreInput}</section>
+        {!demo && <section className="card"><h2>Пример</h2><button className="btn secondary" onClick={enterDemo}>Открыть демо</button></section>}
+        </div></> : <><div className="heading"><div><h1>{pageName(page)}</h1><p className="muted">{descriptions[page]}</p></div></div><section className="card"><h2>Раздел пока не подключён</h2><p className="muted">На данном этапе готовится локальное рабочее пространство. Здесь появятся рабочие функции на следующем этапе.</p><button className="btn secondary" onClick={()=>navigate('home')}>На главную</button></section></>}
+    </main>
+    <div className="mobile-nav"><nav className="bottom" aria-label="Меню телефона">{mobilePages.map(navButton)}<button type="button" className="nav" aria-expanded={allNav} onClick={()=>setAllNav(x=>!x)}><span aria-hidden="true">⋯</span><span>Ещё</span></button></nav>
+    {allNav && <nav className="mobile-extra" aria-label="Все разделы">{pages.map(navButton)}</nav>}</div>
+    {backupDialog}
+
+  </div>;
+}
