@@ -50,3 +50,12 @@ export function phoneDuplicateSuggestions(clients:readonly Client[],businessId:s
  if(key===null)return [];
  return clients.filter(client=>client.businessId===businessId&&client.id!==excludeId&&phoneSuggestionKey(client.phone)===key);
 }
+
+export type ClientSnapshot={readonly businessId:string;readonly clientId:string;readonly clientRevision:number;readonly name:string};
+/** Detached selected identity; no current-directory attestation here. */
+export function snapshotClient(client:Client,businessId:string):ClientSnapshot{
+ if(checkedId(businessId)!==client.businessId)throw new Error('Клиент относится к другому бизнесу.');
+ const canonical=createClient(client);
+ if(canonical.name!==client.name)throw new Error('Данные клиента не согласованы.');
+ return {businessId:canonical.businessId,clientId:canonical.id,clientRevision:nonNegativeInteger(client.revision,'Версия клиента'),name:canonical.name};
+}

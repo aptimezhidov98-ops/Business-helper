@@ -2,7 +2,9 @@ import { createClient,type Client,type ClientInput } from '../../../packages/dom
 import { createCatalogItem,type CatalogItem,type CatalogInput,type PriceRule } from '../../../packages/domain/src/catalog.ts';
 import { nonNegativeInteger,positiveInteger } from '../../../packages/domain/src/money.ts';
 
-const RECORDS='directory_records',OPERATIONS='directory_operations',WORKSPACE='workspace_state';
+export const DIRECTORY_STORES=['directory_records','directory_operations'] as const;
+const [RECORDS,OPERATIONS]=DIRECTORY_STORES;
+const WORKSPACE='workspace_state';
 const SCOPE='scope',ENTITY='entity',OP_KEYS='operation_keys';
 type Kind='client'|'catalog';
 type EntryByKind={client:Client;catalog:CatalogItem};
@@ -134,6 +136,17 @@ type TxContext={
  read:<T>(request:IDBRequest<T>,success:(value:T)=>void)=>void;
 };
 type Loaded<K extends Kind>={envelope:Envelope;entry:EntryByKind[K]};
+ function readEnvelope<K extends Kind>(ctx:TxContext,kind:K,entityId:string,then:(loaded:Loaded<K>|null)=>void){
+  const key=[ctx.businessId,kind,entityId];
+  ctx.read(ctx.records.get(key),raw=>ctx.read(ctx.operations.index(ENTITY).getAll(key),receipts=>{
+   if(raw===undefined){if(receipts.length)throw integrity();then(null);return;}
+   then(validateEnvelope(kind,ctx.businessId,entityId,raw,receipts));
+  }));
+ }
+ /** Read through the caller's active transaction, with the same canonical record/receipt checks. */
+export function readValidatedDirectoryEntry<K extends Kind>(tx:IDBTransaction,businessId:string,kind:K,entityId:string,read:TxContext['read'],then:(entry:EntryByKind[K]|null)=>void){
+ readEnvelope({businessId,records:tx.objectStore(RECORDS),operations:tx.objectStore(OPERATIONS),read},kind,id(entityId),loaded=>then(loaded?.entry??null));
+}
 export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=>string,isClosed:()=>boolean):LocalDirectoryStore{
  function run<T>(write:boolean,work:(ctx:TxContext,finish:(value:T)=>void)=>void):Promise<T>{
   return new Promise((resolve,reject)=>{
@@ -153,13 +166,6 @@ export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=
     work({businessId,records,operations,read},value=>{result=value;completed=true;});
    });
   });
- }
- function readEnvelope<K extends Kind>(ctx:TxContext,kind:K,entityId:string,then:(loaded:Loaded<K>|null)=>void){
-  const key=[ctx.businessId,kind,entityId];
-  ctx.read(ctx.records.get(key),raw=>ctx.read(ctx.operations.index(ENTITY).getAll(key),receipts=>{
-   if(raw===undefined){if(receipts.length)throw integrity();then(null);return;}
-   then(validateEnvelope(kind,ctx.businessId,entityId,raw,receipts));
-  }));
  }
  function mutate<K extends Kind>(kind:K,input:InputByKind[K],opId:string,mode:'create'|'edit',revision?:number):Promise<EntryByKind[K]>{
   return run<EntryByKind[K]>(true,(ctx,finish)=>{

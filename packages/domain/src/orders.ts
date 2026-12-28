@@ -1,4 +1,6 @@
 import { lineAmount, nonNegativeInteger, positiveInteger, sumIntegers } from './money.ts';
+import type { ClientSnapshot } from './clients.ts';
+import type { CatalogLineSnapshot } from './catalog.ts';
 
 /** Local records only. Receive/refund record money already moved by the owner; they never initiate a payment. */
 export type Unit = 'piece'|'kg'|'g'|'liter'|'meter'|'hour'|'service';
@@ -10,11 +12,13 @@ export type OrderLineInput = {
   readonly quantityMilli:number;
   readonly unitPrice:number|null;
   readonly unitCost:number|null;
+  readonly catalogSnapshot?:CatalogLineSnapshot|null;
 };
-export type OrderLine = OrderLineInput & {readonly fulfilledMilli:number;readonly cancelledMilli:number};
+export type OrderLine = Omit<OrderLineInput,'catalogSnapshot'> & {readonly catalogSnapshot?:CatalogLineSnapshot;readonly fulfilledMilli:number;readonly cancelledMilli:number};
 export type OrderStatus='draft'|'confirmed'|'in_progress'|'completed'|'cancelled'|'partially_completed';
 export type PaymentEntry={readonly operationId:string;readonly kind:'received'|'refunded';readonly amount:number};
-export type OrderDetails={readonly title:string;readonly dueDate:string|null;readonly notes:string;readonly clientId:string|null};
+export type OrderDetails={readonly title:string;readonly dueDate:string|null;readonly notes:string;readonly clientId:string|null;readonly clientSnapshot?:ClientSnapshot|null};
+type StoredDetails=Omit<OrderDetails,'clientSnapshot'>&{readonly clientSnapshot?:ClientSnapshot};
 export type OrderAction=
  | {readonly type:'confirm'}
  | {readonly type:'receive'|'refund';readonly amount:number}
@@ -26,7 +30,7 @@ export type OrderAction=
 export type OrderCommand={readonly businessId:string;readonly orderId:string;readonly opId:string;readonly expectedRevision:number;readonly action:OrderAction};
 export type OperationEntry={readonly id:string;readonly fingerprint:string;readonly revision:number};
 export type Order = {
- readonly businessId:string;readonly id:string;readonly clientId:string|null;readonly title:string;readonly dueDate:string|null;readonly notes:string;readonly createdAt:string|null;readonly lines:readonly OrderLine[];
+ readonly businessId:string;readonly id:string;readonly clientId:string|null;readonly clientSnapshot?:ClientSnapshot;readonly title:string;readonly dueDate:string|null;readonly notes:string;readonly createdAt:string|null;readonly lines:readonly OrderLine[];
  readonly status:OrderStatus;readonly confirmed:boolean;readonly revision:number;readonly payments:readonly PaymentEntry[];readonly operations:readonly OperationEntry[];
 };
 export type OrderSummary={
@@ -45,27 +49,51 @@ function checkedLabel(value:string):string {
 function optionalMoney(value:number|null,label:string):number|null {
  return value===null?null:nonNegativeInteger(value,label);
 }
+function exactObject(value:unknown,keys:readonly string[]):value is Record<string,unknown>{
+ return typeof value==='object'&&value!==null&&!Array.isArray(value)&&Object.keys(value).length===keys.length&&keys.every(key=>Object.hasOwn(value,key));
+}
+function checkedClientSnapshot(value:unknown,clientId:string|null,businessId?:string):ClientSnapshot|null|undefined{
+ if(value===undefined)return undefined;
+ if(value===null){if(clientId!==null)throw new Error('Для отвязки клиента очистите идентификатор.');return null;}
+ if(!exactObject(value,['businessId','clientId','clientRevision','name'])||typeof value.businessId!=='string'||typeof value.clientId!=='string'||typeof value.clientRevision!=='number'||typeof value.name!=='string'||!value.name.trim()||value.name.trim()!==value.name)throw new Error('Некорректный снимок клиента.');
+ const sourceBusiness=checkedId(value.businessId,'бизнес'),id=checkedId(value.clientId,'клиент');
+ if(businessId!==undefined&&sourceBusiness!==businessId)throw new Error('Снимок клиента относится к другому бизнесу.');
+ if(id!==clientId)throw new Error('Снимок относится к другому клиенту.');
+ return {businessId:sourceBusiness,clientId:id,clientRevision:nonNegativeInteger(value.clientRevision,'Версия клиента'),name:value.name};
+}
+function checkedCatalogSnapshot(value:unknown,unit:Unit,businessId?:string):CatalogLineSnapshot|undefined{
+ if(value===undefined||value===null)return undefined;
+ if(!exactObject(value,['businessId','catalogId','catalogVersion','name','unit','unitPrice','unitCost'])||typeof value.businessId!=='string'||typeof value.catalogId!=='string'||typeof value.catalogVersion!=='number'||typeof value.name!=='string'||value.unit!==unit)throw new Error('Некорректный снимок позиции каталога или единица измерения.');
+ const sourceBusiness=checkedId(value.businessId,'бизнес'),catalogId=checkedId(value.catalogId,'каталог'),name=checkedLabel(value.name);
+ if(businessId!==undefined&&sourceBusiness!==businessId)throw new Error('Позиция каталога относится к другому бизнесу.');
+ if(name!==value.name)throw new Error('Некорректное название снимка каталога.');
+ return {businessId:sourceBusiness,catalogId,catalogVersion:nonNegativeInteger(value.catalogVersion,'Версия позиции'),name,unit,unitPrice:optionalMoney(value.unitPrice as number|null,'Цена каталога'),unitCost:optionalMoney(value.unitCost as number|null,'Себестоимость каталога')};
+}
 function quantity(value:number,unit:Unit,allowZero=false):number {
  (allowZero?nonNegativeInteger:positiveInteger)(value,'Количество');
  if((unit==='piece'||unit==='service')&&value%1000!==0)throw new Error('Для штучной позиции нужно целое количество.');
  return value;
 }
-function makeLine(input:OrderLineInput):OrderLine {
+function makeLine(input:OrderLineInput,businessId?:string):OrderLine {
  if(!UNITS.includes(input.unit))throw new Error('Неизвестная единица измерения.');
  const unitPrice=optionalMoney(input.unitPrice,'Цена'),unitCost=optionalMoney(input.unitCost,'Себестоимость');
  const qty=quantity(input.quantityMilli,input.unit);
  if(unitPrice!==null)lineAmount(unitPrice,qty);
  if(unitCost!==null)lineAmount(unitCost,qty);
- return {id:checkedId(input.id,'позиция'),label:checkedLabel(input.label),unit:input.unit,quantityMilli:qty,unitPrice,unitCost,fulfilledMilli:0,cancelledMilli:0};
+ const snapshot=checkedCatalogSnapshot(input.catalogSnapshot,input.unit,businessId);
+ return {id:checkedId(input.id,'позиция'),label:checkedLabel(input.label),unit:input.unit,quantityMilli:qty,unitPrice,unitCost,fulfilledMilli:0,cancelledMilli:0,...(snapshot?{catalogSnapshot:snapshot}:{})};
 }
-function makeLines(inputs:readonly OrderLineInput[]):OrderLine[]{
+function makeLines(inputs:readonly OrderLineInput[],businessId?:string):OrderLine[]{
  if(!Array.isArray(inputs)||inputs.length<1||inputs.length>1000)throw new Error('Добавьте от одной до 1000 позиций.');
- const lines=inputs.map(makeLine);
+ const lines=inputs.map(input=>makeLine(input,businessId));
  if(new Set(lines.map(l=>l.id)).size!==lines.length)throw new Error('Повторяющийся идентификатор позиции.');
  return lines;
 }
 export function normalizedLineInput(l:OrderLine):OrderLineInput {
- return {id:l.id,label:l.label,unit:l.unit,quantityMilli:l.quantityMilli,unitPrice:l.unitPrice,unitCost:l.unitCost};
+ return {id:l.id,label:l.label,unit:l.unit,quantityMilli:l.quantityMilli,unitPrice:l.unitPrice,unitCost:l.unitCost,...(l.catalogSnapshot?{catalogSnapshot:{...l.catalogSnapshot}}:{})};
+}
+function normalizedDraftLines(inputs:readonly OrderLineInput[]):OrderLineInput[]{
+ return makeLines(inputs).map((line,i)=>({...normalizedLineInput(line),...(inputs[i].catalogSnapshot===null?{catalogSnapshot:null}:{})}));
 }
 function dateOnly(value:string|null):string|null{
  if(value===null)return null;
@@ -81,16 +109,28 @@ function timestamp(value:string|null):string|null{
  if(!Number.isFinite(parsed.getTime())||parsed.toISOString()!==value)throw new Error('Некорректная дата создания.');
  return value;
 }
-function details(d:OrderDetails):OrderDetails{
+function details(d:OrderDetails,businessId?:string):OrderDetails{
  if(typeof d.notes!=='string'||d.notes.length>2000)throw new Error('Комментарий не должен быть длиннее 2000 символов.');
- return {title:checkedLabel(d.title),dueDate:dateOnly(d.dueDate),notes:d.notes,clientId:d.clientId===null?null:checkedId(d.clientId,'клиент')};
+ const clientId=d.clientId===null?null:checkedId(d.clientId,'клиент');
+ const snapshot=checkedClientSnapshot(d.clientSnapshot,clientId,businessId);
+ return {title:checkedLabel(d.title),dueDate:dateOnly(d.dueDate),notes:d.notes,clientId,...(snapshot!==undefined?{clientSnapshot:snapshot}:{})};
 }
-export type OrderInput={readonly businessId:string;readonly id:string;readonly clientId?:string|null;readonly title?:string;readonly dueDate?:string|null;readonly notes?:string;readonly createdAt?:string|null;readonly lines:readonly OrderLineInput[]};
+function resolveDetails(order:Order,action:OrderDetails):StoredDetails{
+ const {clientSnapshot:chosen,...base}=details(action,order.businessId),previous=order.clientSnapshot;
+ if(chosen===undefined){
+  if(previous&&base.clientId!==previous.clientId)throw new Error('Явно выберите нового клиента или отвяжите прежнего.');
+  return {...base,...(previous?{clientSnapshot:{...previous}}:{})};
+ }
+ if(chosen===null)return base;
+ if(previous&&previous.clientId===chosen.clientId&&previous.clientRevision===chosen.clientRevision&&previous.name!==chosen.name)throw new Error('Снимок той же версии клиента не совпадает.');
+ return {...base,clientSnapshot:chosen};
+}
+export type OrderInput={readonly businessId:string;readonly id:string;readonly clientId?:string|null;readonly clientSnapshot?:ClientSnapshot|null;readonly title?:string;readonly dueDate?:string|null;readonly notes?:string;readonly createdAt?:string|null;readonly lines:readonly OrderLineInput[]};
 export function createOrder(input:OrderInput):Order {
  const businessId=checkedId(input.businessId,'бизнес'),id=checkedId(input.id,'заказ');
- const lines=makeLines(input.lines);
- const d=details({title:input.title??lines[0].label,dueDate:input.dueDate??null,notes:input.notes??'',clientId:input.clientId??null});
- const result:Order={businessId,id,...d,createdAt:timestamp(input.createdAt??null),lines,status:'draft',confirmed:false,revision:0,payments:[],operations:[]};
+ const lines=makeLines(input.lines,businessId);
+ const {clientSnapshot,...d}=details({title:input.title??lines[0].label,dueDate:input.dueDate??null,notes:input.notes??'',clientId:input.clientId??null,...(input.clientSnapshot!==undefined?{clientSnapshot:input.clientSnapshot}:{})},businessId);
+ const result:Order={businessId,id,...d,...(clientSnapshot?{clientSnapshot}:{}),createdAt:timestamp(input.createdAt??null),lines,status:'draft',confirmed:false,revision:0,payments:[],operations:[]};
  orderSummary(result); // Reject overflowing totals before recording any state.
  return result;
 }
@@ -133,7 +173,7 @@ export function normalizeOrderAction(action:OrderAction):OrderAction{
   case 'fulfill_line':case 'cancel_line':return {type:action.type,lineId:checkedId(action.lineId,'позиция'),quantityMilli:positiveInteger(action.quantityMilli,'Количество')};
   case 'set_price':return {type:action.type,lineId:checkedId(action.lineId,'позиция'),unitPrice:optionalMoney(action.unitPrice,'Цена')};
   case 'set_details':return {type:action.type,...details(action)};
-  case 'replace_draft':return {type:action.type,...details(action),lines:makeLines(action.lines).map(normalizedLineInput)};
+  case 'replace_draft':return {type:action.type,...details(action),lines:normalizedDraftLines(action.lines)};
   default:throw new Error('Неизвестная операция.');
  }
 }
@@ -144,14 +184,30 @@ export function orderActionFingerprint(action:OrderAction):string{
   case 'receive':case 'refund':return JSON.stringify([normalized.type,normalized.amount]);
   case 'fulfill_line':case 'cancel_line':return JSON.stringify([normalized.type,normalized.lineId,normalized.quantityMilli]);
   case 'set_price':return JSON.stringify([normalized.type,normalized.lineId,normalized.unitPrice]);
-  case 'set_details':return JSON.stringify([normalized.type,normalized.title,normalized.dueDate,normalized.notes,normalized.clientId]);
-  case 'replace_draft':return JSON.stringify([normalized.type,normalized.title,normalized.dueDate,normalized.notes,normalized.clientId,normalized.lines]);
+  case 'set_details':{
+   const legacy=[normalized.type,normalized.title,normalized.dueDate,normalized.notes,normalized.clientId];
+   return JSON.stringify(normalized.clientSnapshot===undefined?legacy:[...legacy,normalized.clientSnapshot]);
+  }
+  case 'replace_draft':{
+   const legacy=[normalized.type,normalized.title,normalized.dueDate,normalized.notes,normalized.clientId,normalized.lines];
+   return JSON.stringify(normalized.clientSnapshot===undefined?legacy:[...legacy,normalized.clientSnapshot]);
+  }
  }
 }
 function changeLine(lines:readonly OrderLine[],lineId:string,change:(line:OrderLine)=>OrderLine):readonly OrderLine[]{
  const i=lines.findIndex(l=>l.id===lineId);
  if(i===-1)throw new Error('Позиция не найдена.');
  return lines.map((l,index)=>index===i?change(l):l);
+}
+function replaceDraftLines(order:Order,inputs:readonly OrderLineInput[]):OrderLine[]{
+ const previous=new Map(order.lines.map(line=>[line.id,line.catalogSnapshot]));
+ return makeLines(inputs.map(input=>{
+  const old=previous.get(input.id),chosen=input.catalogSnapshot;
+  if(old&&chosen===undefined)return {...input,catalogSnapshot:old};
+  if(old&&chosen&&old.catalogId===chosen.catalogId&&old.catalogVersion===chosen.catalogVersion&&
+     (old.businessId!==chosen.businessId||old.name!==chosen.name||old.unit!==chosen.unit||old.unitPrice!==chosen.unitPrice||old.unitCost!==chosen.unitCost))throw new Error('Снимок той же версии позиции каталога не совпадает.');
+  return input;
+ }),order.businessId);
 }
 export function applyOrderCommand(order:Order,command:OrderCommand):Order{
  if(command.businessId!==order.businessId||command.orderId!==order.id)throw new Error('Операция относится к другому бизнесу или заказу.');
@@ -166,7 +222,7 @@ export function applyOrderCommand(order:Order,command:OrderCommand):Order{
  const revision=positiveInteger(order.revision+1,'Версия');
  const action=command.action;
  let confirmed=order.confirmed,lines=order.lines,payments=order.payments;
- let currentDetails:OrderDetails={title:order.title,dueDate:order.dueDate,notes:order.notes,clientId:order.clientId};
+ let currentDetails:StoredDetails={title:order.title,dueDate:order.dueDate,notes:order.notes,clientId:order.clientId,...(order.clientSnapshot?{clientSnapshot:order.clientSnapshot}:{})};
  switch(action.type){
   case 'confirm':
    if(confirmed)throw new Error('Заказ уже подтверждён.');
@@ -194,11 +250,11 @@ export function applyOrderCommand(order:Order,command:OrderCommand):Order{
    if(lines.every(l=>outstanding(l)===0))throw new Error('В заказе нет невыполненных позиций.');
    lines=lines.map(l=>({...l,cancelledMilli:l.cancelledMilli+outstanding(l)}));
    break;
-  case 'set_details':currentDetails=details(action);break;
+  case 'set_details':currentDetails=resolveDetails(order,action);break;
   case 'replace_draft':
    if(confirmed)throw new Error('Подтверждённый заказ нельзя заменить как черновик.');
-   currentDetails=details(action);
-   lines=makeLines(action.lines);
+   currentDetails=resolveDetails(order,action);
+   lines=replaceDraftLines(order,action.lines);
    break;
   case 'set_price':
    lines=changeLine(lines,action.lineId,l=>{
@@ -211,7 +267,8 @@ export function applyOrderCommand(order:Order,command:OrderCommand):Order{
    break;
  }
  const status=statusFor(lines,confirmed);
- const next:Order={...order,...currentDetails,confirmed,lines,payments,status,revision,operations:[...order.operations,{id:opId,fingerprint:key,revision}]};
+ const {clientSnapshot:_oldClientSnapshot,...withoutClientSnapshot}=order;
+ const next:Order={...withoutClientSnapshot,...currentDetails,confirmed,lines,payments,status,revision,operations:[...order.operations,{id:opId,fingerprint:key,revision}]};
  orderSummary(next);
  return next;
 }

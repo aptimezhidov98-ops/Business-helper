@@ -1,4 +1,7 @@
-import { applyOrderCommand,createOrder,normalizeOrderAction,orderActionFingerprint,type Order,type OrderCommand,type OrderInput } from '../../../packages/domain/src/orders.ts';
+import { applyOrderCommand,createOrder,normalizeOrderAction,orderActionFingerprint,normalizedLineInput,type Order,type OrderCommand,type OrderInput } from '../../../packages/domain/src/orders.ts';
+import { snapshotClient,type ClientSnapshot } from '../../../packages/domain/src/clients.ts';
+import { snapshotCatalogItem,type CatalogLineSnapshot } from '../../../packages/domain/src/catalog.ts';
+import { DIRECTORY_STORES,readValidatedDirectoryEntry } from './directory-store.ts';
 
 export const ORDER_STORE='orders';
 export const OPERATION_STORE='order_operations';
@@ -14,13 +17,15 @@ function id(value:string):string{
 }
 const opKey=(businessId:string,opId:string)=>businessId+':'+opId;
 function normalizedInitial(order:Order):OrderInput{
- return {businessId:order.businessId,id:order.id,clientId:order.clientId,title:order.title,dueDate:order.dueDate,notes:order.notes,createdAt:order.createdAt,lines:order.lines.map(l=>({id:l.id,label:l.label,unit:l.unit,quantityMilli:l.quantityMilli,unitPrice:l.unitPrice,unitCost:l.unitCost}))};
+ return {businessId:order.businessId,id:order.id,clientId:order.clientId,title:order.title,dueDate:order.dueDate,notes:order.notes,createdAt:order.createdAt,lines:order.lines.map(normalizedLineInput),...(order.clientSnapshot?{clientSnapshot:{...order.clientSnapshot}}:{})};
 }
 function creationFingerprint(initial:OrderInput):string{
  const root=[initial.businessId,initial.id,initial.clientId??null,initial.lines.map(l=>[l.id,l.label,l.unit,l.quantityMilli,l.unitPrice,l.unitCost])];
  const metadata=[initial.title??initial.lines[0].label,initial.dueDate??null,initial.notes??'',initial.createdAt??null];
- // Preserve the established fingerprint for old default-metadata orders.
- return JSON.stringify(metadata[0]===initial.lines[0].label&&metadata[1]===null&&metadata[2]===''&&metadata[3]===null?root:[...root,...metadata]);
+ // Preserve established fingerprints for old orders, including default-metadata orders.
+ const legacy=metadata[0]===initial.lines[0].label&&metadata[1]===null&&metadata[2]===''&&metadata[3]===null?root:[...root,...metadata];
+ if(!initial.clientSnapshot&&!initial.lines.some(line=>line.catalogSnapshot))return JSON.stringify(legacy);
+ return JSON.stringify([...legacy,{clientSnapshot:initial.clientSnapshot??null,lineCatalogSnapshots:initial.lines.map(line=>line.catalogSnapshot??null)}]);
 }
 function integrityError():Error{return new Error('История заказа и журнал подтверждений не совпадают. Данные не изменены.');}
 function verifyReceipt(actual:unknown,expected:Receipt,checkRevision:boolean):boolean{
@@ -60,10 +65,56 @@ function envelope(value:unknown,businessId:string,orderId:string,receipts:readon
 }
 type TxContext={
  businessId:string;
+ transaction:IDBTransaction;
  orders:IDBObjectStore;
  operations:IDBObjectStore;
  read:<T>(request:IDBRequest<T>,onSuccess:(value:T)=>void)=>void;
 };
+export class OrderSourceConflictError extends Error{
+ readonly sourceKind:'client'|'catalog';readonly sourceId:string;readonly reason:'missing'|'inactive'|'changed'|'unavailable';
+ constructor(sourceKind:'client'|'catalog',sourceId:string,reason:'missing'|'inactive'|'changed'|'unavailable'){
+  const messages={missing:'Выбранная запись справочника больше недоступна.',inactive:'Выбранная позиция каталога неактивна.',changed:'Выбранная запись справочника изменилась. Проверьте и явно выберите актуальный вариант.',unavailable:'Справочник недоступен для проверки новой связи.'};
+  super(messages[reason]);this.name='OrderSourceConflictError';this.sourceKind=sourceKind;this.sourceId=sourceId;this.reason=reason;
+ }
+}
+function sameClientSource(a:ClientSnapshot|undefined,b:ClientSnapshot):boolean{
+ return !!a&&a.businessId===b.businessId&&a.clientId===b.clientId&&a.clientRevision===b.clientRevision&&a.name===b.name;
+}
+function sameCatalogSource(a:CatalogLineSnapshot|undefined,b:CatalogLineSnapshot):boolean{
+ return !!a&&a.businessId===b.businessId&&a.catalogId===b.catalogId&&a.catalogVersion===b.catalogVersion&&a.name===b.name&&a.unit===b.unit&&a.unitPrice===b.unitPrice&&a.unitCost===b.unitCost;
+}
+/** Only new/changed selections require current directory evidence; historical source data remains detached. */
+function attestNewSources(ctx:TxContext,previous:Order|null,next:Order,done:()=>void){
+ const client=next.clientSnapshot&&!sameClientSource(previous?.clientSnapshot,next.clientSnapshot)?next.clientSnapshot:undefined;
+ const previousCatalog=new Map<string,CatalogLineSnapshot|undefined>(previous?.lines.map(line=>[line.id,line.catalogSnapshot])??[]);
+ const byCatalog=new Map<string,CatalogLineSnapshot[]>();
+ for(const line of next.lines){
+  const source=line.catalogSnapshot;
+  if(!source||sameCatalogSource(previousCatalog.get(line.id),source))continue;
+  const group=byCatalog.get(source.catalogId)??[];group.push(source);byCatalog.set(source.catalogId,group);
+ }
+ const catalogs=[...byCatalog.entries()];
+ if(!client&&!catalogs.length){done();return;}
+ if(!DIRECTORY_STORES.every(name=>ctx.transaction.objectStoreNames.contains(name)))throw new OrderSourceConflictError(client?'client':'catalog',client?.clientId??catalogs[0][0],'unavailable');
+ function checkCatalog(index:number){
+  const selected=catalogs[index];if(!selected){done();return;}
+  const [catalogId,expected]=selected;
+  readValidatedDirectoryEntry(ctx.transaction,ctx.businessId,'catalog',catalogId,ctx.read,current=>{
+   if(!current)throw new OrderSourceConflictError('catalog',catalogId,'missing');
+   if(!current.active)throw new OrderSourceConflictError('catalog',catalogId,'inactive');
+   const actual=snapshotCatalogItem(current,ctx.businessId);
+   if(expected.some(source=>!sameCatalogSource(actual,source)))throw new OrderSourceConflictError('catalog',catalogId,'changed');
+   checkCatalog(index+1);
+  });
+ }
+ if(client){
+  readValidatedDirectoryEntry(ctx.transaction,ctx.businessId,'client',client.clientId,ctx.read,current=>{
+   if(!current)throw new OrderSourceConflictError('client',client.clientId,'missing');
+   if(!sameClientSource(snapshotClient(current,ctx.businessId),client))throw new OrderSourceConflictError('client',client.clientId,'changed');
+   checkCatalog(0);
+  });
+ }else checkCatalog(0);
+}
 export interface LocalOrderStore{
  createLocalOrder(input:OrderInput,opId:string):Promise<Order>;
  applyLocalOrder(command:OrderCommand):Promise<Order>;
@@ -82,7 +133,9 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=>str
  function run<T>(write:boolean,work:(ctx:TxContext,finish:(value:T)=>void)=>void):Promise<T>{
   return new Promise((resolve,reject)=>{
    if(isClosed()){reject(new Error('Локальная база закрыта или обновлена.'));return;}
-   const tx=db.transaction([WORKSPACE_STORE,ORDER_STORE,OPERATION_STORE],write?'readwrite':'readonly');
+   // A v4 write holds both directory stores for an atomic source check; old v3 callers still support unlinked orders.
+   const scope=[WORKSPACE_STORE,ORDER_STORE,OPERATION_STORE,...(write&&DIRECTORY_STORES.every(name=>db.objectStoreNames.contains(name))?DIRECTORY_STORES:[])];
+   const tx=db.transaction(scope,write?'readwrite':'readonly');
    const orders=tx.objectStore(ORDER_STORE),operations=tx.objectStore(OPERATION_STORE);
    let result:T,completed=false,failure:unknown;
    function fail(error:unknown){
@@ -96,7 +149,7 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=>str
    tx.onabort=()=>reject(failure??tx.error??new Error('Сохранение прервано.'));
    read(tx.objectStore(WORKSPACE_STORE).get('current'),raw=>{
     const businessId=readWorkspaceId(raw);
-    work({businessId,orders,operations,read},value=>{result=value;completed=true;});
+    work({businessId,transaction:tx,orders,operations,read},value=>{result=value;completed=true;});
    });
   });
  }
@@ -129,9 +182,11 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=>str
       finish(existing.order);return;
      }
      if(existing!==null)throw new Error('Заказ с таким идентификатором уже существует.');
-     ctx.orders.add({businessId:ctx.businessId,orderId:order.id,creationOpId:receipt.opId,operationKeys:[opKey(ctx.businessId,receipt.opId)],initial,events:[]} satisfies RecordEnvelope);
-     ctx.operations.add(receipt);
-     finish(order);
+     attestNewSources(ctx,null,order,()=>{
+      ctx.orders.add({businessId:ctx.businessId,orderId:order.id,creationOpId:receipt.opId,operationKeys:[opKey(ctx.businessId,receipt.opId)],initial,events:[]} satisfies RecordEnvelope);
+      ctx.operations.add(receipt);
+      finish(order);
+     });
     }));
    });
   }),
@@ -150,9 +205,11 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=>str
       finish(order);return;
      }
      if(next===order)throw integrityError();
-     ctx.orders.put({...record,events:[...record.events,normalized],operationKeys:[...record.operationKeys,opKey(ctx.businessId,opId)]} satisfies RecordEnvelope);
-     ctx.operations.add({...receipt,revision:next.revision});
-     finish(next);
+     attestNewSources(ctx,order,next,()=>{
+      ctx.orders.put({...record,events:[...record.events,normalized],operationKeys:[...record.operationKeys,opKey(ctx.businessId,opId)]} satisfies RecordEnvelope);
+      ctx.operations.add({...receipt,revision:next.revision});
+      finish(next);
+     });
     }));
    });
   }),
