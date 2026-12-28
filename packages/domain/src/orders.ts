@@ -1,0 +1,179 @@
+import { lineAmount, nonNegativeInteger, positiveInteger, sumIntegers } from './money.ts';
+
+/** Local records only. Receive/refund record money already moved by the owner; they never initiate a payment. */
+export type Unit = 'piece'|'kg'|'g'|'liter'|'meter'|'hour'|'service';
+const UNITS:readonly Unit[]=['piece','kg','g','liter','meter','hour','service'];
+export type OrderLineInput = {
+  readonly id:string;
+  readonly label:string;
+  readonly unit:Unit;
+  readonly quantityMilli:number;
+  readonly unitPrice:number|null;
+  readonly unitCost:number|null;
+};
+export type OrderLine = OrderLineInput & {readonly fulfilledMilli:number;readonly cancelledMilli:number};
+export type OrderStatus='draft'|'confirmed'|'in_progress'|'completed'|'cancelled'|'partially_completed';
+export type PaymentEntry={readonly operationId:string;readonly kind:'received'|'refunded';readonly amount:number};
+export type OrderAction=
+ | {readonly type:'confirm'}
+ | {readonly type:'receive'|'refund';readonly amount:number}
+ | {readonly type:'fulfill_line'|'cancel_line';readonly lineId:string;readonly quantityMilli:number}
+ | {readonly type:'cancel_all'}
+ | {readonly type:'set_price';readonly lineId:string;readonly unitPrice:number|null};
+export type OrderCommand={readonly businessId:string;readonly orderId:string;readonly opId:string;readonly expectedRevision:number;readonly action:OrderAction};
+export type OperationEntry={readonly id:string;readonly fingerprint:string;readonly revision:number};
+export type Order = {
+ readonly businessId:string;readonly id:string;readonly clientId:string|null;readonly lines:readonly OrderLine[];
+ readonly status:OrderStatus;readonly confirmed:boolean;readonly revision:number;readonly payments:readonly PaymentEntry[];readonly operations:readonly OperationEntry[];
+};
+export type OrderSummary={
+ readonly total:number|null;readonly received:number;readonly refunded:number;readonly netReceived:number;
+ readonly remainingDue:number|null;readonly refundDue:number|null;
+ readonly recognizedRevenue:number|null;readonly recognizedCost:number|null;readonly recognizedProfit:number|null;
+};
+function checkedId(value:string,label:string):string {
+ if(typeof value!=='string'||!/^([a-zA-Z0-9_-]{1,128})$/.test(value))throw new Error('Некорректный идентификатор: '+label);
+ return value;
+}
+function checkedLabel(value:string):string {
+ if(typeof value!=='string'||!value.trim()||value.trim().length>200)throw new Error('Укажите название позиции.');
+ return value.trim();
+}
+function optionalMoney(value:number|null,label:string):number|null {
+ return value===null?null:nonNegativeInteger(value,label);
+}
+function quantity(value:number,unit:Unit,allowZero=false):number {
+ (allowZero?nonNegativeInteger:positiveInteger)(value,'Количество');
+ if((unit==='piece'||unit==='service')&&value%1000!==0)throw new Error('Для штучной позиции нужно целое количество.');
+ return value;
+}
+function makeLine(input:OrderLineInput):OrderLine {
+ if(!UNITS.includes(input.unit))throw new Error('Неизвестная единица измерения.');
+ const unitPrice=optionalMoney(input.unitPrice,'Цена'),unitCost=optionalMoney(input.unitCost,'Себестоимость');
+ const qty=quantity(input.quantityMilli,input.unit);
+ if(unitPrice!==null)lineAmount(unitPrice,qty);
+ if(unitCost!==null)lineAmount(unitCost,qty);
+ return {id:checkedId(input.id,'позиция'),label:checkedLabel(input.label),unit:input.unit,quantityMilli:qty,unitPrice,unitCost,fulfilledMilli:0,cancelledMilli:0};
+}
+export function createOrder(input:{businessId:string;id:string;clientId?:string|null;lines:readonly OrderLineInput[]}):Order {
+ const businessId=checkedId(input.businessId,'бизнес'),id=checkedId(input.id,'заказ');
+ const clientId=input.clientId==null?null:checkedId(input.clientId,'клиент');
+ if(!Array.isArray(input.lines)||input.lines.length<1||input.lines.length>1000)throw new Error('Добавьте от одной до 1000 позиций.');
+ const lines=input.lines.map(makeLine);
+ if(new Set(lines.map(l=>l.id)).size!==lines.length)throw new Error('Повторяющийся идентификатор позиции.');
+ const result:Order={businessId,id,clientId,lines,status:'draft',confirmed:false,revision:0,payments:[],operations:[]};
+ orderSummary(result); // Reject overflowing totals before recording any state.
+ return result;
+}
+const activeQuantity=(l:OrderLine)=>l.quantityMilli-l.cancelledMilli;
+const outstanding=(l:OrderLine)=>activeQuantity(l)-l.fulfilledMilli;
+function totalFor(lines:readonly OrderLine[],quantityFor:(l:OrderLine)=>number,priceFor:(l:OrderLine)=>number|null):number|null{
+ const amounts:number[]=[];
+ let incomplete=false;
+ for(const line of lines){
+  const qty=quantityFor(line);
+  if(qty===0)continue;
+  const price=priceFor(line);
+  if(price===null){incomplete=true;continue;}
+  amounts.push(lineAmount(price,qty));
+ }
+ const known=sumIntegers(amounts);
+ return incomplete?null:known;
+}
+export function orderSummary(order:Order):OrderSummary{
+ const total=totalFor(order.lines,activeQuantity,l=>l.unitPrice);
+ const received=sumIntegers(order.payments.filter(p=>p.kind==='received').map(p=>p.amount));
+ const refunded=sumIntegers(order.payments.filter(p=>p.kind==='refunded').map(p=>p.amount));
+ const netReceived=received-refunded;
+ if(netReceived<0)throw new Error('Возвращено больше, чем получено.');
+ const recognizedRevenue=totalFor(order.lines,l=>l.fulfilledMilli,l=>l.unitPrice);
+ const recognizedCost=totalFor(order.lines,l=>l.fulfilledMilli,l=>l.unitCost);
+ return {total,received,refunded,netReceived,remainingDue:total===null?null:Math.max(total-netReceived,0),refundDue:total===null?null:Math.max(netReceived-total,0),recognizedRevenue,recognizedCost,recognizedProfit:recognizedRevenue===null||recognizedCost===null?null:recognizedRevenue-recognizedCost};
+}
+function statusFor(lines:readonly OrderLine[],confirmed:boolean):OrderStatus{
+ if(!confirmed)return 'draft';
+ const finished=lines.every(l=>outstanding(l)===0);
+ const delivered=lines.some(l=>l.fulfilledMilli>0),cancelled=lines.some(l=>l.cancelledMilli>0);
+ if(finished)return !delivered?'cancelled':cancelled?'partially_completed':'completed';
+ return delivered||cancelled?'in_progress':'confirmed';
+}
+function fingerprint(action:OrderAction):string{
+ switch(action.type){
+  case 'confirm':case 'cancel_all':return JSON.stringify([action.type]);
+  case 'receive':case 'refund':return JSON.stringify([action.type,positiveInteger(action.amount,'Сумма')]);
+  case 'fulfill_line':case 'cancel_line':return JSON.stringify([action.type,checkedId(action.lineId,'позиция'),positiveInteger(action.quantityMilli,'Количество')]);
+  case 'set_price':return JSON.stringify([action.type,checkedId(action.lineId,'позиция'),optionalMoney(action.unitPrice,'Цена')]);
+  default:throw new Error('Неизвестная операция.');
+ }
+}
+function changeLine(lines:readonly OrderLine[],lineId:string,change:(line:OrderLine)=>OrderLine):readonly OrderLine[]{
+ const i=lines.findIndex(l=>l.id===lineId);
+ if(i===-1)throw new Error('Позиция не найдена.');
+ return lines.map((l,index)=>index===i?change(l):l);
+}
+export function applyOrderCommand(order:Order,command:OrderCommand):Order{
+ if(command.businessId!==order.businessId||command.orderId!==order.id)throw new Error('Операция относится к другому бизнесу или заказу.');
+ const opId=checkedId(command.opId,'операция');
+ const key=fingerprint(command.action);
+ const previous=order.operations.find(o=>o.id===opId);
+ if(previous){
+  if(previous.fingerprint!==key)throw new Error('Идентификатор операции уже занят другими данными.');
+  return order;
+ }
+ if(command.expectedRevision!==order.revision)throw new Error('Версия заказа изменилась. Проверьте текущие данные.');
+ const revision=positiveInteger(order.revision+1,'Версия');
+ const action=command.action;
+ let confirmed=order.confirmed,lines=order.lines,payments=order.payments;
+ switch(action.type){
+  case 'confirm':
+   if(confirmed)throw new Error('Заказ уже подтверждён.');
+   confirmed=true;break;
+  case 'receive':case 'refund':{
+   if(!confirmed)throw new Error('Сначала подтвердите заказ.');
+   const s=orderSummary(order);
+   if(s.total===null)throw new Error('Цена заказа ещё не согласована.');
+   const amount=positiveInteger(action.amount,'Сумма');
+   const limit=action.type==='receive'?s.remainingDue!:s.refundDue!;
+   if(amount>limit)throw new Error('Сумма превышает задолженность или обязательство возврата.');
+   payments=[...payments,{operationId:opId,kind:action.type==='receive'?'received':'refunded',amount}];
+   break;
+  }
+  case 'fulfill_line':case 'cancel_line':
+   if(!confirmed)throw new Error('Сначала подтвердите заказ.');
+   lines=changeLine(lines,action.lineId,l=>{
+    const amount=quantity(action.quantityMilli,l.unit);
+    if(amount>outstanding(l))throw new Error('Количество превышает оставшуюся часть заказа.');
+    return action.type==='fulfill_line'?{...l,fulfilledMilli:l.fulfilledMilli+amount}:{...l,cancelledMilli:l.cancelledMilli+amount};
+   });
+   break;
+  case 'cancel_all':
+   if(!confirmed)throw new Error('Сначала подтвердите заказ.');
+   if(lines.every(l=>outstanding(l)===0))throw new Error('В заказе нет невыполненных позиций.');
+   lines=lines.map(l=>({...l,cancelledMilli:l.cancelledMilli+outstanding(l)}));
+   break;
+  case 'set_price':
+   lines=changeLine(lines,action.lineId,l=>{
+    if(l.fulfilledMilli>0&&l.unitPrice!==null)throw new Error('Выполненная позиция сохраняет историческую цену. Нужна отдельная корректировка.');
+    if(activeQuantity(l)===0)throw new Error('Позиция отменена.');
+    const unitPrice=optionalMoney(action.unitPrice,'Цена');
+    if(unitPrice===null&&orderSummary(order).netReceived>0)throw new Error('Нельзя снять согласованную цену после оплаты.');
+    return {...l,unitPrice};
+   });
+   break;
+ }
+ const status=statusFor(lines,confirmed);
+ const next:Order={...order,confirmed,lines,payments,status,revision,operations:[...order.operations,{id:opId,fingerprint:key,revision}]};
+ orderSummary(next);
+ return next;
+}
+export function businessSummary(orders:readonly Order[]):{received:number;refunded:number;remainingDue:number|null;refundDue:number|null;knownRemainingDue:number;knownRefundDue:number;unknownPriceOrders:number}{
+ if(new Set(orders.map(o=>o.businessId)).size>1)throw new Error('Нельзя объединять разные бизнесы.');
+ if(new Set(orders.map(o=>o.id)).size!==orders.length)throw new Error('Заказ повторяется.');
+ const summaries=orders.filter(o=>o.confirmed).map(orderSummary);
+ const unknownPriceOrders=summaries.filter(s=>s.total===null).length;
+ const knownRemainingDue=sumIntegers(summaries.map(s=>s.remainingDue??0)),knownRefundDue=sumIntegers(summaries.map(s=>s.refundDue??0));
+ return {
+  received:sumIntegers(summaries.map(s=>s.received)),refunded:sumIntegers(summaries.map(s=>s.refunded)),
+  remainingDue:unknownPriceOrders?null:knownRemainingDue,refundDue:unknownPriceOrders?null:knownRefundDue,knownRemainingDue,knownRefundDue,unknownPriceOrders,
+ };
+}
