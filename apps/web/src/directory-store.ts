@@ -1,0 +1,218 @@
+import { createClient,type Client,type ClientInput } from '../../../packages/domain/src/clients.ts';
+import { createCatalogItem,type CatalogItem,type CatalogInput,type PriceRule } from '../../../packages/domain/src/catalog.ts';
+import { nonNegativeInteger,positiveInteger } from '../../../packages/domain/src/money.ts';
+
+const RECORDS='directory_records',OPERATIONS='directory_operations',WORKSPACE='workspace_state';
+const SCOPE='scope',ENTITY='entity',OP_KEYS='operation_keys';
+type Kind='client'|'catalog';
+type EntryByKind={client:Client;catalog:CatalogItem};
+type InputByKind={client:ClientInput;catalog:CatalogInput};
+type Entry=EntryByKind[Kind];
+type Envelope={businessId:string;kind:Kind;entityId:string;operationKeys:readonly string[];record:Entry};
+type Receipt={businessId:string;kind:Kind;entityId:string;opId:string;revision:number;fingerprint:string};
+const CLIENT_FIELDS=['businessId','id','name','phone','contact','note'];
+const CATALOG_FIELDS=['businessId','id','name','kind','unit','active','unitCost','priceRule'];
+function obj(value:unknown):value is Record<string,unknown>{return typeof value==='object'&&value!==null&&!Array.isArray(value);}
+function exact(value:unknown,keys:readonly string[]):value is Record<string,unknown>{return obj(value)&&Object.keys(value).length===keys.length&&keys.every(k=>Object.hasOwn(value,k));}
+function id(value:unknown):string{
+ if(typeof value!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(value))throw new Error('Некорректный идентификатор справочника.');
+ return value;
+}
+function integrity():Error{return new Error('Запись справочника и журнал операций не согласованы. Данные не изменены.');}
+const operationKey=(businessId:string,opId:string)=>businessId+':'+opId;
+function sameShape(value:unknown,canonical:unknown):boolean{
+ if(!obj(canonical))return value===canonical;
+ return exact(value,Object.keys(canonical))&&Object.entries(canonical).every(([key,wanted])=>sameShape(value[key],wanted));
+}
+function normalized<K extends Kind>(kind:K,input:unknown,revision:number):EntryByKind[K]{
+ const entry=kind==='client'?createClient(input as ClientInput):createCatalogItem(input as CatalogInput);
+ return {...entry,revision} as EntryByKind[K];
+}
+function canonical<K extends Kind>(kind:K,value:unknown):EntryByKind[K]{
+ if(!obj(value))throw integrity();
+ try{
+  const entry=normalized(kind,value,nonNegativeInteger(value.revision as number,'Версия'));
+  if(!sameShape(value,entry))throw integrity();
+  return entry;
+ }catch{throw integrity();}
+}
+function priceTuple(rule:PriceRule):readonly unknown[]{
+ switch(rule.kind){
+  case 'manual':return [rule.kind,rule.unitPrice];
+  case 'markup':return [rule.kind,rule.basisPoints];
+  case 'fixed_profit':return [rule.kind,rule.profit];
+ }
+}
+function fingerprint(kind:Kind,entry:Entry):string{
+ const root=[kind,entry.businessId,entry.id,entry.revision,entry.name];
+ if(kind==='client'&&'phone'in entry)return JSON.stringify([...root,entry.phone,entry.contact,entry.note]);
+ if(kind==='catalog'&&'priceRule'in entry)return JSON.stringify([...root,entry.kind,entry.unit,entry.active,entry.unitCost,entry.unitPrice,priceTuple(entry.priceRule)]);
+ throw integrity();
+}
+function decodeFingerprint(kind:Kind,value:string):Entry{
+ try{
+  const row:unknown=JSON.parse(value);
+  if(!Array.isArray(row)||row[0]!==kind)throw integrity();
+  const [,businessId,id,revision,name]=row;
+  let entry:Entry;
+  if(kind==='client'&&row.length===8){
+   entry=canonical(kind,{businessId,id,revision,name,phone:row[5],contact:row[6],note:row[7]});
+  }else if(kind==='catalog'&&row.length===11){
+   const rule:unknown=row[10];
+   if(!Array.isArray(rule)||rule.length!==2)throw integrity();
+   const priceRule=rule[0]==='manual'?{kind:rule[0],unitPrice:rule[1]}:rule[0]==='markup'?{kind:rule[0],basisPoints:rule[1]}:rule[0]==='fixed_profit'?{kind:rule[0],profit:rule[1]}:null;
+   if(!priceRule)throw integrity();
+   entry=canonical(kind,{businessId,id,revision,name,kind:row[5],unit:row[6],active:row[7],unitCost:row[8],unitPrice:row[9],priceRule});
+  }else throw integrity();
+  if(fingerprint(kind,entry)!==value)throw integrity();
+  return entry;
+ }catch{throw integrity();}
+}
+function validateEnvelope<K extends Kind>(kind:K,businessId:string,entityId:string,value:unknown,receipts:readonly unknown[]):{envelope:Envelope;entry:EntryByKind[K]}{
+ if(!exact(value,['businessId','kind','entityId','operationKeys','record'])||value.businessId!==businessId||value.kind!==kind||value.entityId!==entityId||!Array.isArray(value.operationKeys))throw integrity();
+ const entry=canonical(kind,value.record);
+ if(entry.id!==entityId||entry.businessId!==businessId||receipts.length!==entry.revision+1||value.operationKeys.length!==receipts.length)throw integrity();
+ const history=new Map<number,Receipt>(),ids=new Set<string>();
+ for(const row of receipts){
+  if(!exact(row,['businessId','kind','entityId','opId','revision','fingerprint'])||row.businessId!==businessId||row.kind!==kind||row.entityId!==entityId||typeof row.opId!=='string'||typeof row.revision!=='number'||typeof row.fingerprint!=='string')throw integrity();
+  const revision=nonNegativeInteger(row.revision,'Версия'),opId=id(row.opId);
+  if(revision>entry.revision||history.has(revision)||ids.has(opId))throw integrity();
+  const historical=decodeFingerprint(kind,row.fingerprint);
+  if(historical.businessId!==businessId||historical.id!==entityId||historical.revision!==revision)throw integrity();
+  history.set(revision,{businessId,kind,entityId,opId,revision,fingerprint:row.fingerprint});ids.add(opId);
+ }
+ const operationKeys:string[]=[];
+ for(let revision=0;revision<receipts.length;revision++){
+  const receipt=history.get(revision);
+  if(!receipt||value.operationKeys[revision]!==operationKey(businessId,receipt.opId))throw integrity();
+  operationKeys.push(operationKey(businessId,receipt.opId));
+ }
+ if(history.get(entry.revision)?.fingerprint!==fingerprint(kind,entry))throw integrity();
+ return {envelope:{businessId,kind,entityId,operationKeys,record:entry},entry};
+}
+function wantedEntry<K extends Kind>(kind:K,input:InputByKind[K],expected:number|null):EntryByKind[K]{
+ const fields=kind==='client'?CLIENT_FIELDS:CATALOG_FIELDS;
+ const raw:unknown=input;
+ if(!obj(raw)||Object.keys(raw).some(k=>!fields.includes(k)))throw new Error('Некорректные данные справочника.');
+ if(expected!==null&&fields.some(k=>!Object.hasOwn(raw,k)||raw[k]===undefined))throw new Error('Укажите все поля редактируемой записи.');
+ if(kind==='catalog'){
+  const rule=raw.priceRule;
+  if(!obj(rule)||!(rule.kind==='manual'?exact(rule,['kind','unitPrice']):rule.kind==='markup'?exact(rule,['kind','basisPoints']):rule.kind==='fixed_profit'?exact(rule,['kind','profit']):false))throw new Error('Некорректный способ расчёта цены.');
+ }
+ const revision=expected===null?0:positiveInteger(nonNegativeInteger(expected,'Версия')+1,'Версия');
+ return normalized(kind,input,revision);
+}
+
+export interface LocalDirectoryStore{
+ createLocalClient(input:ClientInput,opId:string):Promise<Client>;
+ updateLocalClient(input:Required<ClientInput>,expectedRevision:number,opId:string):Promise<Client>;
+ readLocalClient(id:string):Promise<Client|null>;
+ listLocalClients():Promise<Client[]>;
+ createLocalCatalogItem(input:CatalogInput,opId:string):Promise<CatalogItem>;
+ updateLocalCatalogItem(input:Required<CatalogInput>,expectedRevision:number,opId:string):Promise<CatalogItem>;
+ readLocalCatalogItem(id:string):Promise<CatalogItem|null>;
+ listLocalCatalogItems():Promise<CatalogItem[]>;
+}
+export function createDirectoryStores(db:IDBDatabase){
+ if(!db.objectStoreNames.contains(RECORDS)){
+  const records=db.createObjectStore(RECORDS,{keyPath:['businessId','kind','entityId']});
+  records.createIndex(SCOPE,['businessId','kind']);records.createIndex(OP_KEYS,'operationKeys',{multiEntry:true,unique:true});
+ }
+ if(!db.objectStoreNames.contains(OPERATIONS)){
+  const operations=db.createObjectStore(OPERATIONS,{keyPath:['businessId','opId']});
+  operations.createIndex(ENTITY,['businessId','kind','entityId']);operations.createIndex(SCOPE,['businessId','kind']);
+ }
+}
+type TxContext={
+ businessId:string;records:IDBObjectStore;operations:IDBObjectStore;
+ read:<T>(request:IDBRequest<T>,success:(value:T)=>void)=>void;
+};
+type Loaded<K extends Kind>={envelope:Envelope;entry:EntryByKind[K]};
+export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=>string,isClosed:()=>boolean):LocalDirectoryStore{
+ function run<T>(write:boolean,work:(ctx:TxContext,finish:(value:T)=>void)=>void):Promise<T>{
+  return new Promise((resolve,reject)=>{
+   if(isClosed()){reject(new Error('Локальная база закрыта или обновлена.'));return;}
+   const tx=db.transaction([WORKSPACE,RECORDS,OPERATIONS],write?'readwrite':'readonly');
+   const records=tx.objectStore(RECORDS),operations=tx.objectStore(OPERATIONS);
+   let result:T,completed=false,failure:unknown;
+   function fail(error:unknown){
+    failure=error instanceof DOMException&&error.name==='TransactionInactiveError'?new Error('Сохранение прервано.',{cause:error}):error;
+    try{tx.abort();}catch{}
+   }
+   function read<R>(request:IDBRequest<R>,success:(value:R)=>void){request.onsuccess=()=>{try{success(request.result);}catch(error){fail(error);}};}
+   tx.oncomplete=()=>completed?resolve(result):reject(failure??new Error('Операция справочника не подтверждена.'));
+   tx.onabort=()=>reject(failure??tx.error??new Error('Сохранение прервано.'));
+   read(tx.objectStore(WORKSPACE).get('current'),raw=>{
+    const businessId=readWorkspaceId(raw);
+    work({businessId,records,operations,read},value=>{result=value;completed=true;});
+   });
+  });
+ }
+ function readEnvelope<K extends Kind>(ctx:TxContext,kind:K,entityId:string,then:(loaded:Loaded<K>|null)=>void){
+  const key=[ctx.businessId,kind,entityId];
+  ctx.read(ctx.records.get(key),raw=>ctx.read(ctx.operations.index(ENTITY).getAll(key),receipts=>{
+   if(raw===undefined){if(receipts.length)throw integrity();then(null);return;}
+   then(validateEnvelope(kind,ctx.businessId,entityId,raw,receipts));
+  }));
+ }
+ function mutate<K extends Kind>(kind:K,input:InputByKind[K],opId:string,mode:'create'|'edit',revision?:number):Promise<EntryByKind[K]>{
+  return run<EntryByKind[K]>(true,(ctx,finish)=>{
+   const expected=mode==='create'?null:nonNegativeInteger(revision as number,'Версия');
+   const next=wantedEntry(kind,input,expected),checkedOp=id(opId);
+   if(next.businessId!==ctx.businessId)throw new Error('Запись относится к другому бизнесу.');
+   const businessId=ctx.businessId,entityId=next.id,key=operationKey(businessId,checkedOp);
+   const receipt:Receipt={businessId,kind,entityId,opId:checkedOp,revision:next.revision,fingerprint:fingerprint(kind,next)};
+   ctx.read(ctx.operations.get([businessId,checkedOp]),existingReceipt=>{
+    if(existingReceipt!==undefined){
+     if(!sameShape(existingReceipt,receipt))throw new Error('Идентификатор операции уже занят другими данными.');
+     readEnvelope(ctx,kind,entityId,loaded=>{
+      if(!loaded||!loaded.envelope.operationKeys.includes(key))throw integrity();
+      finish(loaded.entry);
+     });return;
+    }
+    ctx.read(ctx.records.index(OP_KEYS).get(key),allocated=>{
+     if(allocated!==undefined)throw integrity();
+     readEnvelope(ctx,kind,entityId,loaded=>{
+      if(expected===null&&loaded!==null)throw new Error('Запись с таким идентификатором уже существует.');
+      if(expected!==null&&(!loaded||loaded.entry.revision!==expected))throw new Error('Версия записи изменилась. Проверьте текущие данные.');
+      const envelope:Envelope={businessId,kind,entityId,operationKeys:[...(loaded?.envelope.operationKeys??[]),key],record:next};
+      if(expected===null)ctx.records.add(envelope);else ctx.records.put(envelope);
+      ctx.operations.add(receipt);finish(next);
+     });
+    });
+   });
+  });
+ }
+ function readEntry<K extends Kind>(kind:K,entityId:string):Promise<EntryByKind[K]|null>{
+  return run(false,(ctx,finish)=>readEnvelope(ctx,kind,id(entityId),loaded=>finish(loaded?.entry??null)));
+ }
+ function list<K extends Kind>(kind:K):Promise<EntryByKind[K][]> {
+  return run(false,(ctx,finish)=>{
+   const key=[ctx.businessId,kind];
+   ctx.read(ctx.records.index(SCOPE).getAll(key),rows=>ctx.read(ctx.operations.index(SCOPE).getAll(key),receipts=>{
+    const byEntity=new Map<string,unknown[]>();
+    for(const receipt of receipts){
+     if(!obj(receipt))throw integrity();
+     const entityId=id(receipt.entityId),group=byEntity.get(entityId)??[];
+     group.push(receipt);byEntity.set(entityId,group);
+    }
+    const entries=rows.map(raw=>{
+     if(!obj(raw))throw integrity();
+     const entityId=id(raw.entityId),own=byEntity.get(entityId)??[];
+     byEntity.delete(entityId);
+     return validateEnvelope(kind,ctx.businessId,entityId,raw,own).entry;
+    });
+    if(byEntity.size)throw integrity();
+    finish(entries);
+   }));
+  });
+ }
+ return {
+  createLocalClient:(input,opId)=>mutate('client',input,opId,'create'),
+  updateLocalClient:(input,revision,opId)=>mutate('client',input,opId,'edit',revision),
+  readLocalClient:entityId=>readEntry('client',entityId),listLocalClients:()=>list('client'),
+  createLocalCatalogItem:(input,opId)=>mutate('catalog',input,opId,'create'),
+  updateLocalCatalogItem:(input,revision,opId)=>mutate('catalog',input,opId,'edit',revision),
+  readLocalCatalogItem:entityId=>readEntry('catalog',entityId),listLocalCatalogItems:()=>list('catalog'),
+ };
+}

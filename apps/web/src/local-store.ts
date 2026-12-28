@@ -1,6 +1,7 @@
 import { createWorkspace, initialState, PROFILES, validateSnapshot, type ProfileId, type WorkspaceState } from '../../../packages/domain/src/workspace.ts';
 
 import { createOrderStores,makeOrderStore,type LocalOrderStore } from './order-store.ts';
+import { createDirectoryStores,makeDirectoryStore,type LocalDirectoryStore } from './directory-store.ts';
 
 export type StateRecord = { readonly revision: number; readonly state: WorkspaceState };
 export type SetupDraft = { readonly name: string; readonly profile: ProfileId };
@@ -27,7 +28,7 @@ const STORE = 'workspace_state';
 const KEY = 'current';
 const DRAFT_KEY = 'setup_draft';
 const journalKey = (revision: number) => 'journal:' + String(revision).padStart(16,'0');
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const initialRecord = (): StateRecord => ({ revision: 0, state: initialState() });
 function validateRecord(value: unknown): StateRecord {
   if (typeof value !== 'object' || value === null || !('revision' in value) || !('state' in value) ||
@@ -61,7 +62,7 @@ function validateDraft(value: unknown): SetupDraft {
   if (typeof value !== 'object' || value === null || !('name' in value) || !('profile' in value) || typeof value.name !== 'string' || value.name.length > 100 || typeof value.profile !== 'string' || !Object.hasOwn(PROFILES,value.profile)) throw new Error('Некорректный черновик.');
   return { name:value.name,profile:value.profile as ProfileId };
 }
-export interface LocalStore extends LocalOrderStore {
+export interface LocalStore extends LocalOrderStore,LocalDirectoryStore {
   saveSetupDraft(draft: Partial<SetupDraft>): Promise<void>;
   readSetupDraft(): Promise<SetupDraft | null>;
   readJournal(): Promise<JournalEntry[]>;
@@ -80,6 +81,7 @@ export function openLocalStore(factory: IDBFactory = indexedDB, name = 'business
     let migrationError: unknown;
     request.onupgradeneeded = event => {
       createOrderStores(request.result);
+      createDirectoryStores(request.result);
       if (!request.result.objectStoreNames.contains(STORE)) {
         request.result.createObjectStore(STORE);
       } else if (event.oldVersion === 1) {
@@ -215,13 +217,15 @@ function makeStore(db: IDBDatabase): LocalStore {
       tx.onabort=()=>reject(tx.error??new Error('Чтение журнала прервано.'));
     });
   }
-  const orderStore=makeOrderStore(db,raw=>{
+  const readWorkspaceId=(raw:unknown)=>{
     const state=raw===undefined?initialRecord():validateRecord(raw);
     if(!state.state.workspace)throw new Error('Сначала создайте бизнес.');
     return state.state.workspace.id;
-  },()=>closed);
+  };
+  const orderStore=makeOrderStore(db,readWorkspaceId,()=>closed);
+  const directoryStore=makeDirectoryStore(db,readWorkspaceId,()=>closed);
   return {
-    ...orderStore,
+    ...orderStore,...directoryStore,
     saveSetupDraft:saveDraft, readSetupDraft:readDraft, readJournal,
     createFromDraft:(id,expected)=>run(true,current=>createWorkspace(current.state,id,expected.name,expected.profile),validateDraft(expected)),
     readState: () => run(false),
