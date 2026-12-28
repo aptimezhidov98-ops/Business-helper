@@ -1,5 +1,7 @@
 import { createWorkspace, initialState, PROFILES, validateSnapshot, type ProfileId, type WorkspaceState } from '../../../packages/domain/src/workspace.ts';
 
+import { createOrderStores,makeOrderStore,type LocalOrderStore } from './order-store.ts';
+
 export type StateRecord = { readonly revision: number; readonly state: WorkspaceState };
 export type SetupDraft = { readonly name: string; readonly profile: ProfileId };
 export type JournalEntry = { readonly revision: number; readonly businessId: string | null };
@@ -25,7 +27,7 @@ const STORE = 'workspace_state';
 const KEY = 'current';
 const DRAFT_KEY = 'setup_draft';
 const journalKey = (revision: number) => 'journal:' + String(revision).padStart(16,'0');
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const initialRecord = (): StateRecord => ({ revision: 0, state: initialState() });
 function validateRecord(value: unknown): StateRecord {
   if (typeof value !== 'object' || value === null || !('revision' in value) || !('state' in value) ||
@@ -59,7 +61,7 @@ function validateDraft(value: unknown): SetupDraft {
   if (typeof value !== 'object' || value === null || !('name' in value) || !('profile' in value) || typeof value.name !== 'string' || value.name.length > 100 || typeof value.profile !== 'string' || !Object.hasOwn(PROFILES,value.profile)) throw new Error('Некорректный черновик.');
   return { name:value.name,profile:value.profile as ProfileId };
 }
-export interface LocalStore {
+export interface LocalStore extends LocalOrderStore {
   saveSetupDraft(draft: Partial<SetupDraft>): Promise<void>;
   readSetupDraft(): Promise<SetupDraft | null>;
   readJournal(): Promise<JournalEntry[]>;
@@ -77,6 +79,7 @@ export function openLocalStore(factory: IDBFactory = indexedDB, name = 'business
     let refused = false;
     let migrationError: unknown;
     request.onupgradeneeded = event => {
+      createOrderStores(request.result);
       if (!request.result.objectStoreNames.contains(STORE)) {
         request.result.createObjectStore(STORE);
       } else if (event.oldVersion === 1) {
@@ -128,6 +131,7 @@ function makeStore(db: IDBDatabase): LocalStore {
       function apply(current:StateRecord) {
         if (!write || !change) { result = current; return; }
         const state = validateSnapshot(change(current));
+        if(current.state.workspace&&state.workspace?.id!==current.state.workspace.id)throw new Error('Нельзя заменить идентификатор действующего бизнеса.');
         if (current.revision === Number.MAX_SAFE_INTEGER) throw new Error('Достигнут предел версий.');
         result = { revision: current.revision + 1, state };
         // The state, revision journal and removal of a completed setup draft commit together.
@@ -211,7 +215,13 @@ function makeStore(db: IDBDatabase): LocalStore {
       tx.onabort=()=>reject(tx.error??new Error('Чтение журнала прервано.'));
     });
   }
+  const orderStore=makeOrderStore(db,raw=>{
+    const state=raw===undefined?initialRecord():validateRecord(raw);
+    if(!state.state.workspace)throw new Error('Сначала создайте бизнес.');
+    return state.state.workspace.id;
+  },()=>closed);
   return {
+    ...orderStore,
     saveSetupDraft:saveDraft, readSetupDraft:readDraft, readJournal,
     createFromDraft:(id,expected)=>run(true,current=>createWorkspace(current.state,id,expected.name,expected.profile),validateDraft(expected)),
     readState: () => run(false),

@@ -55,7 +55,8 @@ function makeLine(input:OrderLineInput):OrderLine {
  if(unitCost!==null)lineAmount(unitCost,qty);
  return {id:checkedId(input.id,'позиция'),label:checkedLabel(input.label),unit:input.unit,quantityMilli:qty,unitPrice,unitCost,fulfilledMilli:0,cancelledMilli:0};
 }
-export function createOrder(input:{businessId:string;id:string;clientId?:string|null;lines:readonly OrderLineInput[]}):Order {
+export type OrderInput={readonly businessId:string;readonly id:string;readonly clientId?:string|null;readonly lines:readonly OrderLineInput[]};
+export function createOrder(input:OrderInput):Order {
  const businessId=checkedId(input.businessId,'бизнес'),id=checkedId(input.id,'заказ');
  const clientId=input.clientId==null?null:checkedId(input.clientId,'клиент');
  if(!Array.isArray(input.lines)||input.lines.length<1||input.lines.length>1000)throw new Error('Добавьте от одной до 1000 позиций.');
@@ -97,13 +98,22 @@ function statusFor(lines:readonly OrderLine[],confirmed:boolean):OrderStatus{
  if(finished)return !delivered?'cancelled':cancelled?'partially_completed':'completed';
  return delivered||cancelled?'in_progress':'confirmed';
 }
-function fingerprint(action:OrderAction):string{
+export function normalizeOrderAction(action:OrderAction):OrderAction{
  switch(action.type){
-  case 'confirm':case 'cancel_all':return JSON.stringify([action.type]);
-  case 'receive':case 'refund':return JSON.stringify([action.type,positiveInteger(action.amount,'Сумма')]);
-  case 'fulfill_line':case 'cancel_line':return JSON.stringify([action.type,checkedId(action.lineId,'позиция'),positiveInteger(action.quantityMilli,'Количество')]);
-  case 'set_price':return JSON.stringify([action.type,checkedId(action.lineId,'позиция'),optionalMoney(action.unitPrice,'Цена')]);
+  case 'confirm':case 'cancel_all':return {type:action.type};
+  case 'receive':case 'refund':return {type:action.type,amount:positiveInteger(action.amount,'Сумма')};
+  case 'fulfill_line':case 'cancel_line':return {type:action.type,lineId:checkedId(action.lineId,'позиция'),quantityMilli:positiveInteger(action.quantityMilli,'Количество')};
+  case 'set_price':return {type:action.type,lineId:checkedId(action.lineId,'позиция'),unitPrice:optionalMoney(action.unitPrice,'Цена')};
   default:throw new Error('Неизвестная операция.');
+ }
+}
+export function orderActionFingerprint(action:OrderAction):string{
+ const normalized=normalizeOrderAction(action);
+ switch(normalized.type){
+  case 'confirm':case 'cancel_all':return JSON.stringify([normalized.type]);
+  case 'receive':case 'refund':return JSON.stringify([normalized.type,normalized.amount]);
+  case 'fulfill_line':case 'cancel_line':return JSON.stringify([normalized.type,normalized.lineId,normalized.quantityMilli]);
+  case 'set_price':return JSON.stringify([normalized.type,normalized.lineId,normalized.unitPrice]);
  }
 }
 function changeLine(lines:readonly OrderLine[],lineId:string,change:(line:OrderLine)=>OrderLine):readonly OrderLine[]{
@@ -114,7 +124,7 @@ function changeLine(lines:readonly OrderLine[],lineId:string,change:(line:OrderL
 export function applyOrderCommand(order:Order,command:OrderCommand):Order{
  if(command.businessId!==order.businessId||command.orderId!==order.id)throw new Error('Операция относится к другому бизнесу или заказу.');
  const opId=checkedId(command.opId,'операция');
- const key=fingerprint(command.action);
+ const key=orderActionFingerprint(command.action);
  const previous=order.operations.find(o=>o.id===opId);
  if(previous){
   if(previous.fingerprint!==key)throw new Error('Идентификатор операции уже занят другими данными.');
