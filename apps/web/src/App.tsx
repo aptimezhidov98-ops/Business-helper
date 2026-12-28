@@ -4,6 +4,10 @@ import {
   selectPage, setCard, setModuleEnabled, setProfile, setTheme, THEMES,
   type CardSize, type ModuleId, type PageId, type ProfileId, type ThemeId, type WorkspaceState,
 } from '../../../packages/domain/src/workspace.ts';
+import { OrdersPanel, ORDER_CHANNEL } from './OrdersPanel.tsx';
+import { orderDashboard } from './order-view.ts';
+import { formatMoney } from '../../../packages/domain/src/money.ts';
+import type { Order } from '../../../packages/domain/src/orders.ts';
 import { dashboardOverview, dashboardTitle } from '../../../packages/domain/src/dashboard.ts';
 import { openLocalStore, validateBackup, DraftConflictError, type LocalBackup, type LocalStore, type StateRecord, type SetupDraft } from './local-store.ts';
 
@@ -32,8 +36,12 @@ export function App() {
   const [name, setName] = useState('');
   const [profile, setNewProfile] = useState<ProfileId>('universal');
   const [allNav, setAllNav] = useState(false);
+  const [windowPage,setWindowPage]=useState<PageId|null>(null);
   const [backup, setBackup] = useState<{ value: LocalBackup; revision: number } | null>(null);
   const [retry, setRetry] = useState(0);
+  const [actualOrders,setActualOrders]=useState<Order[]|null>(null);
+  const orderRefreshSeq=useRef(0);
+  const orderInteraction=useRef({dirty:false,busy:false});
   const [draftStatus,setDraftStatus] = useState('');
   const draftSequence = useRef(0);
   const draftPending = useRef(false);
@@ -44,7 +52,7 @@ export function App() {
   const dialog = useRef<HTMLDialogElement>(null);
   const view = demo ?? record.state;
   const w = view.workspace;
-  const page = w?.page ?? 'home';
+  const page = demo ? (w?.page??'home') : (windowPage??w?.page??'home');
 
   async function refreshFromStore() {
     const store=repository.current;
@@ -72,6 +80,7 @@ export function App() {
         const draft = current.state.workspace ? null : await store.readSetupDraft();
         if (cancelled) return;
         setRecord(prev=>prev.revision<=current.revision?current:prev);
+        setWindowPage(prev=>prev??current.state.workspace?.page??'home');
         if(draft){setName(draft.name);setNewProfile(draft.profile);setDraftStatus('Черновик сохранён на устройстве');}
         setReady(true); setErr('');
       } catch (e) { if (!cancelled) setErr(message(e)); }
@@ -129,14 +138,36 @@ export function App() {
     const id = crypto.randomUUID();
     if(await commit(s => createWorkspace(s, id, name, profile),{id,expected:{name,profile}})) {draftSequence.current++;draftPending.current=false;pendingDraft.current={};setDraftStatus('');}
   }
+  async function refreshOrders(){
+    if(demo||!record.state.workspace||!repository.current){setActualOrders(null);return;}
+    const store=repository.current,seq=++orderRefreshSeq.current;
+    try{const rows=await store.listLocalOrders();if(seq===orderRefreshSeq.current&&repository.current===store)setActualOrders(rows);}
+    catch{if(seq===orderRefreshSeq.current)setActualOrders(null);}
+  }
+  useEffect(()=>{
+    if(!ready)return;
+    void refreshOrders();
+    if(demo)return;
+    const bc='BroadcastChannel'in window?new BroadcastChannel(ORDER_CHANNEL):null;
+    if(bc)bc.onmessage=e=>{if(e.data?.businessId===record.state.workspace?.id)void refreshOrders();};
+    const focus=()=>void refreshOrders();window.addEventListener('focus',focus);
+    return()=>{bc?.close();orderRefreshSeq.current++;window.removeEventListener('focus',focus);};
+  },[ready,record.state.workspace?.id,demo,page]);
+  function canLeaveOrders(){
+    if(page!=='orders')return true;
+    if(orderInteraction.current.busy){setErr('Дождитесь сохранения заказа.');return false;}
+    return !orderInteraction.current.dirty||window.confirm('В заказах есть несохранённые данные. Уйти без сохранения?');
+  }
   function navigate(target: PageId) {
+    if(target!==page&&!canLeaveOrders())return;
     setAllNav(false);
-    void commit(s => selectPage(s, target));
+    void commit(s => selectPage(s, target)).then(ok=>{if(ok&&!demo)setWindowPage(target);});
   }
   function enterDemo() {
     setErr(''); setAllNav(false); setDemo(createDemoState(record.state.theme));
   }
   function leaveDemo() {
+    if(!canLeaveOrders())return;
     setErr(''); setDemo(null); setAllNav(false);
   }
   async function download() {
@@ -205,6 +236,14 @@ export function App() {
   const navButton = (target: PageId) => <button type="button" key={target} disabled={busy} className={'nav '+(target===page?'active':'')} aria-current={target===page?'page':undefined} onClick={()=>navigate(target)}><span aria-hidden="true">{icons[target]}</span><span>{pageName(target)}</span></button>;
   const mobilePages = [...new Set<PageId>(['home',...PROFILES[w.profile].primary.filter(m=>w.modules.includes(m)).slice(0,3)])];
   const overview = dashboardOverview(view);
+  const localToday=new Date();
+  const today=[localToday.getFullYear(),String(localToday.getMonth()+1).padStart(2,'0'),String(localToday.getDate()).padStart(2,'0')].join('-');
+  const actual=!demo&&actualOrders!==null?orderDashboard(actualOrders,today):null;
+  const actualWidgets:Partial<Record<ModuleId,{value:string;status:string;detail:string}>>=actual?{
+    orders:{value:String(actual.openCount),status:'активных заказов',detail:actual.draftCount+' черновиков · '+actual.overdueCount+' просрочено'},
+    calendar:{value:String(actual.todayCount),status:'сроков сегодня',detail:actual.next?'Ближайший: '+actual.next.title+' · '+actual.next.dueDate:'Нет открытых заказов со сроком'},
+    finance:{value:formatMoney(Math.abs(actual.finance.received-actual.finance.refunded)),status:actual.finance.received>=actual.finance.refunded?'чистые поступления':'чистые возвраты',detail:actual.finance.unknownPriceOrders? 'Известно к получению: '+formatMoney(actual.finance.knownRemainingDue)+' · К возврату: '+formatMoney(actual.finance.knownRefundDue)+' · Итог неполный: '+actual.finance.unknownPriceOrders+' без цены':'К получению: '+formatMoney(actual.finance.remainingDue!)+' · К возврату: '+formatMoney(actual.finance.refundDue!)}
+  }:{};
   const rawCards = w.cards;
 
   return <div className="layout">
@@ -218,16 +257,16 @@ export function App() {
       {notice}
       {page==='home' ? <>
         <div className="heading"><div><p className="eyebrow">Ваш бизнес</p><h1>{view.theme==='desk'?'Рабочий стол':THEMES[view.theme]}</h1><p className="muted">{PROFILES[w.profile].description}</p></div><button className="btn secondary" onClick={()=>navigate('settings')}>Настроить главную</button></div>
-        <section className="overview-intro"><div><p className="eyebrow">Сводка бизнеса</p><h2>{new Date().toLocaleDateString('ru-RU',{weekday:'long',day:'numeric',month:'long'})}</h2><p className="muted">Рабочие показатели появятся после подключения модулей. Сейчас можно настроить рабочее пространство.</p></div><span className="status">Локальная версия</span></section>
+        <section className="overview-intro"><div><p className="eyebrow">Сводка бизнеса</p><h2>{new Date().toLocaleDateString('ru-RU',{weekday:'long',day:'numeric',month:'long'})}</h2><p className="muted">{actual?'Показатели заказов обновляются по локальным данным. Остальные разделы подключаются последовательно.':'Рабочие показатели появятся после подключения модулей. Сейчас можно настроить рабочее пространство.'}</p></div><span className="status">Локальная версия</span></section>
         <div className={'grid card-grid layout-'+view.theme} aria-label="Сводка показателей">
           {overview.widgets.map(widget=><section key={widget.module} className={'card overview-card '+widget.size+(widget.featured?' featured':'')} data-widget={widget.module}>
             <div className="overview-heading"><span className="overview-icon" aria-hidden="true">{icons[widget.module]}</span><h2>{widget.title}</h2></div>
-            <div className="overview-value"><span aria-hidden="true">—</span><span className="muted">{widget.status}</span></div>
-            <p className="muted">{widget.detail}</p>
+            <div className="overview-value"><span aria-hidden={actualWidgets[widget.module]?undefined:true}>{actualWidgets[widget.module]?.value??"—"}</span><span className="muted">{actualWidgets[widget.module]?.status??widget.status}</span></div>
+            <p className="muted">{actualWidgets[widget.module]?.detail??widget.detail}</p>
           </section>)}
         </div>
         {!overview.widgets.length && <section className="card"><h2>Показатели скрыты</h2><button className="btn" onClick={()=>navigate('settings')}>Настроить карточки</button></section>}
-      </> : page==='settings' ? <><div className="heading"><div><h1>Настройки</h1><p className="muted">Данные, оформление и разделы</p></div></div>
+      </> : page==='orders' ? <OrdersPanel key={(demo?'demo':'local')+':'+w.id} store={demo?null:repository.current} businessId={w.id} demo={!!demo} onChanged={()=>void refreshOrders()} onInteractionState={(dirty,busy)=>{orderInteraction.current={dirty,busy};}}/> : page==='settings' ? <><div className="heading"><div><h1>Настройки</h1><p className="muted">Данные, оформление и разделы</p></div></div>
         <div className="grid settings-grid">
         <section className="card"><h2>Сфера бизнеса</h2><label className="form">Профиль<select disabled={busy} value={w.profile} onChange={e=>{const profile=e.target.value as ProfileId;void commit(s=>setProfile(s,profile));}}>{profiles.map(([id,p])=><option key={id} value={id}>{p.name}</option>)}</select></label><p className="muted">Профиль меняет меню, но сохраняет рабочие данные.</p></section>
         <section className="card"><h2>Оформление</h2>{themePicker}</section>

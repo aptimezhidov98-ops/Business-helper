@@ -166,3 +166,13 @@ test('creation receipt and orphaned operation are checked rather than silently i
  await assert.rejects(a.listLocalOrders(),/истори|журнал|подтвержден/i);
  db.close();a.close();
 });
+test('canonical creation and replay preserve order details and draft revisions',async()=>{
+ const f=new IDBFactory(),a=await seeded(f);
+ let o=await a.createLocalOrder({...initial(),title:'Торт',dueDate:'2027-01-03',notes:'Без орехов',createdAt:'2026-12-28T18:00:00.000Z'},'new');
+ o=await a.applyLocalOrder(cmd(o.id,'edit',o.revision,{type:'replace_draft',title:'Торт исправлен',dueDate:'2027-01-04',notes:'Дизайн',clientId:null,lines:[{id:'one',label:'Тест',unit:'piece',quantityMilli:2000,unitPrice:200000,unitCost:null}]}));
+ a.close();const b=await open(f);
+ assert.deepEqual(await b.readLocalOrder(o.id),o);assert.equal(o.dueDate,'2027-01-04');
+ assert.equal(orderSummary(o).total,400000);
+ await assert.rejects(b.createLocalOrder({...initial(),title:'Другой заголовок',dueDate:'2027-01-03',notes:'Без орехов',createdAt:'2026-12-28T18:00:00.000Z'},'new'),/операц/i);
+ b.close();
+});

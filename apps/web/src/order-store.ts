@@ -14,10 +14,13 @@ function id(value:string):string{
 }
 const opKey=(businessId:string,opId:string)=>businessId+':'+opId;
 function normalizedInitial(order:Order):OrderInput{
- return {businessId:order.businessId,id:order.id,clientId:order.clientId,lines:order.lines.map(l=>({id:l.id,label:l.label,unit:l.unit,quantityMilli:l.quantityMilli,unitPrice:l.unitPrice,unitCost:l.unitCost}))};
+ return {businessId:order.businessId,id:order.id,clientId:order.clientId,title:order.title,dueDate:order.dueDate,notes:order.notes,createdAt:order.createdAt,lines:order.lines.map(l=>({id:l.id,label:l.label,unit:l.unit,quantityMilli:l.quantityMilli,unitPrice:l.unitPrice,unitCost:l.unitCost}))};
 }
 function creationFingerprint(initial:OrderInput):string{
- return JSON.stringify([initial.businessId,initial.id,initial.clientId,initial.lines.map(l=>[l.id,l.label,l.unit,l.quantityMilli,l.unitPrice,l.unitCost])]);
+ const root=[initial.businessId,initial.id,initial.clientId??null,initial.lines.map(l=>[l.id,l.label,l.unit,l.quantityMilli,l.unitPrice,l.unitCost])];
+ const metadata=[initial.title??initial.lines[0].label,initial.dueDate??null,initial.notes??'',initial.createdAt??null];
+ // Preserve the established fingerprint for old default-metadata orders.
+ return JSON.stringify(metadata[0]===initial.lines[0].label&&metadata[1]===null&&metadata[2]===''&&metadata[3]===null?root:[...root,...metadata]);
 }
 function integrityError():Error{return new Error('История заказа и журнал подтверждений не совпадают. Данные не изменены.');}
 function verifyReceipt(actual:unknown,expected:Receipt,checkRevision:boolean):boolean{

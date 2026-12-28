@@ -14,16 +14,19 @@ export type OrderLineInput = {
 export type OrderLine = OrderLineInput & {readonly fulfilledMilli:number;readonly cancelledMilli:number};
 export type OrderStatus='draft'|'confirmed'|'in_progress'|'completed'|'cancelled'|'partially_completed';
 export type PaymentEntry={readonly operationId:string;readonly kind:'received'|'refunded';readonly amount:number};
+export type OrderDetails={readonly title:string;readonly dueDate:string|null;readonly notes:string;readonly clientId:string|null};
 export type OrderAction=
  | {readonly type:'confirm'}
  | {readonly type:'receive'|'refund';readonly amount:number}
  | {readonly type:'fulfill_line'|'cancel_line';readonly lineId:string;readonly quantityMilli:number}
  | {readonly type:'cancel_all'}
- | {readonly type:'set_price';readonly lineId:string;readonly unitPrice:number|null};
+ | {readonly type:'set_price';readonly lineId:string;readonly unitPrice:number|null}
+ | ({readonly type:'set_details'} & OrderDetails)
+ | ({readonly type:'replace_draft';readonly lines:readonly OrderLineInput[]} & OrderDetails);
 export type OrderCommand={readonly businessId:string;readonly orderId:string;readonly opId:string;readonly expectedRevision:number;readonly action:OrderAction};
 export type OperationEntry={readonly id:string;readonly fingerprint:string;readonly revision:number};
 export type Order = {
- readonly businessId:string;readonly id:string;readonly clientId:string|null;readonly lines:readonly OrderLine[];
+ readonly businessId:string;readonly id:string;readonly clientId:string|null;readonly title:string;readonly dueDate:string|null;readonly notes:string;readonly createdAt:string|null;readonly lines:readonly OrderLine[];
  readonly status:OrderStatus;readonly confirmed:boolean;readonly revision:number;readonly payments:readonly PaymentEntry[];readonly operations:readonly OperationEntry[];
 };
 export type OrderSummary={
@@ -55,14 +58,39 @@ function makeLine(input:OrderLineInput):OrderLine {
  if(unitCost!==null)lineAmount(unitCost,qty);
  return {id:checkedId(input.id,'позиция'),label:checkedLabel(input.label),unit:input.unit,quantityMilli:qty,unitPrice,unitCost,fulfilledMilli:0,cancelledMilli:0};
 }
-export type OrderInput={readonly businessId:string;readonly id:string;readonly clientId?:string|null;readonly lines:readonly OrderLineInput[]};
+function makeLines(inputs:readonly OrderLineInput[]):OrderLine[]{
+ if(!Array.isArray(inputs)||inputs.length<1||inputs.length>1000)throw new Error('Добавьте от одной до 1000 позиций.');
+ const lines=inputs.map(makeLine);
+ if(new Set(lines.map(l=>l.id)).size!==lines.length)throw new Error('Повторяющийся идентификатор позиции.');
+ return lines;
+}
+export function normalizedLineInput(l:OrderLine):OrderLineInput {
+ return {id:l.id,label:l.label,unit:l.unit,quantityMilli:l.quantityMilli,unitPrice:l.unitPrice,unitCost:l.unitCost};
+}
+function dateOnly(value:string|null):string|null{
+ if(value===null)return null;
+ if(typeof value!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(value))throw new Error('Некорректная дата срока.');
+ const parsed=new Date(value+'T00:00:00.000Z');
+ if(!Number.isFinite(parsed.getTime())||parsed.toISOString().slice(0,10)!==value)throw new Error('Некорректная дата срока.');
+ return value;
+}
+function timestamp(value:string|null):string|null{
+ if(value===null)return null;
+ if(typeof value!=='string')throw new Error('Некорректная дата создания.');
+ const parsed=new Date(value);
+ if(!Number.isFinite(parsed.getTime())||parsed.toISOString()!==value)throw new Error('Некорректная дата создания.');
+ return value;
+}
+function details(d:OrderDetails):OrderDetails{
+ if(typeof d.notes!=='string'||d.notes.length>2000)throw new Error('Комментарий не должен быть длиннее 2000 символов.');
+ return {title:checkedLabel(d.title),dueDate:dateOnly(d.dueDate),notes:d.notes,clientId:d.clientId===null?null:checkedId(d.clientId,'клиент')};
+}
+export type OrderInput={readonly businessId:string;readonly id:string;readonly clientId?:string|null;readonly title?:string;readonly dueDate?:string|null;readonly notes?:string;readonly createdAt?:string|null;readonly lines:readonly OrderLineInput[]};
 export function createOrder(input:OrderInput):Order {
  const businessId=checkedId(input.businessId,'бизнес'),id=checkedId(input.id,'заказ');
- const clientId=input.clientId==null?null:checkedId(input.clientId,'клиент');
- if(!Array.isArray(input.lines)||input.lines.length<1||input.lines.length>1000)throw new Error('Добавьте от одной до 1000 позиций.');
- const lines=input.lines.map(makeLine);
- if(new Set(lines.map(l=>l.id)).size!==lines.length)throw new Error('Повторяющийся идентификатор позиции.');
- const result:Order={businessId,id,clientId,lines,status:'draft',confirmed:false,revision:0,payments:[],operations:[]};
+ const lines=makeLines(input.lines);
+ const d=details({title:input.title??lines[0].label,dueDate:input.dueDate??null,notes:input.notes??'',clientId:input.clientId??null});
+ const result:Order={businessId,id,...d,createdAt:timestamp(input.createdAt??null),lines,status:'draft',confirmed:false,revision:0,payments:[],operations:[]};
  orderSummary(result); // Reject overflowing totals before recording any state.
  return result;
 }
@@ -104,6 +132,8 @@ export function normalizeOrderAction(action:OrderAction):OrderAction{
   case 'receive':case 'refund':return {type:action.type,amount:positiveInteger(action.amount,'Сумма')};
   case 'fulfill_line':case 'cancel_line':return {type:action.type,lineId:checkedId(action.lineId,'позиция'),quantityMilli:positiveInteger(action.quantityMilli,'Количество')};
   case 'set_price':return {type:action.type,lineId:checkedId(action.lineId,'позиция'),unitPrice:optionalMoney(action.unitPrice,'Цена')};
+  case 'set_details':return {type:action.type,...details(action)};
+  case 'replace_draft':return {type:action.type,...details(action),lines:makeLines(action.lines).map(normalizedLineInput)};
   default:throw new Error('Неизвестная операция.');
  }
 }
@@ -114,6 +144,8 @@ export function orderActionFingerprint(action:OrderAction):string{
   case 'receive':case 'refund':return JSON.stringify([normalized.type,normalized.amount]);
   case 'fulfill_line':case 'cancel_line':return JSON.stringify([normalized.type,normalized.lineId,normalized.quantityMilli]);
   case 'set_price':return JSON.stringify([normalized.type,normalized.lineId,normalized.unitPrice]);
+  case 'set_details':return JSON.stringify([normalized.type,normalized.title,normalized.dueDate,normalized.notes,normalized.clientId]);
+  case 'replace_draft':return JSON.stringify([normalized.type,normalized.title,normalized.dueDate,normalized.notes,normalized.clientId,normalized.lines]);
  }
 }
 function changeLine(lines:readonly OrderLine[],lineId:string,change:(line:OrderLine)=>OrderLine):readonly OrderLine[]{
@@ -134,6 +166,7 @@ export function applyOrderCommand(order:Order,command:OrderCommand):Order{
  const revision=positiveInteger(order.revision+1,'Версия');
  const action=command.action;
  let confirmed=order.confirmed,lines=order.lines,payments=order.payments;
+ let currentDetails:OrderDetails={title:order.title,dueDate:order.dueDate,notes:order.notes,clientId:order.clientId};
  switch(action.type){
   case 'confirm':
    if(confirmed)throw new Error('Заказ уже подтверждён.');
@@ -161,6 +194,12 @@ export function applyOrderCommand(order:Order,command:OrderCommand):Order{
    if(lines.every(l=>outstanding(l)===0))throw new Error('В заказе нет невыполненных позиций.');
    lines=lines.map(l=>({...l,cancelledMilli:l.cancelledMilli+outstanding(l)}));
    break;
+  case 'set_details':currentDetails=details(action);break;
+  case 'replace_draft':
+   if(confirmed)throw new Error('Подтверждённый заказ нельзя заменить как черновик.');
+   currentDetails=details(action);
+   lines=makeLines(action.lines);
+   break;
   case 'set_price':
    lines=changeLine(lines,action.lineId,l=>{
     if(l.fulfilledMilli>0&&l.unitPrice!==null)throw new Error('Выполненная позиция сохраняет историческую цену. Нужна отдельная корректировка.');
@@ -172,7 +211,7 @@ export function applyOrderCommand(order:Order,command:OrderCommand):Order{
    break;
  }
  const status=statusFor(lines,confirmed);
- const next:Order={...order,confirmed,lines,payments,status,revision,operations:[...order.operations,{id:opId,fingerprint:key,revision}]};
+ const next:Order={...order,...currentDetails,confirmed,lines,payments,status,revision,operations:[...order.operations,{id:opId,fingerprint:key,revision}]};
  orderSummary(next);
  return next;
 }

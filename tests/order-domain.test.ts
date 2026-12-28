@@ -135,3 +135,15 @@ test('known line amounts must not overflow even when another line price is unkno
   assert.throws(()=>order(lines),/предел/);
  }
 });
+test('order metadata is stable, draft edits preserve identity, confirmed lines cannot be silently replaced',()=>{
+ const o=createOrder({businessId:'biz',id:'meta',title:'Торт на праздник',dueDate:'2027-01-03',notes:'Без орехов',createdAt:'2026-12-28T18:00:00.000Z',lines:[line()]});
+ assert.equal(o.title,'Торт на праздник');assert.equal(o.dueDate,'2027-01-03');assert.equal(o.notes,'Без орехов');
+ assert.throws(()=>createOrder({businessId:'biz',id:'bad',dueDate:'2027-02-30',lines:[line()]}),/дат/i);
+ const edited=command(o,'edit',{type:'replace_draft',title:'Торт 2',dueDate:'2027-01-04',notes:'Украшение',clientId:null,lines:[line(1000,200000)]});
+ assert.equal(edited.id,o.id);assert.equal(orderSummary(edited).total,200000);
+ const confirmed=command(edited,'c',{type:'confirm'});
+ assert.throws(()=>command(confirmed,'bad',{type:'replace_draft',title:'Торт',dueDate:null,notes:'',clientId:null,lines:[line()]}));
+ let paid=command(confirmed,'pay',{type:'receive',amount:100000});
+ paid=command(paid,'meta',{type:'set_details',title:'Торт 3',dueDate:null,notes:'Перенос',clientId:'client1'});
+ assert.equal(paid.title,'Торт 3');assert.equal(paid.clientId,'client1');assert.equal(orderSummary(paid).received,100000);
+});
