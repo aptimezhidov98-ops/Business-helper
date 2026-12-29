@@ -196,10 +196,10 @@ export function App() {
     try {
       const store=repository.current;
       if(!store)throw new Error('Хранилище недоступно.');
-      const value=previous?await store.readRestoreReserve():await store.exportBackup(2);
+      const value=previous?await store.readRestoreReserve():await store.exportBackup('full');
       if(!value)throw new Error('Предыдущей локальной копии пока нет.');
       if(repository.current!==store)return;
-      downloadArchive(value,previous?'business-helper-before-restore.json':'business-helper-full-backup.json');
+      downloadArchive(value,previous?'business-helper-before-restore.json':value.formatVersion===2?'business-helper-full-backup-v2.json':'business-helper-full-backup.json');
       setErr('');
     } catch (e) { setErr(message(e)); }
   }
@@ -224,7 +224,7 @@ export function App() {
       const next = await store.restoreBackup(backup.value, backup);
       if(repository.current!==store)return;
       setRecord(prev=>prev.revision<=next.revision?next:prev); setSaved(true);
-      if(backup.value.formatVersion===2){
+      if(backup.value.formatVersion!==1){
         draftSequence.current++;draftPending.current=false;pendingDraft.current={};setDraftStatus('');setErr('');
         setRestoreViewEpoch(value=>value+1);setWindowPage(next.state.workspace?.page??'home');
         if(!next.state.workspace){setName(backup.value.draft?.name??'');setNewProfile(backup.value.draft?.profile??'universal');setDraftStatus(backup.value.draft?'Черновик восстановлен':'');}
@@ -250,17 +250,17 @@ export function App() {
   const themePicker = <div className="theme-grid">{themes.map(([id,label]) => <button key={id} type="button" className={'theme-option '+(view.theme===id?'selected':'')} aria-pressed={view.theme===id} disabled={busy} onClick={() => void commit(s => setTheme(s,id))}><span className={'swatch '+id}><i/><i/><i/></span>{label}</button>)}</div>;
 
   const backupDialog = <dialog ref={dialog} onClose={()=>setBackup(null)} onCancel={e=>{if(busyRef.current)e.preventDefault();}} aria-labelledby="backup-title">
-    <h2 id="backup-title">{backup?.value.formatVersion===2?'Проверить полную копию':'Проверить копию настроек'}</h2>
+    <h2 id="backup-title">{backup&&backup.value.formatVersion!==1?'Проверить полную копию':'Проверить копию настроек'}</h2>
     {backup&&<><p>Бизнес: {backup.value.state.workspace?.name??'Без бизнеса'} · {THEMES[backup.value.state.theme]}.</p>
-    {backup.value.formatVersion===2&&backup.counts&&backup.currentCounts?<>
-      <p><strong>В копии:</strong> заказов {backup.counts.orders}, клиентов {backup.counts.clients}, позиций каталога {backup.counts.catalog}. Записей истории заказов и оплат {backup.counts.orderOperations}, истории справочников {backup.counts.directoryOperations}.</p>
-      <p><strong>Сейчас:</strong> заказов {backup.currentCounts.orders}, клиентов {backup.currentCounts.clients}, позиций каталога {backup.currentCounts.catalog}.</p>
+    {backup.value.formatVersion!==1&&backup.counts&&backup.currentCounts?<>
+      <p><strong>В копии:</strong> заказов {backup.counts.orders}, клиентов {backup.counts.clients}, позиций каталога {backup.counts.catalog}. Записей истории заказов и оплат {backup.counts.orderOperations}, истории справочников {backup.counts.directoryOperations}. Складских карточек {backup.counts.stockLedgers}, складских операций {backup.counts.stockEvents}.</p>
+      <p><strong>Сейчас:</strong> заказов {backup.currentCounts.orders}, клиентов {backup.currentCounts.clients}, позиций каталога {backup.currentCounts.catalog}, складских карточек {backup.currentCounts.stockLedgers}.</p>
       <p className="notice">При подтверждении все текущие рабочие данные будут заменены данными копии. Слияния нет. Предыдущая полная копия сохранится локально только при успешном восстановлении. Для защиты от потери устройства скачайте отдельную копию.</p>
-    </>:<p className="notice">Старый формат: только настройки. Заказы, клиенты и каталог не будут заменены.</p>}
+    </>:<p className="notice">Старый формат: только настройки. Заказы, клиенты, каталог и склад не будут заменены.</p>}
     </>}
     {busy&&<p role="status">Проверяем или восстанавливаем… Дождитесь окончания операции.</p>}{err&&<p role="alert" className="notice error">{err}</p>}
     <div className="actions"><button className="btn secondary" disabled={busy} onClick={()=>dialog.current?.close()}>Отмена</button>
-      {backup?.value.formatVersion===2&&<button className="btn secondary" disabled={busy} onClick={()=>void download()}>Скачать текущую копию</button>}
+      {backup&&backup.value.formatVersion!==1&&<button className="btn secondary" disabled={busy} onClick={()=>void download()}>Скачать текущую копию</button>}
       {err&&<button className="btn secondary" disabled={busy} onClick={()=>void recheckBackup()}>Перепроверить копию</button>}
       <button className="btn" disabled={busy||!!err||!backup} onClick={()=>void restore()}>Подтвердить восстановление</button>
     </div></dialog>;
@@ -318,7 +318,7 @@ export function App() {
         <section className="card"><h2>Оформление</h2>{themePicker}</section>
         <section className="card"><h2>Разделы</h2>{modules.map(([id,label])=><label key={id} className="check"><input type="checkbox" checked={w.modules.includes(id)} disabled={busy} onChange={e=>{const checked=e.target.checked; void commit(s=>setModuleEnabled(s,id,checked));}}/>{label}</label>)}</section>
         <section className="card"><h2>Карточки главной</h2>{rawCards.map((c,index)=><div className="card-config" key={c.module}><label className="check"><input type="checkbox" checked={c.visible} disabled={busy||!w.modules.includes(c.module)} onChange={e=>{const visible=e.target.checked;void commit(s=>setCard(s,c.module,{visible}));}}/>{dashboardTitle(c.module)}</label><div className="card-controls"><label>Размер<select aria-label={'Размер: '+dashboardTitle(c.module)} value={c.size} disabled={busy} onChange={e=>{const size=e.target.value as CardSize;void commit(s=>setCard(s,c.module,{size}));}}><option value="normal">Обычный</option><option value="wide">Широкий</option></select></label><button className="btn secondary" aria-label={'Выше: '+dashboardTitle(c.module)} disabled={busy||index===0} onClick={()=>void commit(s=>moveCard(s,c.module,index-1))}>↑</button><button className="btn secondary" aria-label={'Ниже: '+dashboardTitle(c.module)} disabled={busy||index===rawCards.length-1} onClick={()=>void commit(s=>moveCard(s,c.module,index+1))}>↓</button></div></div>)}<button className="btn secondary" disabled={busy} onClick={()=>void commit(resetCards)}>Вернуть исходный вид</button></section>
-        <section className="card"><h2>Резервная копия</h2><p className="muted">Полная локальная копия настроек, заказов, записей оплат, клиентов, каталога и истории. Данные не отправляются в облако. Копия содержит данные клиентов: храните её в защищённом месте вне устройства.</p><div className="actions"><button className="btn secondary" disabled={busy||!!demo} onClick={()=>void download()}>Скачать копию</button><button className="btn secondary" disabled={busy||!!demo} onClick={()=>importInput.current?.click()}>Восстановить</button><button className="btn secondary" disabled={busy||!!demo} onClick={()=>void download(true)}>Скачать предыдущую копию</button></div><p className="muted">Сохраняется одна предыдущая локальная копия перед успешным восстановлением или явной заменой карточек при импорте. Перед восстановлением закройте вкладки прежней версии приложения.</p>{restoreInput}</section>
+        <section className="card"><h2>Резервная копия</h2><p className="muted">Полная локальная копия настроек, заказов, записей оплат, клиентов, каталога, склада и истории. Если старые данные без склада не помещаются в формат 3, файл полной копии будет явно помечен форматом 2. Данные не отправляются в облако. Копия содержит данные клиентов: храните её в защищённом месте вне устройства.</p><div className="actions"><button className="btn secondary" disabled={busy||!!demo} onClick={()=>void download()}>Скачать копию</button><button className="btn secondary" disabled={busy||!!demo} onClick={()=>importInput.current?.click()}>Восстановить</button><button className="btn secondary" disabled={busy||!!demo} onClick={()=>void download(true)}>Скачать предыдущую копию</button></div><p className="muted">Сохраняется одна предыдущая локальная копия перед успешным восстановлением или явной заменой карточек при импорте. Перед восстановлением закройте вкладки прежней версии приложения.</p>{restoreInput}</section>
         {!demo && <section className="card"><h2>Пример</h2><button className="btn secondary" onClick={enterDemo}>Открыть демо</button></section>}
         </div></> : <><div className="heading"><div><h1>{pageName(page)}</h1><p className="muted">{descriptions[page]}</p></div></div><section className="card"><h2>Раздел пока не подключён</h2><p className="muted">На данном этапе готовится локальное рабочее пространство. Здесь появятся рабочие функции на следующем этапе.</p><button className="btn secondary" onClick={()=>navigate('home')}>На главную</button></section></>}
     </main>

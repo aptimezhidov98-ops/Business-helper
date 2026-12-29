@@ -1,17 +1,21 @@
 import {initialState,PROFILES,validateSnapshot,type ProfileId,type WorkspaceState} from '../../../packages/domain/src/workspace.ts';
 import {snapshotClient} from '../../../packages/domain/src/clients.ts';
-import {snapshotCatalogItem} from '../../../packages/domain/src/catalog.ts';
+import {snapshotCatalogItem,type CatalogItem} from '../../../packages/domain/src/catalog.ts';
+import {createStockLedger,applyStockCommand,type StockCommand,type StockLedger} from '../../../packages/domain/src/stock.ts';
+import {STOCK_STORE,assertManualStockAction,validateStockArchive} from './stock-store.ts';
 import type {Order} from '../../../packages/domain/src/orders.ts';
 import {DIRECTORY_STORES,validateDirectoryArchive} from './directory-store.ts';
 import {ORDER_STORE,OPERATION_STORE,validateOrderArchive} from './order-store.ts';
 import type {StateRecord,SetupDraft,JournalEntry} from './local-store.ts';
 
 export type SettingsBackup={readonly formatVersion:1;readonly state:WorkspaceState};
-export type FullBackup={readonly formatVersion:2;readonly state:WorkspaceState;readonly revision:number;readonly draft:SetupDraft|null;
+export type FullBackupV2={readonly formatVersion:2;readonly state:WorkspaceState;readonly revision:number;readonly draft:SetupDraft|null;
  readonly journal:JournalEntry[];readonly orders:unknown[];readonly orderOperations:unknown[];
  readonly directoryRecords:unknown[];readonly directoryOperations:unknown[]};
+export type FullBackupV3=Omit<FullBackupV2,'formatVersion'>&{readonly formatVersion:3;readonly stockLedgers:readonly StockLedger[]};
+export type FullBackup=FullBackupV2|FullBackupV3;
 export type LocalBackup=SettingsBackup|FullBackup;
-export type BackupCounts={readonly orders:number;readonly clients:number;readonly catalog:number;readonly orderOperations:number;readonly directoryOperations:number};
+export type BackupCounts={readonly orders:number;readonly clients:number;readonly catalog:number;readonly orderOperations:number;readonly directoryOperations:number;readonly stockLedgers:number;readonly stockEvents:number};
 export type BackupPreview={readonly value:LocalBackup;readonly revision:number;readonly counts:BackupCounts|null;readonly currentCounts:BackupCounts|null;
  readonly currentToken:string|null;readonly sourceToken:string};
 export const FULL_BACKUP_MAX_BYTES=16*1024*1024;
@@ -34,11 +38,13 @@ export type DirectoryReplacementBackupAccess={
  verify(tx:IDBTransaction,read:TransactionRead,expectedGeneration:number,pin:DirectoryReplacementPin,projection:DirectoryReplacementProjection,done:(matched:boolean)=>void):void;
 };
 
-const STORES=[WORKSPACE,ORDER_STORE,OPERATION_STORE,...DIRECTORY_STORES];
-const DATA_STORES=[ORDER_STORE,OPERATION_STORE,...DIRECTORY_STORES];
+const STORES=[WORKSPACE,ORDER_STORE,OPERATION_STORE,...DIRECTORY_STORES,STOCK_STORE];
+const DATA_STORES=[ORDER_STORE,OPERATION_STORE,...DIRECTORY_STORES,STOCK_STORE];
 const fields=['formatVersion','state','revision','draft','journal','orders','orderOperations','directoryRecords','directoryOperations'];
 const fail=()=>new Error('Полная копия повреждена или не согласована. Данные не изменены.');
 const tooLarge=()=>new Error('Копия превышает локальный предел размера. Данные не изменены.');
+// Separate the serialized byte cap from invalid content and row-count failures.
+class BackupByteLimitError extends Error{constructor(){super(tooLarge().message);}}
 function obj(value:unknown):value is Record<string,unknown>{return typeof value==='object'&&value!==null&&!Array.isArray(value);}
 function exact(value:unknown,keys:readonly string[]):value is Record<string,unknown>{return obj(value)&&Object.keys(value).length===keys.length&&keys.every(k=>Object.hasOwn(value,k));}
 function revision(value:unknown):value is number{return typeof value==='number'&&Number.isSafeInteger(value)&&value>=0;}
@@ -56,7 +62,7 @@ function equal(value:unknown,wanted:unknown):boolean{
 }
 function assertSize(value:unknown):void{
  if(!plainJSON(value))throw fail();
- if(new TextEncoder().encode(JSON.stringify(value)).length>FULL_BACKUP_MAX_BYTES)throw tooLarge();
+ if(new TextEncoder().encode(JSON.stringify(value)).length>FULL_BACKUP_MAX_BYTES)throw new BackupByteLimitError();
 }
 function draftValue(value:unknown):SetupDraft|null{
  if(value===null)return null;
@@ -76,9 +82,15 @@ function checkSources(order:Order,history:ReturnType<typeof validateDirectoryArc
  if(order.clientSnapshot){const source=order.clientSnapshot,record=history.get(JSON.stringify(['client',source.clientId,source.clientRevision]));if(!record||!('phone'in record)||!equal(source,snapshotClient(record,order.businessId)))throw fail();}
  for(const line of order.lines){if(!line.catalogSnapshot)continue;const source=line.catalogSnapshot,record=history.get(JSON.stringify(['catalog',source.catalogId,source.catalogVersion]));if(!record||!('priceRule'in record)||!equal(source,snapshotCatalogItem(record,order.businessId)))throw fail();}
 }
+// Directory archive validation already proves each current envelope and its receipts.
+function catalogMap(records:readonly unknown[]):Map<string,CatalogItem>{
+ const result=new Map<string,CatalogItem>();
+ for(const row of records)if(obj(row)&&row.kind==='catalog'){const item=row.record as CatalogItem;result.set(item.id,item);}
+ return result;
+}
 export function validateBackup(input:unknown):LocalBackup{
  if(exact(input,['formatVersion','state'])&&input.formatVersion===1)return {formatVersion:1,state:validateSnapshot(input.state)};
- if(!exact(input,fields)||input.formatVersion!==2)throw new Error('Не поддерживается версия резервной копии.');
+ if(!obj(input)||(input.formatVersion!==2&&input.formatVersion!==3)||!exact(input,input.formatVersion===3?[...fields,'stockLedgers']:fields))throw new Error('Не поддерживается версия резервной копии.');
  assertSize(input);
  const state=validateSnapshot(input.state),businessId=state.workspace?.id??null;
  if(!equal(input.state,state)||!revision(input.revision)||(input.revision===0&&!equal(state,initialState())))throw fail();
@@ -87,9 +99,26 @@ export function validateBackup(input:unknown):LocalBackup{
  const orders=rows(input.orders),orderOperations=rows(input.orderOperations),directoryRecords=rows(input.directoryRecords),directoryOperations=rows(input.directoryOperations);
  const history=validateDirectoryArchive(businessId,directoryRecords,directoryOperations);
  validateOrderArchive(businessId,orders,orderOperations,order=>checkSources(order,history));
- return {formatVersion:2,state,revision:input.revision,draft,journal,orders,orderOperations,directoryRecords,directoryOperations};
+ const base={state,revision:input.revision,draft,journal,orders,orderOperations,directoryRecords,directoryOperations};
+ if(input.formatVersion===2)return {formatVersion:2,...base};
+ const stockLedgers=validateStockArchive(businessId,rows(input.stockLedgers),catalogMap(directoryRecords),MAX_ROWS);
+ return {formatVersion:3,...base,stockLedgers};
 }
-function full(input:unknown):FullBackup{const value=validateBackup(input);if(value.formatVersion!==2)throw fail();return value;}
+function full(input:unknown):FullBackup{const value=validateBackup(input);if(value.formatVersion===1)throw fail();return value;}
+function fullV3(input:unknown):FullBackupV3{const value=full(input);if(value.formatVersion!==3)throw fail();return value;}
+function v3(value:FullBackup):FullBackupV3{return value.formatVersion===3?value:{...value,formatVersion:3,stockLedgers:[]};}
+/** Only a genuine empty store may use the old envelope when the added
+ * V3 field alone crosses the old byte cap. Both declared formats retain
+ * their original validation and limits; invalid data never triggers fallback. */
+function compatibleSnapshot(input:Record<string,unknown>&{formatVersion:3;stockLedgers:readonly unknown[]}):FullBackup{
+ try{return fullV3(input);}catch(error){
+  if(!(error instanceof BackupByteLimitError)||input.stockLedgers.length!==0||Object.keys(input.stockLedgers).length!==0)throw error;
+  const {stockLedgers:_,...legacy}=input;return full({...legacy,formatVersion:2});
+ }
+}
+function checkLegacyStock(current:FullBackup,incoming:FullBackup):void{
+ if(incoming.formatVersion===2&&current.formatVersion===3&&current.stockLedgers.length)throw new Error('Копия формата 2 не содержит склада. Нельзя заменить существующий склад этой копией.');
+}
 /** Validate the exact content that the confirmed replacement batch would
  * leave in the full archive, using the same validation and bounds as export. */
 function validateReplacementProjection(value:FullBackup,projection:DirectoryReplacementProjection):void{
@@ -106,11 +135,12 @@ function validateReplacementProjection(value:FullBackup,projection:DirectoryRepl
  if(records.size>MAX_ROWS||value.directoryOperations.length+projection.receipts.length>MAX_ROWS)throw tooLarge();
  const ordered=(rows:Iterable<readonly [string,unknown]>)=>[...rows].sort(([a],[b])=>a<b?-1:a>b?1:0).map(([,row])=>row);
  const operations=[...value.directoryOperations,...projection.receipts];
- full({...value,directoryRecords:ordered(records),directoryOperations:ordered(operations.map(row=>[key(row,true),row] as const))});
+ compatibleSnapshot({...v3(value),directoryRecords:ordered(records),directoryOperations:ordered(operations.map(row=>[key(row,true),row] as const))});
 }
 function counts(value:FullBackup):BackupCounts{
  const clients=value.directoryRecords.filter(row=>obj(row)&&row.kind==='client').length;
- return {orders:value.orders.length,clients,catalog:value.directoryRecords.length-clients,orderOperations:value.orderOperations.length,directoryOperations:value.directoryOperations.length};
+ const stock=value.formatVersion===3?value.stockLedgers:[];
+ return {orders:value.orders.length,clients,catalog:value.directoryRecords.length-clients,orderOperations:value.orderOperations.length,directoryOperations:value.directoryOperations.length,stockLedgers:stock.length,stockEvents:stock.reduce((n,ledger)=>n+ledger.events.length,0)};
 }
 function sameBusiness(current:WorkspaceState,incoming:WorkspaceState):void{
  if(current.workspace&&current.workspace.id!==incoming.workspace?.id)throw new Error('Это копия другого бизнеса. Текущие данные сохранены.');
@@ -129,7 +159,7 @@ function snapshot(keys:IDBValidKey[],values:unknown[],data:unknown[][]):{value:F
   else if(typeof key==='string'&&obj(value)&&revision(value.revision)&&key===journalKey(value.revision))journal.push(value);
   else throw fail();
  }
- return {value:full({formatVersion:2,state:record.state,revision:record.revision,draft,journal,orders:data[0],orderOperations:data[1],directoryRecords:data[2],directoryOperations:data[3]}),reserve,generation,workspaceKeys:keys.length};
+ return {value:compatibleSnapshot({formatVersion:3,state:record.state,revision:record.revision,draft,journal,orders:data[0],orderOperations:data[1],directoryRecords:data[2],directoryOperations:data[3],stockLedgers:data[4]}),reserve,generation,workspaceKeys:keys.length};
 }
 function readSnapshot(tx:IDBTransaction,read:TransactionRead,done:(value:ReturnType<typeof snapshot>)=>void){
  const data:unknown[][]=[],store=tx.objectStore(WORKSPACE);let keys:IDBValidKey[]=[];let values:unknown[]=[];let pending=2+DATA_STORES.length;
@@ -176,12 +206,34 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
  return {
   replacementAccess,
   exportFullBackup:()=>run<FullBackup>(false,(_tx,current,finish)=>finish(current.value)),
+  readLocalStock:(catalogId:string)=>run<StockLedger|null>(false,(_tx,current,finish)=>{
+   if(typeof catalogId!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(catalogId))throw new Error('Некорректный идентификатор склада.');
+   if(!current.value.state.workspace)throw new Error('Сначала создайте бизнес.');
+   finish(v3(current.value).stockLedgers.find(ledger=>ledger.scope.catalogId===catalogId)??null);
+  }),
+  applyLocalStock:async(original:StockCommand)=>{
+   const command=structuredClone(original);
+   return run<StockLedger>(true,(tx,current,finish)=>{
+    if(!command||command.businessId!==current.value.state.workspace?.id)throw new Error('Операция склада относится к другому бизнесу.');
+    assertManualStockAction(command.action);
+    const item=catalogMap(current.value.directoryRecords).get(command.catalogId);
+    if(!item)throw new Error('Товар склада не найден в каталоге.');
+    const archive=v3(current.value);
+    const previous=archive.stockLedgers.find(ledger=>ledger.scope.catalogId===command.catalogId);
+    const next=applyStockCommand(previous??createStockLedger(item),command);
+    // Exact replay is a no-op, including no rewrite of the recovery slot.
+    if(previous===next){finish(next);return;}
+    const stockLedgers=[...archive.stockLedgers.filter(ledger=>ledger!==previous),next];
+    fullV3({...archive,stockLedgers});
+    tx.objectStore(STOCK_STORE).put(next);finish(next);
+   });
+  },
   previewFullBackup:(value:FullBackup)=>run<BackupPreview>(false,(_tx,current,finish)=>{
-   sameBusiness(current.value.state,value.state);finish({value,revision:current.value.revision,counts:counts(value),currentCounts:counts(current.value),currentToken:JSON.stringify([current.generation,current.value]),sourceToken:JSON.stringify(value)});
+   sameBusiness(current.value.state,value.state);checkLegacyStock(current.value,value);finish({value,revision:current.value.revision,counts:counts(value),currentCounts:counts(current.value),currentToken:JSON.stringify([current.generation,current.value]),sourceToken:JSON.stringify(value)});
   }),
   restoreFullBackup:async(value:FullBackup,preview:BackupPreview):Promise<StateRecord>=>{
    const committed=await run<{record:StateRecord;generation:number}>(true,(tx,current,finish)=>{
-   sameBusiness(current.value.state,value.state);
+   sameBusiness(current.value.state,value.state);checkLegacyStock(current.value,value);
    if(preview.sourceToken!==JSON.stringify(value)||preview.currentToken!==JSON.stringify([current.generation,current.value]))throw new Error('Данные изменились после предпросмотра. Перепроверьте копию.');
    if(current.reserve!==undefined)full(current.reserve); // Never silently overwrite unreadable recovery data.
    const nextRevision=Math.max(current.value.revision,value.revision)+1;
@@ -191,6 +243,9 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    const nextJournal={revision:nextRevision,businessId:value.state.workspace?.id??null};
    // The restored state itself must remain exportable at the same bounds.
    if(value.journal.length+4+(value.draft===null?0:1)>MAX_ROWS)throw tooLarge();
+   const incoming=v3(value);
+   // A restored V2 must still fit V2, including the new journal entry.
+   // The next snapshot may use V3, or the validated stockless V2 envelope.
    assertSize({...value,revision:nextRevision,journal:[...value.journal,nextJournal]});
    STORES.forEach(name=>tx.objectStore(name).clear());
    const state=tx.objectStore(WORKSPACE);
@@ -198,7 +253,7 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    if(value.draft!==null)state.put(value.draft,DRAFT);
    for(const row of value.journal)state.put(row,journalKey(row.revision));
    state.put(nextJournal,journalKey(nextRevision));
-   [value.orders,value.orderOperations,value.directoryRecords,value.directoryOperations].forEach((list,index)=>list.forEach(row=>tx.objectStore(DATA_STORES[index]).put(row)));
+   [value.orders,value.orderOperations,value.directoryRecords,value.directoryOperations,incoming.stockLedgers].forEach((list,index)=>list.forEach(row=>tx.objectStore(DATA_STORES[index]).put(row)));
    finish({record:next,generation:nextGeneration});
    });
    restored(committed.generation);return committed.record;

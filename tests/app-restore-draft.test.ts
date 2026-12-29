@@ -55,7 +55,7 @@ async function fixture(save:(real:LocalStore,patch:Partial<SetupDraft>)=>Promise
  await loadApp();
  const archiveStore=await openStore(new IDBFactory(),'app-archive');
  await archiveStore.saveSetupDraft({name:'QA Restored',profile:'services'});
- const archive=await archiveStore.exportBackup(2);archiveStore.close();
+ const archive=await archiveStore.exportBackup(3);archiveStore.close();
  const factory=new IDBFactory(),real=await openStore(factory,'app-target');
  await real.saveSetupDraft({name:'QA previous',profile:'universal'});
  store={...real,saveSetupDraft:patch=>save(real,patch)};

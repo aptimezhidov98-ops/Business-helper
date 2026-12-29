@@ -101,7 +101,7 @@ test('concurrent edit, cross-business and mixed replay fail without touching cur
 });
 test('abort on second receipt rolls back the full batch and same plan retries exactly once',async()=>{
  const f=new IDBFactory(),s=await seed(f),plan=clientPlan(await s.readDirectorySnapshot('client'));
- const request=f.open(name,4),raw=await new Promise<IDBDatabase>((resolve,reject)=>{request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
+ const request=f.open(name,5),raw=await new Promise<IDBDatabase>((resolve,reject)=>{request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
  const proto=Object.getPrototypeOf(raw.transaction('directory_operations').objectStore('directory_operations')) as IDBObjectStore;
  const add=proto.add;let receipts=0;
  proto.add=function(this:IDBObjectStore,...args:Parameters<IDBObjectStore['add']>){const result=add.apply(this,args);if(this.name==='directory_operations'&&++receipts===2)this.transaction.abort();return result;};

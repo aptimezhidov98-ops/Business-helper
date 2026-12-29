@@ -2,6 +2,7 @@ import type {TransactionGuard,DirectoryReplacementPin,DirectoryReplacementBackup
 import { createClient,type Client,type ClientInput } from '../../../packages/domain/src/clients.ts';
 import { createCatalogItem,type CatalogItem,type CatalogInput,type PriceRule } from '../../../packages/domain/src/catalog.ts';
 import { nonNegativeInteger,positiveInteger } from '../../../packages/domain/src/money.ts';
+import {STOCK_STORE,assertStockCatalogChange} from './stock-store.ts';
 
 export const DIRECTORY_STORES=['directory_records','directory_operations'] as const;
 const [RECORDS,OPERATIONS]=DIRECTORY_STORES;
@@ -199,7 +200,7 @@ export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=
  function run<T>(write:boolean,work:(ctx:TxContext,finish:(value:T)=>void)=>void,fullArchive=false):Promise<T>{
   return new Promise((resolve,reject)=>{
    if(isClosed()){reject(new Error('Локальная база закрыта или обновлена.'));return;}
-   const tx=db.transaction(fullArchive&&replacementBackup?[...replacementBackup.stores]:[WORKSPACE,RECORDS,OPERATIONS],write?'readwrite':'readonly');
+   const tx=db.transaction(fullArchive&&replacementBackup?[...replacementBackup.stores]:[WORKSPACE,RECORDS,OPERATIONS,...(write?[STOCK_STORE]:[])],write?'readwrite':'readonly');
    const records=tx.objectStore(RECORDS),operations=tx.objectStore(OPERATIONS);
    let result:T,completed=false,failure:unknown;
    function fail(error:unknown){
@@ -214,6 +215,12 @@ export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=
     work({businessId,records,operations,read},value=>{result=value;completed=true;});
    });
    if(guard)guard(tx,read,start);else start();
+  });
+ }
+ function checkStockChange(ctx:TxContext,previous:Entry|null,next:Entry,done:()=>void):void{
+  if(!('priceRule'in next)){done();return;}
+  ctx.read(ctx.records.transaction.objectStore(STOCK_STORE).get([next.businessId,next.id]),raw=>{
+   assertStockCatalogChange(raw,previous&&'priceRule'in previous?previous:null,next);done();
   });
  }
  function mutate<K extends Kind>(kind:K,input:InputByKind[K],opId:string,mode:'create'|'edit',revision?:number):Promise<EntryByKind[K]>{
@@ -237,8 +244,10 @@ export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=
       if(expected===null&&loaded!==null)throw new Error('Запись с таким идентификатором уже существует.');
       if(expected!==null&&(!loaded||loaded.entry.revision!==expected))throw new DirectoryRevisionConflictError(loaded?.entry??null);
       const envelope:Envelope={businessId,kind,entityId,operationKeys:[...(loaded?.envelope.operationKeys??[]),key],record:next};
-      if(expected===null)ctx.records.add(envelope);else ctx.records.put(envelope);
-      ctx.operations.add(receipt);finish(next);
+      checkStockChange(ctx,loaded?.entry??null,next,()=>{
+       if(expected===null)ctx.records.add(envelope);else ctx.records.put(envelope);
+       ctx.operations.add(receipt);finish(next);
+      });
      });
     });
    });
@@ -354,6 +363,9 @@ export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=
       replacementBackup!.verify(ctx.records.transaction,ctx.read,snapshot.generation,pin!,projection,matched=>{
        if(!matched)throw new DirectoryImportConflictError();writeChanges();
       });
+     }else if(kind==='catalog'){
+      let pending=writes.length;
+      for(const row of writes)checkStockChange(ctx,envelopes.get(row.envelope.entityId)?.record??null,row.envelope.record,()=>{if(--pending===0)writeChanges();});
      }else writeChanges();
     }
     for(const row of changes)ctx.read(ctx.operations.get([businessId,row.receipt.opId]),existing=>{

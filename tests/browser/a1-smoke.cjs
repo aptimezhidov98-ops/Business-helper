@@ -41,7 +41,7 @@ const { readFile } = require('node:fs/promises');
     await page.getByRole('button',{name:'Скачать копию',exact:true}).click();
     const download=await downloadPromise;
     const bytes=await readFile(await download.path());
-    assert.equal(JSON.parse(bytes.toString('utf8')).formatVersion,2);
+    assert.equal(JSON.parse(bytes.toString('utf8')).formatVersion,3);
     const fresh=await browser.newContext({viewport:{width:360,height:800}});
     try{
       const restored=await fresh.newPage();

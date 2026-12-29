@@ -2,8 +2,9 @@ import { createWorkspace, initialState, PROFILES, validateSnapshot, type Profile
 
 import { createOrderStores,makeOrderStore,type LocalOrderStore } from './order-store.ts';
 import { createDirectoryStores,makeDirectoryStore,type LocalDirectoryStore } from './directory-store.ts';
-import {makeFullBackupStore,validateBackup,readRestoreGeneration,RESTORE_GENERATION_KEY,RestoreGenerationError,type TransactionGuard,type TransactionRead,type LocalBackup,type FullBackup,type SettingsBackup,type BackupPreview} from './local-backup.ts';
-export {validateBackup,RestoreGenerationError,type LocalBackup,type FullBackup,type SettingsBackup,type BackupPreview} from './local-backup.ts';
+import {createStockStore,type LocalStockStore} from './stock-store.ts';
+import {makeFullBackupStore,validateBackup,readRestoreGeneration,RESTORE_GENERATION_KEY,RestoreGenerationError,type TransactionGuard,type TransactionRead,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type SettingsBackup,type BackupPreview} from './local-backup.ts';
+export {validateBackup,RestoreGenerationError,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type SettingsBackup,type BackupPreview} from './local-backup.ts';
 
 export type StateRecord = { readonly revision: number; readonly state: WorkspaceState };
 export type SetupDraft = { readonly name: string; readonly profile: ProfileId };
@@ -29,7 +30,7 @@ const STORE = 'workspace_state';
 const KEY = 'current';
 const DRAFT_KEY = 'setup_draft';
 const journalKey = (revision: number) => 'journal:' + String(revision).padStart(16,'0');
-const DB_VERSION = 4;
+const DB_VERSION = 5;
 const initialRecord = (): StateRecord => ({ revision: 0, state: initialState() });
 function validateRecord(value: unknown): StateRecord {
   if (typeof value !== 'object' || value === null || !('revision' in value) || !('state' in value) ||
@@ -56,7 +57,7 @@ function validateDraft(value: unknown): SetupDraft {
   if (typeof value !== 'object' || value === null || !('name' in value) || !('profile' in value) || typeof value.name !== 'string' || value.name.length > 100 || typeof value.profile !== 'string' || !Object.hasOwn(PROFILES,value.profile)) throw new Error('Некорректный черновик.');
   return { name:value.name,profile:value.profile as ProfileId };
 }
-export interface LocalStore extends LocalOrderStore,LocalDirectoryStore {
+export interface LocalStore extends LocalOrderStore,LocalDirectoryStore,LocalStockStore {
   saveSetupDraft(draft: Partial<SetupDraft>): Promise<void>;
   readSetupDraft(): Promise<SetupDraft | null>;
   readJournal(): Promise<JournalEntry[]>;
@@ -65,7 +66,9 @@ export interface LocalStore extends LocalOrderStore,LocalDirectoryStore {
   updateState(change: (state: WorkspaceState) => WorkspaceState): Promise<StateRecord>;
   replaceState(expectedRevision: number, proposed: WorkspaceState): Promise<StateRecord>;
   exportBackup(): Promise<SettingsBackup>;
-  exportBackup(version:2): Promise<FullBackup>;
+  exportBackup(version:2): Promise<FullBackupV2>;
+  exportBackup(version:3): Promise<FullBackupV3>;
+  exportBackup(version:'full'): Promise<FullBackup>;
   previewBackup(input:unknown):Promise<BackupPreview>;
   restoreBackup(input: unknown, expectedRevision: number|BackupPreview): Promise<StateRecord>;
   readRestoreReserve():Promise<FullBackup|null>;
@@ -79,6 +82,7 @@ export function openLocalStore(factory: IDBFactory = indexedDB, name = 'business
     request.onupgradeneeded = event => {
       createOrderStores(request.result);
       createDirectoryStores(request.result);
+      createStockStore(request.result);
       if (!request.result.objectStoreNames.contains(STORE)) {
         request.result.createObjectStore(STORE);
       } else if (event.oldVersion === 1) {
@@ -225,12 +229,28 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
   const fullBackup=makeFullBackupStore(db,()=>closed,()=>generation,value=>{generation=value;});
   const directoryStore=makeDirectoryStore(db,readWorkspaceId,()=>closed,guard,()=>generation,fullBackup.replacementAccess);
   function exportBackup():Promise<SettingsBackup>;
-  function exportBackup(version:2):Promise<FullBackup>;
-  async function exportBackup(version?:2):Promise<LocalBackup>{
-    return version===2?fullBackup.exportFullBackup():{formatVersion:1,state:(await run(false)).state};
+  function exportBackup(version:2):Promise<FullBackupV2>;
+  function exportBackup(version:3):Promise<FullBackupV3>;
+  function exportBackup(version:'full'):Promise<FullBackup>;
+  async function exportBackup(version?:2|3|'full'):Promise<LocalBackup>{
+    if(version==='full')return fullBackup.exportFullBackup();
+    if(version===3){
+      const value=await fullBackup.exportFullBackup();
+      if(value.formatVersion!==3)throw new Error('Копия формата 3 превышает локальный предел размера. Доступна полная копия формата 2 без склада.');
+      return value;
+    }
+    if(version===2){
+      const value=await fullBackup.exportFullBackup();
+      if(value.formatVersion===2)return value;
+      const {stockLedgers,...legacy}=value;
+      if(stockLedgers.length)throw new Error('Склад можно сохранить только в полной копии формата 3.');
+      return {...legacy,formatVersion:2};
+    }
+    return {formatVersion:1,state:(await run(false)).state};
   }
   return {
     ...orderStore,...directoryStore,
+    readLocalStock:fullBackup.readLocalStock,applyLocalStock:fullBackup.applyLocalStock,
     saveSetupDraft:saveDraft, readSetupDraft:readDraft, readJournal,
     createFromDraft:(id,expected)=>run(true,current=>createWorkspace(current.state,id,expected.name,expected.profile),validateDraft(expected)),
     readState: () => run(false),
@@ -239,14 +259,14 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
     exportBackup,
     previewBackup:async input=>{
       const value=validateBackup(input);
-      if(value.formatVersion===2)return fullBackup.previewFullBackup(value);
+      if(value.formatVersion!==1)return fullBackup.previewFullBackup(value);
       const current=await run(false);
       if(current.state.workspace&&current.state.workspace.id!==value.state.workspace?.id)throw new Error('Это копия другого бизнеса. Текущие данные сохранены.');
       return {value,revision:current.revision,counts:null,currentCounts:null,currentToken:null,sourceToken:JSON.stringify(value)};
     },
     restoreBackup: async (input, expected) => {
       const value=validateBackup(input);
-      if(value.formatVersion===2){
+      if(value.formatVersion!==1){
         if(typeof expected==='number')throw new Error('Сначала проверьте полную копию.');
         return fullBackup.restoreFullBackup(value,expected);
       }

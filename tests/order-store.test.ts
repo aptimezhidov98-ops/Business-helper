@@ -51,7 +51,7 @@ test('order mutation interrupted between record and receipt is atomic and retry 
  const f=new IDBFactory(),a=await seeded(f);
  let o=await a.createLocalOrder(initial(),'new');
  o=await a.applyLocalOrder(cmd(o.id,'confirmed',o.revision,{type:'confirm'}));
- const rawReq=f.open('order-store-test',4);
+ const rawReq=f.open('order-store-test',5);
  const raw=await new Promise<IDBDatabase>((resolve,reject)=>{rawReq.onsuccess=()=>resolve(rawReq.result);rawReq.onerror=()=>reject(rawReq.error);});
  const proto=Object.getPrototypeOf(raw.transaction('orders').objectStore('orders')) as IDBObjectStore;
  const original=proto.put;
@@ -100,7 +100,7 @@ test('failure writing operation receipt rolls back the previously written order 
  const f=new IDBFactory(),a=await seeded(f);
  let o=await a.createLocalOrder(initial(),'new');
  o=await a.applyLocalOrder(cmd(o.id,'confirmed',o.revision,{type:'confirm'}));
- const rawReq=f.open('order-store-test',4);
+ const rawReq=f.open('order-store-test',5);
  const raw=await new Promise<IDBDatabase>((resolve,reject)=>{rawReq.onsuccess=()=>resolve(rawReq.result);rawReq.onerror=()=>reject(rawReq.error);});
  const proto=Object.getPrototypeOf(raw.transaction('order_operations').objectStore('order_operations')) as IDBObjectStore;
  const original=proto.add;
@@ -115,7 +115,7 @@ test('failure writing operation receipt rolls back the previously written order 
  a.close();
 });
 async function rawDatabase(f:IDBFactory):Promise<IDBDatabase>{
- const request=f.open('order-store-test',4);
+ const request=f.open('order-store-test',5);
  return new Promise((resolve,reject)=>{request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
 }
 async function rawEdit(db:IDBDatabase,storeName:string,key:IDBValidKey,change:(value:any)=>any|undefined):Promise<void>{

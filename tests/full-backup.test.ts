@@ -27,7 +27,7 @@ async function fixture(s:LocalStore){
  const latestCatalog=await s.updateLocalCatalogItem({...catalog('biz','QA Новый товар'),active:false},p.revision,'item-edit');
  return {input,o,payment,latestClient,latestCatalog};
 }
-async function full(s:LocalStore){const backup=await s.exportBackup(2);assert.equal(backup.formatVersion,2);return backup;}
+async function full(s:LocalStore){const backup=await s.exportBackup(3);assert.equal(backup.formatVersion,3);return backup;}
 
 test('full archive restores exact order history, payments, directory versions and old operation receipts to empty database',async()=>{
  const f=new IDBFactory(),a=await seed(f),expected=await fixture(a);
@@ -38,7 +38,7 @@ test('full archive restores exact order history, payments, directory versions an
  const b=await open(new IDBFactory());
  const imported=JSON.parse(JSON.stringify(archive));
  const preview=await b.previewBackup(imported);
- assert.equal(preview.value.formatVersion,2);assert.deepEqual(await b.readState(),{revision:0,state:{version:1,theme:'desk',workspace:null}});
+ assert.equal(preview.value.formatVersion,3);assert.deepEqual(await b.readState(),{revision:0,state:{version:1,theme:'desk',workspace:null}});
  await b.restoreBackup(imported,preview);
  assert.deepEqual(await b.readLocalOrder('order'),expected.o);
  assert.deepEqual(await b.readLocalClient('client'),expected.latestClient);
@@ -95,7 +95,7 @@ test('successful full replacement preserves previous complete reserve and failed
  await a.restoreBackup(old,await a.previewBackup(old));
  assert.deepEqual(await a.readRestoreReserve(),before);
  const current=await full(a);assert.ok(current.revision>before.revision);const peer=await open(f);
- const rawReq=f.open(name,4),raw=await new Promise<IDBDatabase>((resolve,reject)=>{rawReq.onsuccess=()=>resolve(rawReq.result);rawReq.onerror=()=>reject(rawReq.error);});
+ const rawReq=f.open(name,5),raw=await new Promise<IDBDatabase>((resolve,reject)=>{rawReq.onsuccess=()=>resolve(rawReq.result);rawReq.onerror=()=>reject(rawReq.error);});
  const proto=Object.getPrototypeOf(raw.transaction('orders').objectStore('orders')) as IDBObjectStore,put=proto.put;
  proto.put=function(this:IDBObjectStore,...args:Parameters<IDBObjectStore['put']>){const req=put.apply(this,args);if(this.name==='order_operations')this.transaction.abort();return req;};
  try{await assert.rejects(a.restoreBackup(before,await a.previewBackup(before)),/прервано|abort/i);}
@@ -153,7 +153,7 @@ test('operations queued on restoring connection pin old generation until acknowl
   b.applyLocalOrder(command(old,'old-edit',{type:'set_details',title:'QA Устаревший',dueDate:null,notes:'',clientId:null})),
   b.updateLocalClient(client('biz','QA Устаревший клиент'),0,'old-client'),
   b.updateState(state=>setTheme(state,'finance')),
-  b.exportBackup(2),b.readRestoreReserve(),b.previewBackup(archive),
+  b.exportBackup(3),b.readRestoreReserve(),b.previewBackup(archive),
  ]);
  await restored;
  const queued=await writes;

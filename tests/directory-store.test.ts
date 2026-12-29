@@ -33,7 +33,7 @@ function legacyWorkspace(db:IDBDatabase,version:number){
  s.put({revision:7,businessId:'biz'},'journal:0000000000000007');
 }
 
-test('actual v3 order and payment receipt survive additive v4 directory migration',async()=>{
+test('actual v3 order and payment receipt survive additive directory and stock migration',async()=>{
  const f=new IDBFactory(),raw=await rawOpen(f,3,db=>{legacyWorkspace(db,3);createOrderStores(db);});
  assert.equal(raw.version,3);assert.equal(raw.objectStoreNames.contains('directory_records'),false);
  const orders=makeOrderStore(raw,value=>(value as StateRecord).state.workspace!.id,()=>false);
@@ -49,7 +49,7 @@ test('actual v3 order and payment receipt survive additive v4 directory migratio
  assert.deepEqual(await a.listLocalClients(),[]);assert.deepEqual(await a.listLocalCatalogItems(),[]);
  await a.createLocalClient(client(),'directory-create');
  assert.deepEqual(await a.readLocalOrder(o.id),o);a.close();
- const v4=await rawOpen(f,4);assert.equal(v4.version,4);assert.ok(v4.objectStoreNames.contains('directory_records'));assert.ok(v4.objectStoreNames.contains('directory_operations'));v4.close();
+ const upgraded=await rawOpen(f,5);assert.equal(upgraded.version,5);assert.ok(upgraded.objectStoreNames.contains('directory_records'));assert.ok(upgraded.objectStoreNames.contains('directory_operations'));upgraded.close();
 });
 test('direct v1 and v2 migration preserves workspace, journal and opens empty directory stores',async()=>{
  for(const version of [1,2]){
@@ -106,7 +106,7 @@ test('separate customers sharing phone survive reopen; unknown and zero catalog 
 });
 test('abort after directory receipt write rolls back record and retry counts once',async()=>{
  const f=new IDBFactory(),a=await seeded(f);const before=await a.createLocalClient(client(),'new');
- const raw=await rawOpen(f,4);const proto=Object.getPrototypeOf(raw.transaction('directory_operations').objectStore('directory_operations')) as IDBObjectStore;
+ const raw=await rawOpen(f,5);const proto=Object.getPrototypeOf(raw.transaction('directory_operations').objectStore('directory_operations')) as IDBObjectStore;
  const add=proto.add;
  proto.add=function(this:IDBObjectStore,...args:Parameters<IDBObjectStore['add']>){const req=add.apply(this,args);if(this.name==='directory_operations')this.transaction.abort();return req;};
  const edit={...client(),name:'Другой'};
@@ -117,7 +117,7 @@ test('abort after directory receipt write rolls back record and retry counts onc
 test('malformed current catalog price and incomplete receipt history reject reads and writes',async()=>{
  const f=new IDBFactory(),a=await seeded(f);await a.createLocalCatalogItem(item(),'new-catalog');
  await a.createLocalClient(client(),'new-client');await a.updateLocalClient({...client(),note:'Второй'},0,'edit-client');
- const raw=await rawOpen(f,4);
+ const raw=await rawOpen(f,5);
  await rawEdit(raw,'directory_records',['biz','catalog','one'],v=>({...v,record:{...v.record,unitPrice:0}}));
  await assert.rejects(a.readLocalCatalogItem('one'));await assert.rejects(a.listLocalCatalogItems());await assert.rejects(a.updateLocalCatalogItem(item(),0,'repair'));
  await rawEdit(raw,'directory_operations',['biz','new-client'],()=>undefined);
@@ -133,7 +133,7 @@ test('settings-only restore retains existing order, directory records and receip
  const o=await a.createLocalOrder(input,'new-order');
  const backup=await a.exportBackup();
  assert.deepEqual(Object.keys(backup).sort(),['formatVersion','state']);
- const raw=await rawOpen(f,4);
+ const raw=await rawOpen(f,5);
  async function contents(){return Promise.all(['orders','order_operations','directory_records','directory_operations'].map(name=>new Promise<unknown[]>((resolve,reject)=>{const r=raw.transaction(name).objectStore(name).getAll();r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);}))); }
  const original=await contents();
  const latest=await a.updateState(s=>setTheme(s,'finance'));
