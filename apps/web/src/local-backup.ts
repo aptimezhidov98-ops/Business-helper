@@ -2,7 +2,7 @@ import {initialState,PROFILES,validateSnapshot,type ProfileId,type WorkspaceStat
 import {snapshotClient} from '../../../packages/domain/src/clients.ts';
 import {snapshotCatalogItem,type CatalogItem} from '../../../packages/domain/src/catalog.ts';
 import {createStockLedger,applyStockCommand,stockSummary,type StockCommand,type StockLedger,type StockReservation} from '../../../packages/domain/src/stock.ts';
-import {STOCK_STORE,assertManualStockAction,validateStockArchive} from './stock-store.ts';
+import {STOCK_STORE,assertManualStockAction,validateStockArchive,type StockReturnCommand} from './stock-store.ts';
 import type {Order} from '../../../packages/domain/src/orders.ts';
 import {DIRECTORY_STORES,validateDirectoryArchive,DirectoryIntegrityError} from './directory-store.ts';
 import {ORDER_STORE,OPERATION_STORE,validateOrderArchive,appendOrderEvent,type OrderStockAccess,type RecordEnvelope} from './order-store.ts';
@@ -104,7 +104,7 @@ export function validateBackup(input:unknown):LocalBackup{
  });
  const base={state,revision:input.revision,draft,journal,orders,orderOperations,directoryRecords,directoryOperations};
  if(input.formatVersion===2){if(evidence.hasScope)throw new Error('Формат 2 не поддерживает новые подтверждения складских связей.');return {formatVersion:2,...base};}
- const stockLedgers=validateStockArchive(businessId,rows(input.stockLedgers),catalogMap(directoryRecords),MAX_ROWS,evidence.effects);
+ const stockLedgers=validateStockArchive(businessId,rows(input.stockLedgers),catalogMap(directoryRecords),MAX_ROWS,evidence.effects,evidence.orderRevisions);
  return {formatVersion:3,...base,stockLedgers};
 }
 function full(input:unknown):FullBackup{const value=validateBackup(input);if(value.formatVersion===1)throw fail();return value;}
@@ -320,6 +320,28 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
     const stockLedgers=[...archive.stockLedgers.filter(ledger=>ledger!==previous),next];
     fullV3({...archive,stockLedgers});
     tx.objectStore(STOCK_STORE).put(next);finish(next);
+   });
+  },
+  applyLocalStockReturn:async(original:StockReturnCommand)=>{
+   const command=structuredClone(original);
+   return run<StockLedger>(true,(tx,current,finish)=>{
+    if(!exact(command,['businessId','catalogId','unit','opId','expectedRevision','expectedOrderRevision','orderId','lineId','quantityMilli']))throw new Error('Некорректная операция физического возврата.');
+    if(command.businessId!==current.value.state.workspace?.id)throw new Error('Операция склада относится к другому бизнесу.');
+    const archive=v3(current.value),record=archive.orders.find(row=>obj(row)&&row.orderId===command.orderId) as RecordEnvelope|undefined;
+    const binding=record?.events.find(event=>event.action.type==='confirm')?.stock?.scope?.find(line=>line.lineId===command.lineId);
+    if(!record||!binding||binding.mode!=='tracked'||binding.source.businessId!==command.businessId||binding.source.catalogId!==command.catalogId||binding.source.unit!==command.unit)
+     throw new Error('Физический возврат доступен только для выданной позиции заказа, связанной со складом.');
+    const previous=archive.stockLedgers.find(ledger=>ledger.scope.catalogId===command.catalogId);if(!previous)throw fail();
+    // Current full history has already proven all order movements. The pure
+    // reducer checks the original operation fingerprint and cumulative bound.
+    const next=applyStockCommand(previous,{businessId:command.businessId,catalogId:command.catalogId,unit:command.unit,opId:command.opId,expectedRevision:command.expectedRevision,
+     action:{type:'return',orderId:command.orderId,lineId:command.lineId,quantityMilli:command.quantityMilli,orderRevision:command.expectedOrderRevision}});
+    if(next===previous){finish(next);return;}
+    if(command.expectedOrderRevision!==record.events.length)throw new Error('Версия заказа изменилась. Проверьте текущие данные.');
+    const stockLedgers=archive.stockLedgers.map(ledger=>ledger===previous?next:ledger);
+    // Physical return is an authoritative stock event, never an order or
+    // payment event. Validate its exact pinned evidence before any write.
+    fullV3({...archive,stockLedgers});tx.objectStore(STOCK_STORE).put(next);finish(next);
    });
   },
   previewFullBackup:(value:FullBackup)=>run<BackupPreview>(false,(_tx,current,finish)=>{

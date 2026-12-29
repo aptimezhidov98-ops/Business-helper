@@ -13,7 +13,9 @@ export type StockAction=
  | {readonly type:'adjust';readonly physicalMilli:number}
  | {readonly type:'reserve';readonly orderId:string;readonly lines:readonly StockReservationInput[]}
  | {readonly type:'cancel_all';readonly orderId:string;readonly lines:readonly {readonly lineId:string;readonly quantityMilli:number}[]}
- | {readonly type:'fulfill'|'cancel'|'return';readonly orderId:string;readonly lineId:string;readonly quantityMilli:number};
+ | {readonly type:'fulfill'|'cancel';readonly orderId:string;readonly lineId:string;readonly quantityMilli:number}
+ // Pure simulations may omit the pin; a durable return must supply it.
+ | {readonly type:'return';readonly orderId:string;readonly lineId:string;readonly quantityMilli:number;readonly orderRevision?:number};
 export type StockCommand=StockScope&{readonly opId:string;readonly expectedRevision:number;readonly action:StockAction};
 export type StockEvent={readonly opId:string;readonly revision:number;readonly fingerprint:string;readonly action:StockAction};
 export type StockLedger={readonly scope:StockScope;readonly events:readonly StockEvent[]};
@@ -91,7 +93,12 @@ function normalize(scope:StockScope,value:unknown):StockAction{
    }
    lines.sort((a,b)=>stableId(a.lineId,b.lineId));return {type:'cancel_all',orderId:id(row.orderId),lines};
   }
-  case 'fulfill':case 'cancel':case 'return':
+  case 'return':{
+   const pinned=Object.hasOwn(row,'orderRevision');
+   if(!exact(row,pinned?['type','orderId','lineId','quantityMilli','orderRevision']:['type','orderId','lineId','quantityMilli']))throw new Error('Некорректный физический возврат позиции заказа.');
+   return {type,orderId:id(row.orderId),lineId:id(row.lineId),quantityMilli:quantity(row.quantityMilli,scope),...(pinned?{orderRevision:positiveInteger(row.orderRevision as number,'Версия заказа')}:{})};
+  }
+  case 'fulfill':case 'cancel':
    if(!exact(row,['type','orderId','lineId','quantityMilli']))throw new Error('Некорректная операция позиции заказа.');
    return {type,orderId:id(row.orderId),lineId:id(row.lineId),quantityMilli:quantity(row.quantityMilli,scope)};
   default:throw new Error('Неизвестная операция склада.');

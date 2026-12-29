@@ -90,9 +90,9 @@ function archiveEvent(value:unknown):boolean{
  return sameArchiveValue(value.action,normalized);
 }
 /** Check every envelope and receipt before copying raw, version-preserving history. */
-export function validateOrderArchive(businessId:string|null,records:readonly unknown[],receipts:readonly unknown[],observe:(order:Order)=>void,lookup?:CatalogEvidence):{effects:ExpectedStockEffect[];hasScope:boolean}{
+export function validateOrderArchive(businessId:string|null,records:readonly unknown[],receipts:readonly unknown[],observe:(order:Order)=>void,lookup?:CatalogEvidence):{effects:ExpectedStockEffect[];hasScope:boolean;orderRevisions:ReadonlyMap<string,number>}{
  const effects:ExpectedStockEffect[]=[];let hasScope=false;
- const groups=new Map<string,unknown[]>(),opIds=new Set<string>(),orders=new Set<string>();
+ const groups=new Map<string,unknown[]>(),opIds=new Set<string>(),orders=new Map<string,number>();
  for(const row of receipts){
   if(!archiveObject(row,['businessId','opId','orderId','kind','fingerprint','revision'])||businessId===null||row.businessId!==businessId)throw integrityError();
   const orderId=id(row.orderId as string),opId=id(row.opId as string);
@@ -101,17 +101,17 @@ export function validateOrderArchive(businessId:string|null,records:readonly unk
  }
  for(const row of records){
   if(!archiveObject(row,['businessId','orderId','creationOpId','operationKeys','initial','events'])||businessId===null||row.businessId!==businessId||!archiveInitial(row.initial)||!Array.isArray(row.events)||!row.events.every(archiveEvent))throw integrityError();
-  const orderId=id(row.orderId as string);if(orders.has(orderId))throw integrityError();orders.add(orderId);
+  const orderId=id(row.orderId as string);if(orders.has(orderId))throw integrityError();
   // Old envelopes may omit metadata keys; every key actually present must
   // still describe the canonical original input rather than ignored data.
   const original=normalizedInitial(createOrder(row.initial as OrderInput));
   if(!archiveObject(row.initial,['businessId','id','lines'],['clientId','title','dueDate','notes','createdAt','clientSnapshot'])||!Object.entries(row.initial).every(([key,item])=>sameArchiveValue(item,(original as Record<string,unknown>)[key])))throw integrityError();
   const own=groups.get(orderId)??[];groups.delete(orderId);
-  const validated=envelope(row,businessId,orderId,own,observe,lookup);
+  const validated=envelope(row,businessId,orderId,own,observe,lookup);orders.set(orderId,validated.order.revision);
   if(validated.scope!==undefined)hasScope=true;for(const effect of validated.effects)effects.push(effect);
  }
  if(groups.size)throw integrityError();
- return {effects,hasScope};
+ return {effects,hasScope,orderRevisions:orders};
 }
 
 export type OrderStockCommit={readonly record:RecordEnvelope;readonly receipt:Receipt;readonly ledgers:readonly StockLedger[]};

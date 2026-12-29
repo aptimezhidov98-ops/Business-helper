@@ -11,7 +11,7 @@ export type StockEffectRef={readonly catalogId:string;readonly revision:number};
 export type OrderStockMetadata={readonly version:1;readonly scope?:readonly StockLineBinding[];readonly effects:readonly StockEffectRef[]};
 export type StoredOrderEvent=OrderCommand&{readonly stock?:OrderStockMetadata};
 export type PlannedStockEffect={readonly scope:StockScope;readonly action:StockAction};
-export type ExpectedStockEffect=PlannedStockEffect&{readonly opId:string;readonly revision:number};
+export type ExpectedStockEffect=PlannedStockEffect&{readonly opId:string;readonly revision:number;readonly orderRevision:number};
 export type OrderStockView={readonly state:'draft'|'legacy'|'confirmed';readonly confirmOpId?:string;readonly confirmRevision?:number;
  readonly lines:readonly {readonly binding:StockLineBinding;readonly reservation:StockReservation|null}[]};
 export type CatalogEvidence=(catalogId:string,revision:number)=>CatalogItem|null;
@@ -121,7 +121,7 @@ export function inspectStockEvent(order:Order,event:StoredOrderEvent,previousSco
  for(const [i,plan] of planned.entries()){
   const ref:unknown=raw[i];
   if(!exact(ref,['catalogId','revision'])||ref.catalogId!==plan.scope.catalogId||typeof ref.revision!=='number'||!Number.isSafeInteger(ref.revision)||ref.revision<2)throw invalid();
-  refs.push({catalogId:plan.scope.catalogId,revision:ref.revision});effects.push({...plan,opId:event.opId,revision:ref.revision});
+  refs.push({catalogId:plan.scope.catalogId,revision:ref.revision});effects.push({...plan,opId:event.opId,revision:ref.revision,orderRevision:order.revision+1});
  }
  return {scope,metadata:{version:1,...(event.action.type==='confirm'?{scope}:{}),effects:refs},effects};
 }
