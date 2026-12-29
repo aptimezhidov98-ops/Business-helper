@@ -72,7 +72,7 @@ test('validated backup restore is explicitly revision-checked and atomic', async
 });
 test('older app cannot open a newer database schema', async () => {
   const f = new IDBFactory();
-  const request = f.open('test', 6);
+  const request = f.open('test', 7);
   const db = await new Promise<IDBDatabase>((resolve, reject) => {
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
@@ -83,7 +83,7 @@ test('older app cannot open a newer database schema', async () => {
 test('aborted IndexedDB transaction never reports success and can be retried once', async () => {
   const f = new IDBFactory(), a = await seeded(f);
   const before = await a.readState();
-  const rawOpen = f.open('test', 5);
+  const rawOpen = f.open('test', 6);
   const raw = await new Promise<IDBDatabase>((resolve, reject) => {
     rawOpen.onsuccess = () => resolve(rawOpen.result);
     rawOpen.onerror = () => reject(rawOpen.error);
@@ -108,7 +108,7 @@ test('aborted IndexedDB transaction never reports success and can be retried onc
 test('schema upgrade closes the stale connection before it can overwrite data', async () => {
   const f = new IDBFactory(), a = await seeded(f);
   const before = await a.readState();
-  const request = f.open('test', 6);
+  const request = f.open('test', 7);
   const upgraded = await new Promise<IDBDatabase>((resolve, reject) => {
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);

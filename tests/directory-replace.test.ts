@@ -65,7 +65,7 @@ test('backup bound to exact full pre-replacement state and confirmed plan: stale
  const changedPlan=createAppendPlan(preview,{2:replace('other')});
  await assert.rejects(s.appendDirectoryImport({...changedPlan,replacementBackup:pin}));assert.deepEqual(await s.exportBackup(3),before);
  await assert.rejects(s.appendDirectoryImport({...plan,replacementBackup:{...pin,currentToken:'invalid'}}));assert.deepEqual(await s.exportBackup(3),before);
- const request=f.open(dbName,5),raw=await new Promise<IDBDatabase>((resolve,reject)=>{request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
+ const request=f.open(dbName,6),raw=await new Promise<IDBDatabase>((resolve,reject)=>{request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
  await new Promise<void>((resolve,reject)=>{const tx=raw.transaction('workspace_state','readwrite');tx.oncomplete=()=>resolve();tx.onabort=()=>reject(tx.error);tx.objectStore('workspace_state').delete('restore_reserve');});raw.close();
  assert.equal(await s.readRestoreReserve(),null);
  await assert.rejects(s.appendDirectoryImport({...plan,replacementBackup:pin}));assert.deepEqual(await s.exportBackup(3),before);
@@ -84,7 +84,7 @@ test('backup write failure rolls back reserve and blocks replacement; same targe
  const f=new IDBFactory(),s=await seed(f);await s.createLocalClient(input,'old-op');
  const {preview,plan}=await clientPlan(s,'Имя;Телефон;Заметка\nНовый;;\nЕщё;002;');
  assert.throws(()=>createAppendPlan(preview,{2:replace('target'),3:merge('target')}));
- const before=await s.exportBackup(3),request=f.open(dbName,5),raw=await new Promise<IDBDatabase>((resolve,reject)=>{request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
+ const before=await s.exportBackup(3),request=f.open(dbName,6),raw=await new Promise<IDBDatabase>((resolve,reject)=>{request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
  const proto=Object.getPrototypeOf(raw.transaction('workspace_state').objectStore('workspace_state')) as IDBObjectStore,put=proto.put;
  let saved=0;proto.put=function(this:IDBObjectStore,...args:Parameters<IDBObjectStore['put']>){const result=put.apply(this,args);if(this.name==='workspace_state'&&args[1]==='restore_reserve'){saved++;this.transaction.abort();}return result;};
  try{await assert.rejects(s.prepareDirectoryReplacementBackup(plan));}finally{proto.put=put;raw.close();}
@@ -99,7 +99,7 @@ test('mixed replace+merge+add single transaction, second receipt abort rolls bac
  const order=await s.createLocalOrder({businessId:'biz',id:'order',clientId:target.id,clientSnapshot:snapshotClient(target,'biz'),lines:[{id:'one',label:catalog.name,unit:'piece',quantityMilli:1000,unitPrice:catalog.unitPrice,unitCost:catalog.unitCost,catalogSnapshot:snapshotCatalogItem(catalog,'biz')}]},'old-order');
  const p=previewDirectoryImport(await s.readDirectorySnapshot('client'),parse('Имя;Телефон;Заметка\nЗамена;;\nОбновление;002;\nДобавление;003;'),config);
  const plan=createAppendPlan(p,{2:replace('target'),3:merge('other')});const pin=await s.prepareDirectoryReplacementBackup(plan),confirmed={...plan,replacementBackup:pin};
- const before=await s.exportBackup(3),request=f.open(dbName,5),raw=await new Promise<IDBDatabase>((resolve,reject)=>{request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
+ const before=await s.exportBackup(3),request=f.open(dbName,6),raw=await new Promise<IDBDatabase>((resolve,reject)=>{request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
  const proto=Object.getPrototypeOf(raw.transaction('directory_operations').objectStore('directory_operations')) as IDBObjectStore,add=proto.add;let receipts=0;
  proto.add=function(this:IDBObjectStore,...args:Parameters<IDBObjectStore['add']>){const result=add.apply(this,args);if(this.name==='directory_operations'&&++receipts===2)this.transaction.abort();return result;};
  try{await assert.rejects(s.appendDirectoryImport(confirmed));}finally{proto.add=add;raw.close();}
@@ -113,7 +113,7 @@ test('mixed replace+merge+add single transaction, second receipt abort rolls bac
 });
 test('copy-only preparation cannot consume the last workspace key and break an otherwise valid full archive',async()=>{
  const f=new IDBFactory(),s=await seed(f);await s.createLocalClient(input,'old-op');
- const request=f.open(dbName,5),raw=await new Promise<IDBDatabase>((resolve,reject)=>{request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
+ const request=f.open(dbName,6),raw=await new Promise<IDBDatabase>((resolve,reject)=>{request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
  const record=await s.readState();
  await new Promise<void>((resolve,reject)=>{
   const tx=raw.transaction('workspace_state','readwrite'),state=tx.objectStore('workspace_state');
@@ -126,7 +126,7 @@ test('copy-only preparation cannot consume the last workspace key and break an o
  assert.equal(await s.readRestoreReserve(),null);assert.deepEqual(await s.exportBackup(3),before);s.close();
 });
 async function injectHistory(factory:IDBFactory,count:number,noteAt:(revision:number)=>string|null=()=>null){
- const request=factory.open(dbName,5),db=await new Promise<IDBDatabase>((resolve,reject)=>{request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
+ const request=factory.open(dbName,6),db=await new Promise<IDBDatabase>((resolve,reject)=>{request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
  try{
   await new Promise<void>((resolve,reject)=>{
    const tx=db.transaction(['directory_records','directory_operations'],'readwrite'),records=tx.objectStore('directory_records'),operations=tx.objectStore('directory_operations');
@@ -153,7 +153,7 @@ test('replacement reserves must not turn a valid 20,000-receipt archive into an 
  assert.deepEqual(await s.exportBackup(3),before);await s.previewBackup(previous);
  // Model a valid copy/pin prepared by the earlier implementation. Even
  // with matching current and persisted full archives, mutation must recheck.
- const request=f.open(dbName,5),db=await new Promise<IDBDatabase>((resolve,reject)=>{request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
+ const request=f.open(dbName,6),db=await new Promise<IDBDatabase>((resolve,reject)=>{request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
  await new Promise<void>((resolve,reject)=>{const tx=db.transaction('workspace_state','readwrite');tx.oncomplete=()=>resolve();tx.onabort=()=>reject(tx.error);tx.objectStore('workspace_state').put(before,'restore_reserve');});db.close();
  const legacyPin={currentToken:JSON.stringify([plan.snapshot.generation,before]),planToken:JSON.stringify([plan.snapshot.businessId,plan.snapshot.kind,plan.snapshot.generation,plan.commands])};
  await assert.rejects(s.appendDirectoryImport({...plan,replacementBackup:legacyPin}),/предел/i);

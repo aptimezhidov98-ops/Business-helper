@@ -3,6 +3,9 @@ import {snapshotClient} from '../../../packages/domain/src/clients.ts';
 import {snapshotCatalogItem,type CatalogItem} from '../../../packages/domain/src/catalog.ts';
 import {createStockLedger,applyStockCommand,stockSummary,type StockCommand,type StockLedger,type StockReservation} from '../../../packages/domain/src/stock.ts';
 import {STOCK_STORE,assertManualStockAction,validateStockArchive,type StockReturnCommand} from './stock-store.ts';
+import {COSTING_STORE,costingId,planCostingVersion,validateCostingArchive,type CostingVersion} from './costing-store.ts';
+import type {CostingInput,CostingSnapshot} from '../../../packages/domain/src/costing.ts';
+import {nonNegativeInteger} from '../../../packages/domain/src/money.ts';
 import {createOrder,applyOrderCommand,type Order} from '../../../packages/domain/src/orders.ts';
 import {stockDirectoryRows,draftStockPreview,type StockDirectorySnapshot,type OrderStockSnapshot} from './stock-view.ts';
 import {DIRECTORY_STORES,validateDirectoryArchive,DirectoryIntegrityError} from './directory-store.ts';
@@ -15,9 +18,10 @@ export type FullBackupV2={readonly formatVersion:2;readonly state:WorkspaceState
  readonly journal:JournalEntry[];readonly orders:unknown[];readonly orderOperations:unknown[];
  readonly directoryRecords:unknown[];readonly directoryOperations:unknown[]};
 export type FullBackupV3=Omit<FullBackupV2,'formatVersion'>&{readonly formatVersion:3;readonly stockLedgers:readonly StockLedger[]};
-export type FullBackup=FullBackupV2|FullBackupV3;
+export type FullBackupV4=Omit<FullBackupV3,'formatVersion'>&{readonly formatVersion:4;readonly costingVersions:readonly CostingVersion[]};
+export type FullBackup=FullBackupV2|FullBackupV3|FullBackupV4;
 export type LocalBackup=SettingsBackup|FullBackup;
-export type BackupCounts={readonly orders:number;readonly clients:number;readonly catalog:number;readonly orderOperations:number;readonly directoryOperations:number;readonly stockLedgers:number;readonly stockEvents:number};
+export type BackupCounts={readonly orders:number;readonly clients:number;readonly catalog:number;readonly orderOperations:number;readonly directoryOperations:number;readonly stockLedgers:number;readonly stockEvents:number;readonly costingCalculations:number;readonly costingVersions:number};
 export type BackupPreview={readonly value:LocalBackup;readonly revision:number;readonly counts:BackupCounts|null;readonly currentCounts:BackupCounts|null;
  readonly currentToken:string|null;readonly sourceToken:string};
 export const FULL_BACKUP_MAX_BYTES=16*1024*1024;
@@ -40,8 +44,8 @@ export type DirectoryReplacementBackupAccess={
  verify(tx:IDBTransaction,read:TransactionRead,expectedGeneration:number,pin:DirectoryReplacementPin,projection:DirectoryReplacementProjection,done:(matched:boolean)=>void):void;
 };
 
-const STORES=[WORKSPACE,ORDER_STORE,OPERATION_STORE,...DIRECTORY_STORES,STOCK_STORE];
-const DATA_STORES=[ORDER_STORE,OPERATION_STORE,...DIRECTORY_STORES,STOCK_STORE];
+const STORES=[WORKSPACE,ORDER_STORE,OPERATION_STORE,...DIRECTORY_STORES,STOCK_STORE,COSTING_STORE];
+const DATA_STORES=[ORDER_STORE,OPERATION_STORE,...DIRECTORY_STORES,STOCK_STORE,COSTING_STORE];
 const fields=['formatVersion','state','revision','draft','journal','orders','orderOperations','directoryRecords','directoryOperations'];
 const fail=()=>new Error('Полная копия повреждена или не согласована. Данные не изменены.');
 const tooLarge=()=>new Error('Копия превышает локальный предел размера. Данные не изменены.');
@@ -92,7 +96,7 @@ function catalogMap(records:readonly unknown[]):Map<string,CatalogItem>{
 }
 export function validateBackup(input:unknown):LocalBackup{
  if(exact(input,['formatVersion','state'])&&input.formatVersion===1)return {formatVersion:1,state:validateSnapshot(input.state)};
- if(!obj(input)||(input.formatVersion!==2&&input.formatVersion!==3)||!exact(input,input.formatVersion===3?[...fields,'stockLedgers']:fields))throw new Error('Не поддерживается версия резервной копии.');
+ if(!obj(input)||(input.formatVersion!==2&&input.formatVersion!==3&&input.formatVersion!==4)||!exact(input,input.formatVersion===4?[...fields,'stockLedgers','costingVersions']:input.formatVersion===3?[...fields,'stockLedgers']:fields))throw new Error('Не поддерживается версия резервной копии.');
  assertSize(input);
  const state=validateSnapshot(input.state),businessId=state.workspace?.id??null;
  if(!equal(input.state,state)||!revision(input.revision)||(input.revision===0&&!equal(state,initialState())))throw fail();
@@ -100,31 +104,34 @@ export function validateBackup(input:unknown):LocalBackup{
  const journal=checkedJournal(input.journal,input.revision,businessId);
  const orders=rows(input.orders),orderOperations=rows(input.orderOperations),directoryRecords=rows(input.directoryRecords),directoryOperations=rows(input.directoryOperations);
  const history=validateDirectoryArchive(businessId,directoryRecords,directoryOperations);
- const evidence=validateOrderArchive(businessId,orders,orderOperations,order=>checkSources(order,history),(id,revision)=>{
-  const item=history.get(JSON.stringify(['catalog',id,revision]));return item&&'priceRule'in item?item:null;
- });
+ const catalogHistory=(id:string,revision:number)=>{const item=history.get(JSON.stringify(['catalog',id,revision]));return item&&'priceRule'in item?item:undefined;};
+ const evidence=validateOrderArchive(businessId,orders,orderOperations,order=>checkSources(order,history),(id,revision)=>catalogHistory(id,revision)??null);
  const base={state,revision:input.revision,draft,journal,orders,orderOperations,directoryRecords,directoryOperations};
  if(input.formatVersion===2){if(evidence.hasScope)throw new Error('Формат 2 не поддерживает новые подтверждения складских связей.');return {formatVersion:2,...base};}
  const stockLedgers=validateStockArchive(businessId,rows(input.stockLedgers),catalogMap(directoryRecords),MAX_ROWS,evidence.effects,evidence.orderRevisions);
+ if(input.formatVersion===4){const costingVersions=validateCostingArchive(businessId,rows(input.costingVersions),catalogHistory);if(!costingVersions.length)throw fail();return {formatVersion:4,...base,stockLedgers,costingVersions};}
  return {formatVersion:3,...base,stockLedgers};
 }
 function full(input:unknown):FullBackup{const value=validateBackup(input);if(value.formatVersion===1)throw fail();return value;}
-function fullV3(input:unknown):FullBackupV3{const value=full(input);if(value.formatVersion!==3)throw fail();return value;}
-function v3(value:FullBackup):FullBackupV3{return value.formatVersion===3?value:{...value,formatVersion:3,stockLedgers:[]};}
+type FullWithStock=FullBackupV3|FullBackupV4;
+function fullWithStock(input:unknown):FullWithStock{const value=full(input);if(value.formatVersion===2)throw fail();return value;}
+function withStock(value:FullBackup):FullWithStock{return value.formatVersion===2?{...value,formatVersion:3,stockLedgers:[]}:value;}
+function costingVersions(value:FullBackup):readonly CostingVersion[]{return value.formatVersion===4?value.costingVersions:[];}
 /** Only a genuine empty store may use the old envelope when the added
  * V3 field alone crosses the old byte cap, with no newer order scope. Both declared formats retain
  * their original validation and limits; invalid data never triggers fallback. */
 export function hasStockOrderMetadata(records:unknown):boolean{
  return Array.isArray(records)&&records.some(row=>obj(row)&&Array.isArray(row.events)&&row.events.some(event=>obj(event)&&Object.hasOwn(event,'stock')));
 }
-function compatibleSnapshot(input:Record<string,unknown>&{formatVersion:3;stockLedgers:readonly unknown[]}):FullBackup{
- try{return fullV3(input);}catch(error){
-  if(!(error instanceof BackupByteLimitError)||input.stockLedgers.length!==0||Object.keys(input.stockLedgers).length!==0||hasStockOrderMetadata(input.orders))throw error;
+function compatibleSnapshot(input:Record<string,unknown>&{formatVersion:3|4;stockLedgers:readonly unknown[]}):FullBackup{
+ try{return fullWithStock(input);}catch(error){
+  if(input.formatVersion!==3||!(error instanceof BackupByteLimitError)||input.stockLedgers.length!==0||Object.keys(input.stockLedgers).length!==0||hasStockOrderMetadata(input.orders))throw error;
   const {stockLedgers:_,...legacy}=input;return full({...legacy,formatVersion:2});
  }
 }
-function checkLegacyStock(current:FullBackup,incoming:FullBackup):void{
- if(incoming.formatVersion===2&&current.formatVersion===3&&current.stockLedgers.length)throw new Error('Копия формата 2 не содержит склада. Нельзя заменить существующий склад этой копией.');
+function checkLegacyLoss(current:FullBackup,incoming:FullBackup):void{
+ if(current.formatVersion===4&&incoming.formatVersion!==4)throw new Error('Копия не содержит версий расчётов. Нельзя заменить сохранённые расчёты этой копией.');
+ if(incoming.formatVersion===2&&current.formatVersion!==2&&current.stockLedgers.length)throw new Error('Копия формата 2 не содержит склада. Нельзя заменить существующий склад этой копией.');
 }
 /** Validate the exact content that the confirmed replacement batch would
  * leave in the full archive, using the same validation and bounds as export. */
@@ -142,12 +149,12 @@ function validateReplacementProjection(value:FullBackup,projection:DirectoryRepl
  if(records.size>MAX_ROWS||value.directoryOperations.length+projection.receipts.length>MAX_ROWS)throw tooLarge();
  const ordered=(rows:Iterable<readonly [string,unknown]>)=>[...rows].sort(([a],[b])=>a<b?-1:a>b?1:0).map(([,row])=>row);
  const operations=[...value.directoryOperations,...projection.receipts];
- compatibleSnapshot({...v3(value),directoryRecords:ordered(records),directoryOperations:ordered(operations.map(row=>[key(row,true),row] as const))});
+ compatibleSnapshot({...withStock(value),directoryRecords:ordered(records),directoryOperations:ordered(operations.map(row=>[key(row,true),row] as const))});
 }
 function counts(value:FullBackup):BackupCounts{
  const clients=value.directoryRecords.filter(row=>obj(row)&&row.kind==='client').length;
- const stock=value.formatVersion===3?value.stockLedgers:[];
- return {orders:value.orders.length,clients,catalog:value.directoryRecords.length-clients,orderOperations:value.orderOperations.length,directoryOperations:value.directoryOperations.length,stockLedgers:stock.length,stockEvents:stock.reduce((n,ledger)=>n+ledger.events.length,0)};
+ const stock=value.formatVersion===2?[]:value.stockLedgers,versions=costingVersions(value);
+ return {orders:value.orders.length,clients,catalog:value.directoryRecords.length-clients,orderOperations:value.orderOperations.length,directoryOperations:value.directoryOperations.length,stockLedgers:stock.length,stockEvents:stock.reduce((n,ledger)=>n+ledger.events.length,0),costingCalculations:new Set(versions.map(row=>row.snapshot.id)).size,costingVersions:versions.length};
 }
 function sameBusiness(current:WorkspaceState,incoming:WorkspaceState):void{
  if(current.workspace&&current.workspace.id!==incoming.workspace?.id)throw new Error('Это копия другого бизнеса. Текущие данные сохранены.');
@@ -166,7 +173,9 @@ function rawSnapshot(keys:IDBValidKey[],values:unknown[],data:unknown[][]){
   else if(typeof key==='string'&&obj(value)&&revision(value.revision)&&key===journalKey(value.revision))journal.push(value);
   else throw fail();
  }
- return {value:{formatVersion:3 as const,state:record.state,revision:record.revision,draft,journal,orders:data[0],orderOperations:data[1],directoryRecords:data[2],directoryOperations:data[3],stockLedgers:data[4]},reserve,generation,workspaceKeys:keys.length};
+ const base={formatVersion:3 as const,state:record.state,revision:record.revision,draft,journal,orders:data[0],orderOperations:data[1],directoryRecords:data[2],directoryOperations:data[3],stockLedgers:data[4]};
+ const value=data[5].length?{...base,formatVersion:4 as const,costingVersions:data[5]}:base;
+ return {value,reserve,generation,workspaceKeys:keys.length,costingRows:data[5]};
 }
 type RawSnapshot=ReturnType<typeof rawSnapshot>;
 type CurrentSnapshot=Omit<RawSnapshot,'value'>&{value:FullBackup};
@@ -225,7 +234,7 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    const confirmed=record.events.find(event=>event.action.type==='confirm');
    if(!confirmed)return {state:'draft',lines:[]};
    if(!confirmed.stock?.scope)return {state:'legacy',lines:[]};
-   const bySku=new Map(v3(value).stockLedgers.map(ledger=>[ledger.scope.catalogId,ledger]));
+   const bySku=new Map(withStock(value).stockLedgers.map(ledger=>[ledger.scope.catalogId,ledger]));
    const reservations=new Map<string,Map<string,StockReservation>>();
    const lines=confirmed.stock.scope.map(binding=>{
     if(binding.mode!=='tracked')return {binding,reservation:null};
@@ -248,7 +257,7 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    // The current snapshot is already validated in both directions. A retry
    // cannot heal or append a missing stock effect; inconsistencies fail closed.
    if(request.repeated){done(null);return;}
-   const archive=v3(current.value),catalog=catalogMap(archive.directoryRecords);
+   const archive=withStock(current.value),catalog=catalogMap(archive.directoryRecords);
    const bySku=new Map(archive.stockLedgers.map(ledger=>[ledger.scope.catalogId,ledger]));
    const {order,command,receipt,record}=request;
    const confirming=command.action.type==='confirm';
@@ -266,13 +275,13 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    const orders=archive.orders.map(row=>obj(row)&&row.orderId===order.id?commit.record:row);
    // Before any order, receipt or ledger write, validate the exact complete
    // proposed archive with the same limits and bidirectional evidence rules.
-   fullV3({...archive,orders,orderOperations:[...archive.orderOperations,commit.receipt],stockLedgers:[...bySku.values()]});
+   fullWithStock({...archive,orders,orderOperations:[...archive.orderOperations,commit.receipt],stockLedgers:[...bySku.values()]});
    done({...commit,ledgers});
   },(raw,error)=>{
    // Preserve the established ability to confirm an unchanged historical
    // order despite incomplete directory history, but only on a stockless
    // database. No other validation errors or tracked attempts are relaxed.
-   if(request.command.action.type!=='confirm'||raw.value.stockLedgers.length||request.scope?.some(binding=>binding.mode==='tracked'))throw error;
+   if(request.command.action.type!=='confirm'||raw.costingRows.length||raw.value.stockLedgers.length||request.scope?.some(binding=>binding.mode==='tracked'))throw error;
    currentGeneration(raw.generation,generation());assertSize(raw.value);
    // Directory validation normally precedes order validation. In this one
    // fallback the directory failure cannot hide already recorded stock
@@ -303,21 +312,40 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
  return {
   replacementAccess,stockOrderAccess,
   exportFullBackup:()=>run<FullBackup>(false,(_tx,current,finish)=>finish(current.value)),
+  saveLocalCosting:async(original:CostingInput,expectedRevision:number|null,opId:string)=>{
+   const input=structuredClone(original);
+   return run<CostingSnapshot>(true,(tx,current,finish)=>{
+    const versions=costingVersions(current.value),plan=planCostingVersion(versions,current.value.state.workspace?.id??null,catalogMap(current.value.directoryRecords),input,expectedRevision,opId);
+    if(plan.replayed){finish(plan.row.snapshot);return;}
+    fullWithStock({...withStock(current.value),formatVersion:4,costingVersions:[...versions,plan.row]});
+    tx.objectStore(COSTING_STORE).add(plan.row);finish(plan.row.snapshot);
+   });
+  },
+  readLocalCosting:(id:string,revision?:number)=>run<CostingSnapshot|null>(false,(_tx,current,finish)=>{
+   costingId(id);if(revision!==undefined)nonNegativeInteger(revision,'Версия расчёта');if(!current.value.state.workspace)throw new Error('Сначала создайте бизнес.');
+   finish(costingVersions(current.value).filter(row=>row.snapshot.id===id&&(revision===undefined||row.snapshot.revision===revision)).at(-1)?.snapshot??null);
+  }),
+  readLocalCostingVersions:(id:string)=>run<readonly CostingSnapshot[]>(false,(_tx,current,finish)=>{
+   costingId(id);if(!current.value.state.workspace)throw new Error('Сначала создайте бизнес.');finish(Object.freeze(costingVersions(current.value).filter(row=>row.snapshot.id===id).map(row=>row.snapshot)));
+  }),
+  listLocalCostings:()=>run<readonly CostingSnapshot[]>(false,(_tx,current,finish)=>{
+   if(!current.value.state.workspace)throw new Error('Сначала создайте бизнес.');const latest=new Map<string,CostingSnapshot>();for(const {snapshot} of costingVersions(current.value))latest.set(snapshot.id,snapshot);finish(Object.freeze([...latest.values()]));
+  }),
   readLocalStock:(catalogId:string)=>run<StockLedger|null>(false,(_tx,current,finish)=>{
    if(typeof catalogId!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(catalogId))throw new Error('Некорректный идентификатор склада.');
    if(!current.value.state.workspace)throw new Error('Сначала создайте бизнес.');
-   finish(v3(current.value).stockLedgers.find(ledger=>ledger.scope.catalogId===catalogId)??null);
+   finish(withStock(current.value).stockLedgers.find(ledger=>ledger.scope.catalogId===catalogId)??null);
   }),
   readLocalStockDirectory:()=>run<StockDirectorySnapshot>(false,(_tx,current,finish)=>{
    const workspace=current.value.state.workspace;if(!workspace)throw new Error('Сначала создайте бизнес.');
-   finish({businessId:workspace.id,rows:stockDirectoryRows(workspace.id,[...catalogMap(current.value.directoryRecords).values()],v3(current.value).stockLedgers)});
+   finish({businessId:workspace.id,rows:stockDirectoryRows(workspace.id,[...catalogMap(current.value.directoryRecords).values()],withStock(current.value).stockLedgers)});
   }),
   readLocalOrderStock:(orderId:string)=>run<OrderStockView|null>(false,(_tx,current,finish)=>{
    const record=stockOrderRecord(current.value,orderId);finish(record?stockView(current.value,record):null);
   }),
   readLocalOrderStockSnapshot:(orderId:string)=>run<OrderStockSnapshot|null>(false,(_tx,current,finish)=>{
    const record=stockOrderRecord(current.value,orderId);if(!record){finish(null);return;}
-   const value=current.value,view=stockView(value,record),ledgers=v3(value).stockLedgers;
+   const value=current.value,view=stockView(value,record),ledgers=withStock(value).stockLedgers;
    let preview:OrderStockSnapshot['preview']=[];
    if(view.state==='draft'){
     const order=record.events.reduce((previous,event)=>applyOrderCommand(previous,event),createOrder(record.initial));
@@ -333,13 +361,13 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
     assertManualStockAction(command.action);
     const item=catalogMap(current.value.directoryRecords).get(command.catalogId);
     if(!item)throw new Error('Товар склада не найден в каталоге.');
-    const archive=v3(current.value);
+    const archive=withStock(current.value);
     const previous=archive.stockLedgers.find(ledger=>ledger.scope.catalogId===command.catalogId);
     const next=applyStockCommand(previous??createStockLedger(item),command);
     // Exact replay is a no-op, including no rewrite of the recovery slot.
     if(previous===next){finish(next);return;}
     const stockLedgers=[...archive.stockLedgers.filter(ledger=>ledger!==previous),next];
-    fullV3({...archive,stockLedgers});
+    fullWithStock({...archive,stockLedgers});
     tx.objectStore(STOCK_STORE).put(next);finish(next);
    });
   },
@@ -348,7 +376,7 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    return run<StockLedger>(true,(tx,current,finish)=>{
     if(!exact(command,['businessId','catalogId','unit','opId','expectedRevision','expectedOrderRevision','orderId','lineId','quantityMilli']))throw new Error('Некорректная операция физического возврата.');
     if(command.businessId!==current.value.state.workspace?.id)throw new Error('Операция склада относится к другому бизнесу.');
-    const archive=v3(current.value),record=archive.orders.find(row=>obj(row)&&row.orderId===command.orderId) as RecordEnvelope|undefined;
+    const archive=withStock(current.value),record=archive.orders.find(row=>obj(row)&&row.orderId===command.orderId) as RecordEnvelope|undefined;
     const binding=record?.events.find(event=>event.action.type==='confirm')?.stock?.scope?.find(line=>line.lineId===command.lineId);
     if(!record||!binding||binding.mode!=='tracked'||binding.source.businessId!==command.businessId||binding.source.catalogId!==command.catalogId||binding.source.unit!==command.unit)
      throw new Error('Физический возврат доступен только для выданной позиции заказа, связанной со складом.');
@@ -362,15 +390,15 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
     const stockLedgers=archive.stockLedgers.map(ledger=>ledger===previous?next:ledger);
     // Physical return is an authoritative stock event, never an order or
     // payment event. Validate its exact pinned evidence before any write.
-    fullV3({...archive,stockLedgers});tx.objectStore(STOCK_STORE).put(next);finish(next);
+    fullWithStock({...archive,stockLedgers});tx.objectStore(STOCK_STORE).put(next);finish(next);
    });
   },
   previewFullBackup:(value:FullBackup)=>run<BackupPreview>(false,(_tx,current,finish)=>{
-   sameBusiness(current.value.state,value.state);checkLegacyStock(current.value,value);finish({value,revision:current.value.revision,counts:counts(value),currentCounts:counts(current.value),currentToken:JSON.stringify([current.generation,current.value]),sourceToken:JSON.stringify(value)});
+   sameBusiness(current.value.state,value.state);checkLegacyLoss(current.value,value);finish({value,revision:current.value.revision,counts:counts(value),currentCounts:counts(current.value),currentToken:JSON.stringify([current.generation,current.value]),sourceToken:JSON.stringify(value)});
   }),
   restoreFullBackup:async(value:FullBackup,preview:BackupPreview):Promise<StateRecord>=>{
    const committed=await run<{record:StateRecord;generation:number}>(true,(tx,current,finish)=>{
-   sameBusiness(current.value.state,value.state);checkLegacyStock(current.value,value);
+   sameBusiness(current.value.state,value.state);checkLegacyLoss(current.value,value);
    if(preview.sourceToken!==JSON.stringify(value)||preview.currentToken!==JSON.stringify([current.generation,current.value]))throw new Error('Данные изменились после предпросмотра. Перепроверьте копию.');
    if(current.reserve!==undefined)full(current.reserve); // Never silently overwrite unreadable recovery data.
    const nextRevision=Math.max(current.value.revision,value.revision)+1;
@@ -380,7 +408,7 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    const nextJournal={revision:nextRevision,businessId:value.state.workspace?.id??null};
    // The restored state itself must remain exportable at the same bounds.
    if(value.journal.length+4+(value.draft===null?0:1)>MAX_ROWS)throw tooLarge();
-   const incoming=v3(value);
+   const incoming=withStock(value);
    // A restored V2 must still fit V2, including the new journal entry.
    // The next snapshot may use V3, or the validated stockless V2 envelope.
    assertSize({...value,revision:nextRevision,journal:[...value.journal,nextJournal]});
@@ -390,7 +418,7 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    if(value.draft!==null)state.put(value.draft,DRAFT);
    for(const row of value.journal)state.put(row,journalKey(row.revision));
    state.put(nextJournal,journalKey(nextRevision));
-   [value.orders,value.orderOperations,value.directoryRecords,value.directoryOperations,incoming.stockLedgers].forEach((list,index)=>list.forEach(row=>tx.objectStore(DATA_STORES[index]).put(row)));
+   [value.orders,value.orderOperations,value.directoryRecords,value.directoryOperations,incoming.stockLedgers,costingVersions(value)].forEach((list,index)=>list.forEach(row=>tx.objectStore(DATA_STORES[index]).put(row)));
    finish({record:next,generation:nextGeneration});
    });
    restored(committed.generation);return committed.record;

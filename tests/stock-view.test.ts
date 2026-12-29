@@ -15,7 +15,7 @@ const order=(s:LocalStore,id:string,lines:readonly OrderLineInput[])=>s.createLo
 const confirm=(s:LocalStore,o:Order)=>s.applyLocalOrder(command(o,`confirm-${o.id}`,{type:'confirm'}));
 async function seed(f=new IDBFactory()){const s=await open(f);await s.updateState(w=>createWorkspace(w,'biz','QA','universal'));const item=await s.createLocalCatalogItem(sku(),'catalog-create');return {s,item};}
 const start=(s:LocalStore,quantityMilli=0,catalogId='sku')=>s.applyLocalStock({businessId:'biz',catalogId,unit:'piece',opId:`open-${catalogId}`,expectedRevision:0,action:{type:'opening',quantityMilli}});
-function rawOpen(f:IDBFactory):Promise<IDBDatabase>{const r=f.open(DB,5);return new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});}
+function rawOpen(f:IDBFactory):Promise<IDBDatabase>{const r=f.open(DB,6);return new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});}
 
 test('one validated stock-list read includes only physical catalog products, inactive tracked zero and explicit untracked unknown',async()=>{
  const f=new IDBFactory(),{s}=await seed(f);await start(s);await s.updateLocalCatalogItem({...sku(),active:false},0,'inactive');

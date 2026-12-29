@@ -111,7 +111,7 @@ test('order UI cannot report successful confirmation from only an order receipt 
  Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
  try{
   await until(()=>has('QA заказ'));click(button('Подробнее'));await until(()=>has('Предварительный резерв'));click(button('Подтвердить заказ'));await until(()=>has('Проверьте сохранение')&&button('Сверить с базой').props.disabled===false);
-  const request=factory.open('order-stock-corrupt',5),raw=await new Promise<IDBDatabase>((ok,no)=>{request.onsuccess=()=>ok(request.result);request.onerror=()=>no(request.error);});
+  const request=factory.open('order-stock-corrupt',6),raw=await new Promise<IDBDatabase>((ok,no)=>{request.onsuccess=()=>ok(request.result);request.onerror=()=>no(request.error);});
   await new Promise<void>((ok,no)=>{const tx=raw.transaction('stock_ledgers','readwrite');tx.objectStore('stock_ledgers').delete(['biz','sku']);tx.oncomplete=()=>ok();tx.onabort=()=>no(tx.error);});raw.close();
   click(button('Сверить с базой'));await until(()=>has('Проверьте сохранение')&&has('В истории склада отсутствуют')&&button('Сверить с базой').props.disabled===false);
   assert.equal(has('Операция уже была сохранена'),false);assert.equal(has('В резерве:'),false);assert.equal(interaction.busy,true);

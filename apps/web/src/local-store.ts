@@ -3,8 +3,9 @@ import { createWorkspace, initialState, PROFILES, validateSnapshot, type Profile
 import { createOrderStores,makeOrderStore,type LocalOrderStore } from './order-store.ts';
 import { createDirectoryStores,makeDirectoryStore,type LocalDirectoryStore } from './directory-store.ts';
 import {createStockStore,type LocalStockStore} from './stock-store.ts';
-import {makeFullBackupStore,validateBackup,hasStockOrderMetadata,readRestoreGeneration,RESTORE_GENERATION_KEY,RestoreGenerationError,type TransactionGuard,type TransactionRead,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type SettingsBackup,type BackupPreview} from './local-backup.ts';
-export {validateBackup,RestoreGenerationError,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type SettingsBackup,type BackupPreview} from './local-backup.ts';
+import {createCostingStore,type LocalCostingStore} from './costing-store.ts';
+import {makeFullBackupStore,validateBackup,hasStockOrderMetadata,readRestoreGeneration,RESTORE_GENERATION_KEY,RestoreGenerationError,type TransactionGuard,type TransactionRead,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type FullBackupV4,type SettingsBackup,type BackupPreview} from './local-backup.ts';
+export {validateBackup,RestoreGenerationError,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type FullBackupV4,type SettingsBackup,type BackupPreview} from './local-backup.ts';
 
 export type StateRecord = { readonly revision: number; readonly state: WorkspaceState };
 export type SetupDraft = { readonly name: string; readonly profile: ProfileId };
@@ -30,7 +31,7 @@ const STORE = 'workspace_state';
 const KEY = 'current';
 const DRAFT_KEY = 'setup_draft';
 const journalKey = (revision: number) => 'journal:' + String(revision).padStart(16,'0');
-const DB_VERSION = 5;
+const DB_VERSION = 6;
 const initialRecord = (): StateRecord => ({ revision: 0, state: initialState() });
 function validateRecord(value: unknown): StateRecord {
   if (typeof value !== 'object' || value === null || !('revision' in value) || !('state' in value) ||
@@ -57,7 +58,7 @@ function validateDraft(value: unknown): SetupDraft {
   if (typeof value !== 'object' || value === null || !('name' in value) || !('profile' in value) || typeof value.name !== 'string' || value.name.length > 100 || typeof value.profile !== 'string' || !Object.hasOwn(PROFILES,value.profile)) throw new Error('Некорректный черновик.');
   return { name:value.name,profile:value.profile as ProfileId };
 }
-export interface LocalStore extends LocalOrderStore,LocalDirectoryStore,LocalStockStore {
+export interface LocalStore extends LocalOrderStore,LocalDirectoryStore,LocalStockStore,LocalCostingStore {
   saveSetupDraft(draft: Partial<SetupDraft>): Promise<void>;
   readSetupDraft(): Promise<SetupDraft | null>;
   readJournal(): Promise<JournalEntry[]>;
@@ -68,6 +69,7 @@ export interface LocalStore extends LocalOrderStore,LocalDirectoryStore,LocalSto
   exportBackup(): Promise<SettingsBackup>;
   exportBackup(version:2): Promise<FullBackupV2>;
   exportBackup(version:3): Promise<FullBackupV3>;
+  exportBackup(version:4): Promise<FullBackupV4>;
   exportBackup(version:'full'): Promise<FullBackup>;
   previewBackup(input:unknown):Promise<BackupPreview>;
   restoreBackup(input: unknown, expectedRevision: number|BackupPreview): Promise<StateRecord>;
@@ -83,6 +85,7 @@ export function openLocalStore(factory: IDBFactory = indexedDB, name = 'business
       createOrderStores(request.result);
       createDirectoryStores(request.result);
       createStockStore(request.result);
+      createCostingStore(request.result);
       if (!request.result.objectStoreNames.contains(STORE)) {
         request.result.createObjectStore(STORE);
       } else if (event.oldVersion === 1) {
@@ -231,17 +234,25 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
   function exportBackup():Promise<SettingsBackup>;
   function exportBackup(version:2):Promise<FullBackupV2>;
   function exportBackup(version:3):Promise<FullBackupV3>;
+  function exportBackup(version:4):Promise<FullBackupV4>;
   function exportBackup(version:'full'):Promise<FullBackup>;
-  async function exportBackup(version?:2|3|'full'):Promise<LocalBackup>{
+  async function exportBackup(version?:2|3|4|'full'):Promise<LocalBackup>{
     if(version==='full')return fullBackup.exportFullBackup();
+    if(version===4){
+      const value=await fullBackup.exportFullBackup();
+      if(value.formatVersion!==4)throw new Error('Нет сохранённых версий расчётов. Доступна полная копия формата '+value.formatVersion+'.');
+      return value;
+    }
     if(version===3){
       const value=await fullBackup.exportFullBackup();
+      if(value.formatVersion===4)throw new Error('Сохранённые расчёты можно сохранить только в полной копии формата 4.');
       if(value.formatVersion!==3)throw new Error('Копия формата 3 превышает локальный предел размера. Доступна полная копия формата 2 без склада.');
       return value;
     }
     if(version===2){
       const value=await fullBackup.exportFullBackup();
       if(value.formatVersion===2)return value;
+      if(value.formatVersion===4)throw new Error('Сохранённые расчёты можно сохранить только в полной копии формата 4.');
       const {stockLedgers,...legacy}=value;
       if(stockLedgers.length||hasStockOrderMetadata(value.orders))throw new Error('Склад и подтверждённые складские связи можно сохранить только в полной копии формата 3.');
       return {...legacy,formatVersion:2};
@@ -250,6 +261,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
   }
   return {
     ...orderStore,...directoryStore,
+    saveLocalCosting:fullBackup.saveLocalCosting,readLocalCosting:fullBackup.readLocalCosting,readLocalCostingVersions:fullBackup.readLocalCostingVersions,listLocalCostings:fullBackup.listLocalCostings,
     readLocalStock:fullBackup.readLocalStock,readLocalStockDirectory:fullBackup.readLocalStockDirectory,readLocalOrderStock:fullBackup.readLocalOrderStock,readLocalOrderStockSnapshot:fullBackup.readLocalOrderStockSnapshot,applyLocalStock:fullBackup.applyLocalStock,applyLocalStockReturn:fullBackup.applyLocalStockReturn,
     saveSetupDraft:saveDraft, readSetupDraft:readDraft, readJournal,
     createFromDraft:(id,expected)=>run(true,current=>createWorkspace(current.state,id,expected.name,expected.profile),validateDraft(expected)),

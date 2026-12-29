@@ -95,7 +95,7 @@ test('successful full replacement preserves previous complete reserve and failed
  await a.restoreBackup(old,await a.previewBackup(old));
  assert.deepEqual(await a.readRestoreReserve(),before);
  const current=await full(a);assert.ok(current.revision>before.revision);const peer=await open(f);
- const rawReq=f.open(name,5),raw=await new Promise<IDBDatabase>((resolve,reject)=>{rawReq.onsuccess=()=>resolve(rawReq.result);rawReq.onerror=()=>reject(rawReq.error);});
+ const rawReq=f.open(name,6),raw=await new Promise<IDBDatabase>((resolve,reject)=>{rawReq.onsuccess=()=>resolve(rawReq.result);rawReq.onerror=()=>reject(rawReq.error);});
  const proto=Object.getPrototypeOf(raw.transaction('orders').objectStore('orders')) as IDBObjectStore,put=proto.put;
  proto.put=function(this:IDBObjectStore,...args:Parameters<IDBObjectStore['put']>){const req=put.apply(this,args);if(this.name==='order_operations')this.transaction.abort();return req;};
  try{await assert.rejects(a.restoreBackup(before,await a.previewBackup(before)),/прервано|abort/i);}
