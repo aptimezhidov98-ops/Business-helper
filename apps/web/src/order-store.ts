@@ -1,4 +1,5 @@
-import { applyOrderCommand,createOrder,normalizeOrderAction,orderActionFingerprint,normalizedLineInput,type Order,type OrderCommand,type OrderInput } from '../../../packages/domain/src/orders.ts';
+import type {TransactionGuard} from './local-backup.ts';
+import { applyOrderCommand,createOrder,normalizeOrderAction,orderActionFingerprint,normalizedLineInput,type Order,type OrderAction,type OrderCommand,type OrderInput } from '../../../packages/domain/src/orders.ts';
 import { snapshotClient,type ClientSnapshot } from '../../../packages/domain/src/clients.ts';
 import { snapshotCatalogItem,type CatalogLineSnapshot } from '../../../packages/domain/src/catalog.ts';
 import { DIRECTORY_STORES,readValidatedDirectoryEntry } from './directory-store.ts';
@@ -38,7 +39,7 @@ function matches(receipt:unknown,wanted:Receipt):boolean{
  try{return verifyReceipt(receipt,wanted,false);}
  catch{throw new Error('Идентификатор операции уже занят другими данными.');}
 }
-function envelope(value:unknown,businessId:string,orderId:string,receipts:readonly unknown[]):{record:RecordEnvelope;order:Order}{
+function envelope(value:unknown,businessId:string,orderId:string,receipts:readonly unknown[],observe?:(order:Order)=>void):{record:RecordEnvelope;order:Order}{
  if(typeof value!=='object'||value===null||!('initial' in value)||!('events' in value)||!('businessId'in value)||!('orderId'in value)||!('creationOpId'in value)||!('operationKeys'in value)||value.businessId!==businessId||value.orderId!==orderId||!Array.isArray(value.events)||!Array.isArray(value.operationKeys))throw integrityError();
  const record=value as RecordEnvelope;
  let order=createOrder(record.initial);
@@ -52,6 +53,7 @@ function envelope(value:unknown,businessId:string,orderId:string,receipts:readon
  }
  const creationId=id(record.creationOpId);
  if(!verifyReceipt(receiptById.get(creationId),{businessId,orderId,opId:creationId,kind:'create',fingerprint:creationFingerprint(normalizedInitial(order)),revision:0},true))throw integrityError();
+ observe?.(order);
  const keys=[opKey(businessId,creationId)];
  for(const event of record.events){
   const next=applyOrderCommand(order,event);
@@ -59,10 +61,50 @@ function envelope(value:unknown,businessId:string,orderId:string,receipts:readon
   if(!verifyReceipt(receiptById.get(event.opId),{businessId,orderId,opId:event.opId,kind:'command',fingerprint:orderActionFingerprint(event.action),revision:next.revision},true))throw integrityError();
   keys.push(opKey(businessId,event.opId));
   order=next;
+  observe?.(order);
  }
  if(record.operationKeys.length!==keys.length||keys.some((key,i)=>record.operationKeys[i]!==key)||new Set(keys).size!==keys.length)throw integrityError();
  return {record,order};
 }
+function archiveObject(value:unknown,required:readonly string[],optional:readonly string[]=[]):value is Record<string,unknown>{
+ return typeof value==='object'&&value!==null&&!Array.isArray(value)&&required.every(key=>Object.hasOwn(value,key))&&Object.keys(value).every(key=>required.includes(key)||optional.includes(key));
+}
+function archiveLine(value:unknown):boolean{return archiveObject(value,['id','label','unit','quantityMilli','unitPrice','unitCost'],['catalogSnapshot']);}
+function archiveInitial(value:unknown):boolean{
+ return archiveObject(value,['businessId','id','lines'],['clientId','title','dueDate','notes','createdAt','clientSnapshot'])&&Array.isArray(value.lines)&&value.lines.every(archiveLine);
+}
+function sameArchiveValue(value:unknown,wanted:unknown):boolean{
+ if(Array.isArray(wanted))return Array.isArray(value)&&value.length===wanted.length&&wanted.every((item,i)=>sameArchiveValue(value[i],item));
+ if(typeof wanted==='object'&&wanted!==null)return archiveObject(value,Object.keys(wanted))&&Object.entries(wanted).every(([key,item])=>sameArchiveValue(value[key],item));
+ return value===wanted;
+}
+function archiveEvent(value:unknown):boolean{
+ if(!archiveObject(value,['businessId','orderId','opId','expectedRevision','action'])||!archiveObject(value.action,['type'],['amount','lineId','quantityMilli','unitPrice','title','dueDate','notes','clientId','clientSnapshot','lines']))return false;
+ const normalized=normalizeOrderAction(value.action as OrderAction);
+ return sameArchiveValue(value.action,normalized);
+}
+/** Check every envelope and receipt before copying raw, version-preserving history. */
+export function validateOrderArchive(businessId:string|null,records:readonly unknown[],receipts:readonly unknown[],observe:(order:Order)=>void):void{
+ const groups=new Map<string,unknown[]>(),opIds=new Set<string>(),orders=new Set<string>();
+ for(const row of receipts){
+  if(!archiveObject(row,['businessId','opId','orderId','kind','fingerprint','revision'])||businessId===null||row.businessId!==businessId)throw integrityError();
+  const orderId=id(row.orderId as string),opId=id(row.opId as string);
+  if(opIds.has(opId))throw integrityError();opIds.add(opId);
+  const group=groups.get(orderId)??[];group.push(row);groups.set(orderId,group);
+ }
+ for(const row of records){
+  if(!archiveObject(row,['businessId','orderId','creationOpId','operationKeys','initial','events'])||businessId===null||row.businessId!==businessId||!archiveInitial(row.initial)||!Array.isArray(row.events)||!row.events.every(archiveEvent))throw integrityError();
+  const orderId=id(row.orderId as string);if(orders.has(orderId))throw integrityError();orders.add(orderId);
+  // Old envelopes may omit metadata keys; every key actually present must
+  // still describe the canonical original input rather than ignored data.
+  const original=normalizedInitial(createOrder(row.initial as OrderInput));
+  if(!archiveObject(row.initial,['businessId','id','lines'],['clientId','title','dueDate','notes','createdAt','clientSnapshot'])||!Object.entries(row.initial).every(([key,item])=>sameArchiveValue(item,(original as Record<string,unknown>)[key])))throw integrityError();
+  const own=groups.get(orderId)??[];groups.delete(orderId);
+  envelope(row,businessId,orderId,own,observe);
+ }
+ if(groups.size)throw integrityError();
+}
+
 type TxContext={
  businessId:string;
  businessName?:string;
@@ -138,7 +180,7 @@ export function createOrderStores(db:IDBDatabase){
   const s=db.createObjectStore(OPERATION_STORE,{keyPath:['businessId','opId']});s.createIndex(ORDER_INDEX,['businessId','orderId']);s.createIndex(BUSINESS_INDEX,'businessId');
  }
 }
-export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown)=>string|{businessId:string;businessName:string},isClosed:()=>boolean):LocalOrderStore{
+export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown)=>string|{businessId:string;businessName:string},isClosed:()=>boolean,guard?:TransactionGuard):LocalOrderStore{
  function run<T>(write:boolean,work:(ctx:TxContext,finish:(value:T)=>void)=>void):Promise<T>{
   return new Promise((resolve,reject)=>{
    if(isClosed()){reject(new Error('Локальная база закрыта или обновлена.'));return;}
@@ -156,11 +198,12 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
    }
    tx.oncomplete=()=>completed?resolve(result):reject(failure??new Error('Операция не подтверждена.'));
    tx.onabort=()=>reject(failure??tx.error??new Error('Сохранение прервано.'));
-   read(tx.objectStore(WORKSPACE_STORE).get('current'),raw=>{
+   const start=()=>read(tx.objectStore(WORKSPACE_STORE).get('current'),raw=>{
     const identity=readWorkspaceIdentity(raw),businessId=typeof identity==='string'?identity:identity.businessId;
     const businessName=typeof identity==='string'?undefined:identity.businessName;
     work({businessId,businessName,transaction:tx,orders,operations,read},value=>{result=value;completed=true;});
    });
+   if(guard)guard(tx,read,start);else start();
   });
  }
  // Multi-entry unique index reserves operation identities even if a separate receipt is lost.

@@ -11,7 +11,8 @@ import { orderDashboard } from './order-view.ts';
 import { formatMoney } from '../../../packages/domain/src/money.ts';
 import type { Order } from '../../../packages/domain/src/orders.ts';
 import { dashboardOverview, dashboardTitle } from '../../../packages/domain/src/dashboard.ts';
-import { openLocalStore, validateBackup, DraftConflictError, type LocalBackup, type LocalStore, type StateRecord, type SetupDraft } from './local-store.ts';
+import { openLocalStore, DraftConflictError, type BackupPreview, type LocalBackup, type LocalStore, type StateRecord, type SetupDraft } from './local-store.ts';
+import { FULL_BACKUP_MAX_BYTES } from './local-backup.ts';
 
 const pageName = (page: PageId) => page === 'home' ? 'Главная' : page === 'settings' ? 'Настройки' : MODULES[page];
 const message = (error: unknown) => error instanceof Error ? error.message : 'Не удалось сохранить данные.';
@@ -40,7 +41,8 @@ export function App() {
   const [profile, setNewProfile] = useState<ProfileId>('universal');
   const [allNav, setAllNav] = useState(false);
   const [windowPage,setWindowPage]=useState<PageId|null>(null);
-  const [backup, setBackup] = useState<{ value: LocalBackup; revision: number } | null>(null);
+  const [backup, setBackup] = useState<BackupPreview | null>(null);
+  const [restoreViewEpoch,setRestoreViewEpoch]=useState(0);
   const [retry, setRetry] = useState(0);
   const [actualOrders,setActualOrders]=useState<Order[]|null>(null);
   const orderRefreshSeq=useRef(0);
@@ -126,7 +128,7 @@ export function App() {
   }
   function saveDraft(patch:Partial<SetupDraft>) {
     const store=repository.current;
-    if(!store)return;
+    if(!store||busyRef.current)return;
     const sequence=++draftSequence.current;
     draftPending.current=true;pendingDraft.current={...pendingDraft.current,...patch};setDraftStatus('Сохраняем черновик…');
     void store.saveSetupDraft({...pendingDraft.current}).then(()=>{
@@ -184,54 +186,84 @@ export function App() {
     if(!canLeaveOrders())return;
     setErr(''); setDemoDirectory([]); setDemo(null); setAllNav(false);
   }
-  async function download() {
+  function downloadArchive(value:LocalBackup,filename:string) {
+    const url = URL.createObjectURL(new Blob([JSON.stringify(value)], { type:'application/json' }));
+    const anchor = document.createElement('a'); anchor.href = url; anchor.download = filename; anchor.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+  async function download(previous=false) {
+    if(busyRef.current||demo)return;
     try {
-      const value = await repository.current?.exportBackup();
-      if (!value) throw new Error('Хранилище недоступно.');
-      const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type:'application/json' }));
-      const anchor = document.createElement('a'); anchor.href = url; anchor.download = 'business-helper-settings.json'; anchor.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const store=repository.current;
+      if(!store)throw new Error('Хранилище недоступно.');
+      const value=previous?await store.readRestoreReserve():await store.exportBackup(2);
+      if(!value)throw new Error('Предыдущей восстановительной копии пока нет.');
+      if(repository.current!==store)return;
+      downloadArchive(value,previous?'business-helper-before-restore.json':'business-helper-full-backup.json');
+      setErr('');
     } catch (e) { setErr(message(e)); }
   }
   async function preview(file: File | undefined) {
-    if (!file) return;
+    const store=repository.current;
+    if (!file||!store||busyRef.current||demo) return;
+    busyRef.current=true;setBusy(true);setErr('');
     try {
-      if (file.size > 2_000_000) throw new Error('Этот файл настроек слишком большой.');
-      const value = validateBackup(JSON.parse(await file.text()));
-      const current = await repository.current?.readState();
-      if (!current) throw new Error('Хранилище недоступно.');
-      if (current.state.workspace && current.state.workspace.id !== value.state.workspace?.id)
-        throw new Error('Это копия другого бизнеса. Текущие данные сохранены.');
-      setBackup({ value, revision: current.revision });
-      setErr('');
+      if (file.size > FULL_BACKUP_MAX_BYTES) throw new Error('Этот файл копии слишком большой.');
+      const value=await store.previewBackup(JSON.parse(await file.text()));
+      if(repository.current!==store)return;
+      setBackup(value);
       dialog.current?.showModal();
     } catch (e) { setErr(message(e)); }
-    finally { if (importInput.current) importInput.current.value = ''; }
+    finally { busyRef.current=false;setBusy(false);if(pendingRefresh.current)void refreshFromStore();if (importInput.current) importInput.current.value = ''; }
   }
   async function restore() {
-    if (!backup || busyRef.current || !repository.current) return;
+    if (!backup || busyRef.current || !repository.current || demo) return;
+    const store=repository.current;
     busyRef.current = true; setBusy(true); setErr(''); setSaved(false);
     try {
-      const next = await repository.current.restoreBackup(backup.value, backup.revision);
-      setRecord(prev=>prev.revision<=next.revision?next:prev); setSaved(true); channel.current?.postMessage({ revision: next.revision });
+      const next = await store.restoreBackup(backup.value, backup);
+      if(repository.current!==store)return;
+      setRecord(prev=>prev.revision<=next.revision?next:prev); setSaved(true);
+      if(backup.value.formatVersion===2){
+        draftSequence.current++;draftPending.current=false;pendingDraft.current={};setDraftStatus('');setErr('');
+        setRestoreViewEpoch(value=>value+1);setWindowPage(next.state.workspace?.page??'home');
+        if(!next.state.workspace){setName(backup.value.draft?.name??'');setNewProfile(backup.value.draft?.profile??'universal');setDraftStatus(backup.value.draft?'Черновик восстановлен':'');}
+        void refreshOrders();
+      }
+      channel.current?.postMessage({ revision: next.revision });
       dialog.current?.close(); setBackup(null);
     } catch (e) { setErr(message(e)); }
     finally { busyRef.current = false; setBusy(false); if(pendingRefresh.current)void refreshFromStore(); }
   }
   async function recheckBackup() {
-    if(!backup||busyRef.current||!repository.current)return;
+    const store=repository.current;
+    if(!backup||busyRef.current||!store||demo)return;
+    busyRef.current=true;setBusy(true);setErr('');
     try {
-      const current=await repository.current.readState();
-      if(current.state.workspace&&current.state.workspace.id!==backup.value.state.workspace?.id)
-        throw new Error('Бизнес изменился. Выберите подходящую копию.');
-      setBackup({...backup,revision:current.revision});setErr('');
+      const refreshed=await store.previewBackup(backup.value);
+      if(repository.current===store)setBackup(refreshed);
     } catch(e){setErr(message(e));}
+    finally{busyRef.current=false;setBusy(false);if(pendingRefresh.current)void refreshFromStore();}
   }
   const status = busy ? 'Сохранение…' : saved ? 'Сохранено на устройстве' : ready ? 'Локальный режим · без облака' : 'Открываем данные…';
   const notice = err && <div className="notice error" role="alert">{err}</div>;
   const themePicker = <div className="theme-grid">{themes.map(([id,label]) => <button key={id} type="button" className={'theme-option '+(view.theme===id?'selected':'')} aria-pressed={view.theme===id} disabled={busy} onClick={() => void commit(s => setTheme(s,id))}><span className={'swatch '+id}><i/><i/><i/></span>{label}</button>)}</div>;
 
-  const backupDialog = <dialog ref={dialog} onClose={()=>setBackup(null)} onCancel={e=>{if(busyRef.current)e.preventDefault();}} aria-labelledby="backup-title"><h2 id="backup-title">Проверить копию настроек</h2>{backup && <p>Бизнес: {backup.value.state.workspace?.name ?? 'Без бизнеса'} · {THEMES[backup.value.state.theme]}. Текущие настройки будут заменены.</p>}{busy&&<p role="status">Восстанавливаем… Дождитесь окончания операции.</p>}{err&&<p role="alert" className="notice error">{err}</p>}<div className="actions"><button className="btn secondary" disabled={busy} onClick={()=>dialog.current?.close()}>Отмена</button>{err&&<button className="btn secondary" disabled={busy} onClick={()=>void recheckBackup()}>Перепроверить копию</button>}<button className="btn" disabled={busy||!!err} onClick={()=>void restore()}>Подтвердить восстановление</button></div></dialog>;
+  const backupDialog = <dialog ref={dialog} onClose={()=>setBackup(null)} onCancel={e=>{if(busyRef.current)e.preventDefault();}} aria-labelledby="backup-title">
+    <h2 id="backup-title">{backup?.value.formatVersion===2?'Проверить полную копию':'Проверить копию настроек'}</h2>
+    {backup&&<><p>Бизнес: {backup.value.state.workspace?.name??'Без бизнеса'} · {THEMES[backup.value.state.theme]}.</p>
+    {backup.value.formatVersion===2&&backup.counts&&backup.currentCounts?<>
+      <p><strong>В копии:</strong> заказов {backup.counts.orders}, клиентов {backup.counts.clients}, позиций каталога {backup.counts.catalog}. Записей истории заказов и оплат {backup.counts.orderOperations}, истории справочников {backup.counts.directoryOperations}.</p>
+      <p><strong>Сейчас:</strong> заказов {backup.currentCounts.orders}, клиентов {backup.currentCounts.clients}, позиций каталога {backup.currentCounts.catalog}.</p>
+      <p className="notice">При подтверждении все текущие рабочие данные будут заменены данными копии. Слияния нет. Предыдущая полная копия сохранится локально только при успешном восстановлении. Для защиты от потери устройства скачайте отдельную копию.</p>
+    </>:<p className="notice">Старый формат: только настройки. Заказы, клиенты и каталог не будут заменены.</p>}
+    </>}
+    {busy&&<p role="status">Проверяем или восстанавливаем… Дождитесь окончания операции.</p>}{err&&<p role="alert" className="notice error">{err}</p>}
+    <div className="actions"><button className="btn secondary" disabled={busy} onClick={()=>dialog.current?.close()}>Отмена</button>
+      {backup?.value.formatVersion===2&&<button className="btn secondary" disabled={busy} onClick={()=>void download()}>Скачать текущую копию</button>}
+      {err&&<button className="btn secondary" disabled={busy} onClick={()=>void recheckBackup()}>Перепроверить копию</button>}
+      <button className="btn" disabled={busy||!!err||!backup} onClick={()=>void restore()}>Подтвердить восстановление</button>
+    </div></dialog>;
   const restoreInput = <input hidden type="file" accept=".json,application/json" ref={importInput} onChange={e=>void preview(e.target.files?.[0])}/>;
 
   if (!ready) return <main className="welcome"><div className="brand"><span className="mark">БХ</span> Бизнес-хелпер</div><section className="card"><h1>Открываем рабочее пространство</h1>{notice}{err && <button className="btn" onClick={() => {setErr('');setRetry(x=>x+1);}}>Повторить</button>}</section></main>;
@@ -241,7 +273,7 @@ export function App() {
       <form className="form" onSubmit={submit}>
         <label>Название бизнеса<input ref={nameInput} value={name} onChange={e => {setName(e.target.value);saveDraft({name:e.target.value});}} disabled={busy} maxLength={100} required autoComplete="organization" /></label>
         <label>Сфера бизнеса<select value={profile} disabled={busy} onChange={e=>{const selected=e.target.value as ProfileId;setNewProfile(selected);saveDraft({profile:selected});}}>{profiles.map(([id,p])=><option key={id} value={id}>{p.name}</option>)}</select></label>
-        {draftStatus&&<p className="muted" role="status">{draftStatus}</p>}{draftStatus==='Черновик не сохранён'&&<button type="button" className="btn secondary" onClick={()=>saveDraft({})}>Повторить сохранение черновика</button>}{notice}<button className="btn" type="submit" disabled={busy}>Создать бизнес</button><button type="button" className="btn secondary" disabled={busy} onClick={()=>importInput.current?.click()}>Восстановить копию</button><button type="button" className="btn secondary" disabled={busy} onClick={enterDemo}>Открыть демо</button>
+        {draftStatus&&<p className="muted" role="status">{draftStatus}</p>}{draftStatus==='Черновик не сохранён'&&<button type="button" className="btn secondary" disabled={busy} onClick={()=>saveDraft({})}>Повторить сохранение черновика</button>}{notice}<button className="btn" type="submit" disabled={busy}>Создать бизнес</button><button type="button" className="btn secondary" disabled={busy} onClick={()=>importInput.current?.click()}>Восстановить копию</button><button type="button" className="btn secondary" disabled={busy} onClick={enterDemo}>Открыть демо</button>
       </form>{restoreInput}{backupDialog}
     </section>
   </main>;
@@ -280,13 +312,13 @@ export function App() {
           </section>)}
         </div>
         {!overview.widgets.length && <section className="card"><h2>Показатели скрыты</h2><button className="btn" onClick={()=>navigate('settings')}>Настроить карточки</button></section>}
-      </> : page==='orders' ? <OrdersPanel key={(demo?'demo':'local')+':'+w.id} store={demo?null:repository.current} businessId={w.id} businessName={w.name} demo={!!demo} demoEntries={demoDirectory} parentBusy={busy} isParentBusy={()=>busyRef.current} onChanged={()=>void refreshOrders()} onWorkspaceChanged={()=>void refreshFromStore()} onInteractionState={(dirty,busy)=>{orderInteraction.current={dirty,busy};}}/> : (page==='clients'||page==='catalog') ? <DirectoryPanel key={(demo?'demo':'local')+':'+w.id+':'+page} kind={page==='clients'?'client':'catalog'} profile={w.profile} parentBusy={busy} isParentBusy={()=>busyRef.current} store={demo?null:repository.current} businessId={w.id} demo={!!demo} demoEntries={demoDirectory} onDemoEntry={saveDemoDirectory} onInteractionState={(dirty,busy)=>{orderInteraction.current={dirty,busy};}}/> : page==='settings' ? <><div className="heading"><div><h1>Настройки</h1><p className="muted">Данные, оформление и разделы</p></div></div>
+      </> : page==='orders' ? <OrdersPanel key={(demo?'demo':'local')+':'+w.id+':'+restoreViewEpoch} store={demo?null:repository.current} businessId={w.id} businessName={w.name} demo={!!demo} demoEntries={demoDirectory} parentBusy={busy} isParentBusy={()=>busyRef.current} onChanged={()=>void refreshOrders()} onWorkspaceChanged={()=>void refreshFromStore()} onInteractionState={(dirty,busy)=>{orderInteraction.current={dirty,busy};}}/> : (page==='clients'||page==='catalog') ? <DirectoryPanel key={(demo?'demo':'local')+':'+w.id+':'+page+':'+restoreViewEpoch} kind={page==='clients'?'client':'catalog'} profile={w.profile} parentBusy={busy} isParentBusy={()=>busyRef.current} store={demo?null:repository.current} businessId={w.id} demo={!!demo} demoEntries={demoDirectory} onDemoEntry={saveDemoDirectory} onInteractionState={(dirty,busy)=>{orderInteraction.current={dirty,busy};}}/> : page==='settings' ? <><div className="heading"><div><h1>Настройки</h1><p className="muted">Данные, оформление и разделы</p></div></div>
         <div className="grid settings-grid">
         <section className="card"><h2>Сфера бизнеса</h2><label className="form">Профиль<select disabled={busy} value={w.profile} onChange={e=>{const profile=e.target.value as ProfileId;void commit(s=>setProfile(s,profile));}}>{profiles.map(([id,p])=><option key={id} value={id}>{p.name}</option>)}</select></label><p className="muted">Профиль меняет меню, но сохраняет рабочие данные.</p></section>
         <section className="card"><h2>Оформление</h2>{themePicker}</section>
         <section className="card"><h2>Разделы</h2>{modules.map(([id,label])=><label key={id} className="check"><input type="checkbox" checked={w.modules.includes(id)} disabled={busy} onChange={e=>{const checked=e.target.checked; void commit(s=>setModuleEnabled(s,id,checked));}}/>{label}</label>)}</section>
         <section className="card"><h2>Карточки главной</h2>{rawCards.map((c,index)=><div className="card-config" key={c.module}><label className="check"><input type="checkbox" checked={c.visible} disabled={busy||!w.modules.includes(c.module)} onChange={e=>{const visible=e.target.checked;void commit(s=>setCard(s,c.module,{visible}));}}/>{dashboardTitle(c.module)}</label><div className="card-controls"><label>Размер<select aria-label={'Размер: '+dashboardTitle(c.module)} value={c.size} disabled={busy} onChange={e=>{const size=e.target.value as CardSize;void commit(s=>setCard(s,c.module,{size}));}}><option value="normal">Обычный</option><option value="wide">Широкий</option></select></label><button className="btn secondary" aria-label={'Выше: '+dashboardTitle(c.module)} disabled={busy||index===0} onClick={()=>void commit(s=>moveCard(s,c.module,index-1))}>↑</button><button className="btn secondary" aria-label={'Ниже: '+dashboardTitle(c.module)} disabled={busy||index===rawCards.length-1} onClick={()=>void commit(s=>moveCard(s,c.module,index+1))}>↓</button></div></div>)}<button className="btn secondary" disabled={busy} onClick={()=>void commit(resetCards)}>Вернуть исходный вид</button></section>
-        <section className="card"><h2>Копия настроек</h2><p className="muted">Локальная копия профиля и оформления. Заказы, клиенты и каталог не включены в эту копию.</p><div className="actions"><button className="btn secondary" disabled={busy||!!demo} onClick={()=>void download()}>Скачать копию</button><button className="btn secondary" disabled={busy||!!demo} onClick={()=>importInput.current?.click()}>Восстановить</button></div>{restoreInput}</section>
+        <section className="card"><h2>Резервная копия</h2><p className="muted">Полная локальная копия настроек, заказов, записей оплат, клиентов, каталога и истории. Данные не отправляются в облако. Копия содержит данные клиентов: храните её в защищённом месте вне устройства.</p><div className="actions"><button className="btn secondary" disabled={busy||!!demo} onClick={()=>void download()}>Скачать копию</button><button className="btn secondary" disabled={busy||!!demo} onClick={()=>importInput.current?.click()}>Восстановить</button><button className="btn secondary" disabled={busy||!!demo} onClick={()=>void download(true)}>Скачать предыдущую копию</button></div><p className="muted">Сохраняется одна предыдущая копия перед успешным восстановлением. Перед восстановлением закройте вкладки прежней версии приложения.</p>{restoreInput}</section>
         {!demo && <section className="card"><h2>Пример</h2><button className="btn secondary" onClick={enterDemo}>Открыть демо</button></section>}
         </div></> : <><div className="heading"><div><h1>{pageName(page)}</h1><p className="muted">{descriptions[page]}</p></div></div><section className="card"><h2>Раздел пока не подключён</h2><p className="muted">На данном этапе готовится локальное рабочее пространство. Здесь появятся рабочие функции на следующем этапе.</p><button className="btn secondary" onClick={()=>navigate('home')}>На главную</button></section></>}
     </main>

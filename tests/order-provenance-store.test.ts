@@ -45,6 +45,11 @@ test('fixed original v3 envelopes and receipts reopen without new keys or change
  assert.equal(reopened.revision,4);assert.equal(reopened.clientId,'old-client');assert.equal(reopened.title,'Торт 3');assert.equal(orderSummary(reopened).remainingDue,40000);
  assert.equal(Object.hasOwn(reopened,'clientSnapshot'),false);assert.equal(Object.hasOwn(reopened.lines[0],'catalogSnapshot'),false);
  assert.deepEqual(await a.createLocalOrder(initial,'create'),reopened);for(const event of events)assert.deepEqual(await a.applyLocalOrder(event),reopened);
+ const archived=await a.exportBackup(2),restored=await open(new IDBFactory());
+ await restored.restoreBackup(archived,await restored.previewBackup(archived));
+ assert.deepEqual(await restored.readLocalOrder(orderId),reopened);
+ assert.deepEqual((await restored.exportBackup(2)).orderOperations,archived.orderOperations);
+ assert.deepEqual(await restored.createLocalOrder(initial,'create'),reopened);restored.close();
  a.close();const raw=await rawOpen(f,4);assert.deepEqual((await receiptRows(raw)).sort((a:any,b:any)=>a.opId.localeCompare(b.opId)),receipts.sort((a,b)=>a.opId.localeCompare(b.opId)));raw.close();
 });
 test('provenance survives canonical local replay and exact retries without repricing',async()=>{

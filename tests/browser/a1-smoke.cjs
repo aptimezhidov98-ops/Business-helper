@@ -41,13 +41,14 @@ const { readFile } = require('node:fs/promises');
     await page.getByRole('button',{name:'Скачать копию',exact:true}).click();
     const download=await downloadPromise;
     const bytes=await readFile(await download.path());
+    assert.equal(JSON.parse(bytes.toString('utf8')).formatVersion,2);
     const fresh=await browser.newContext({viewport:{width:360,height:800}});
     try{
       const restored=await fresh.newPage();
       await restored.goto(process.env.APP_URL || 'http://127.0.0.1:4175');
       await restored.getByRole('button',{name:'Восстановить копию',exact:true}).waitFor();
-      await restored.locator('input[type=file]').setInputFiles({name:'settings.json',mimeType:'application/json',buffer:bytes});
-      await restored.getByRole('dialog',{name:'Проверить копию настроек'}).waitFor();
+      await restored.locator('input[type=file]').setInputFiles({name:'full-backup.json',mimeType:'application/json',buffer:bytes});
+      await restored.getByRole('dialog',{name:'Проверить полную копию'}).waitFor();
       await restored.getByRole('button',{name:'Подтвердить восстановление',exact:true}).click();
       await restored.getByText('Тестовый салон',{exact:true}).first().waitFor();
     } finally {await fresh.close();}

@@ -1,3 +1,4 @@
+import type {TransactionGuard} from './local-backup.ts';
 import { createClient,type Client,type ClientInput } from '../../../packages/domain/src/clients.ts';
 import { createCatalogItem,type CatalogItem,type CatalogInput,type PriceRule } from '../../../packages/domain/src/catalog.ts';
 import { nonNegativeInteger,positiveInteger } from '../../../packages/domain/src/money.ts';
@@ -115,6 +116,28 @@ function wantedEntry<K extends Kind>(kind:K,input:InputByKind[K],expected:number
  return normalized(kind,input,revision);
 }
 
+/** Full archives use the existing record/receipt validation, including historical source versions. */
+export function validateDirectoryArchive(businessId:string|null,records:readonly unknown[],receipts:readonly unknown[]):ReadonlyMap<string,Entry>{
+ const history=new Map<string,Entry>(),groups=new Map<string,unknown[]>(),opIds=new Set<string>(),entities=new Set<string>();
+ const entityKey=(kind:Kind,entityId:string)=>JSON.stringify([kind,entityId]);
+ for(const row of receipts){
+  if(!obj(row)||row.businessId!==businessId||businessId===null||(row.kind!=='client'&&row.kind!=='catalog'))throw integrity();
+  const entityId=id(row.entityId),opId=id(row.opId),key=entityKey(row.kind,entityId);
+  if(opIds.has(opId))throw integrity();opIds.add(opId);
+  const group=groups.get(key)??[];group.push(row);groups.set(key,group);
+ }
+ for(const row of records){
+  if(!obj(row)||row.businessId!==businessId||businessId===null||(row.kind!=='client'&&row.kind!=='catalog'))throw integrity();
+  const entityId=id(row.entityId),key=entityKey(row.kind,entityId);
+  if(entities.has(key))throw integrity();entities.add(key);
+  const own=groups.get(key)??[];groups.delete(key);
+  validateEnvelope(row.kind,businessId,entityId,row,own);
+  for(const raw of own){const receipt=raw as Receipt;const entry=decodeFingerprint(row.kind,receipt.fingerprint);history.set(JSON.stringify([row.kind,entityId,entry.revision]),entry);}
+ }
+ if(groups.size)throw integrity();
+ return history;
+}
+
 export interface LocalDirectoryStore{
  createLocalClient(input:ClientInput,opId:string):Promise<Client>;
  updateLocalClient(input:Required<ClientInput>,expectedRevision:number,opId:string):Promise<Client>;
@@ -159,7 +182,7 @@ export function readValidatedDirectoryEntry<K extends Kind>(tx:IDBTransaction,bu
  readEnvelope({businessId,records:tx.objectStore(RECORDS),operations:tx.objectStore(OPERATIONS),read},kind,id(entityId),loaded=>then(loaded?.entry??null),onIntegrityError);
 }
 
-export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=>string,isClosed:()=>boolean):LocalDirectoryStore{
+export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=>string,isClosed:()=>boolean,guard?:TransactionGuard):LocalDirectoryStore{
  function run<T>(write:boolean,work:(ctx:TxContext,finish:(value:T)=>void)=>void):Promise<T>{
   return new Promise((resolve,reject)=>{
    if(isClosed()){reject(new Error('Локальная база закрыта или обновлена.'));return;}
@@ -173,10 +196,11 @@ export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=
    function read<R>(request:IDBRequest<R>,success:(value:R)=>void){request.onsuccess=()=>{try{success(request.result);}catch(error){fail(error);}};}
    tx.oncomplete=()=>completed?resolve(result):reject(failure??new Error('Операция справочника не подтверждена.'));
    tx.onabort=()=>reject(failure??tx.error??new Error('Сохранение прервано.'));
-   read(tx.objectStore(WORKSPACE).get('current'),raw=>{
+   const start=()=>read(tx.objectStore(WORKSPACE).get('current'),raw=>{
     const businessId=readWorkspaceId(raw);
     work({businessId,records,operations,read},value=>{result=value;completed=true;});
    });
+   if(guard)guard(tx,read,start);else start();
   });
  }
  function mutate<K extends Kind>(kind:K,input:InputByKind[K],opId:string,mode:'create'|'edit',revision?:number):Promise<EntryByKind[K]>{

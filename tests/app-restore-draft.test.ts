@@ -1,0 +1,115 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {registerHooks} from 'node:module';
+import {fileURLToPath} from 'node:url';
+import {setImmediate as tick} from 'node:timers/promises';
+import {transformWithOxc} from 'vite';
+import {isValidElement} from 'react';
+import {IDBFactory} from 'fake-indexeddb';
+import {openLocalStore as openStore,DraftConflictError,type LocalStore,type SetupDraft} from '../apps/web/src/local-store.ts';
+
+// Exercise App's actual TSX handlers and refs with a tiny hook host. There is
+// deliberately no browser/DOM claim here; storage operations use fake IndexedDB.
+const appURL=new URL('../apps/web/src/App.tsx',import.meta.url);
+const {code}=await transformWithOxc(await readFile(appURL,'utf8'),fileURLToPath(appURL),{jsx:{runtime:'automatic'}});
+let App:typeof import('../apps/web/src/App.tsx').App|undefined;
+async function loadApp(){
+ if(App)return;
+ const modules=registerHooks({
+ resolve(specifier,context,next){
+  if(context.parentURL===appURL.href&&['react','./local-store.ts','./OrdersPanel.tsx','./DirectoryPanel.tsx'].includes(specifier))return {url:import.meta.url,shortCircuit:true};
+  return next(specifier,context);
+ },
+ load(url,context,next){return url===appURL.href?{format:'module',source:code,shortCircuit:true}:next(url,context);},
+});
+try{({App}=await import('../apps/web/src/App.tsx'));}finally{modules.deregister();}
+}
+export {DraftConflictError};
+export const ORDER_CHANNEL='qa-orders';
+export const OrdersPanel=()=>null,DirectoryPanel=()=>null; // Welcome screen never mounts these.
+let store:LocalStore;
+export const openLocalStore=async()=>store;
+type Slot={value?:unknown;deps?:readonly unknown[];cleanup?:()=>void};
+let slots:Slot[]=[],index=0,effects:(()=>void)[]=[];
+function slot():Slot{return slots[index++]??(slots[index-1]={});}
+export function useState<T>(initial:T){const current=slot();if(!Object.hasOwn(current,'value'))current.value=initial;return [current.value,(next:T|((previous:T)=>T))=>{current.value=typeof next==='function'?(next as (previous:T)=>T)(current.value as T):next;}];}
+export function useRef<T>(initial:T){const current=slot();return current.value??(current.value={current:initial});}
+export function useEffect(effect:()=>void|(()=>void),deps:readonly unknown[]){const current=slot();if(!current.deps||deps.some((value,i)=>!Object.is(value,current.deps![i]))||deps.length!==current.deps.length){current.deps=deps;effects.push(()=>{current.cleanup?.();const cleanup=effect();current.cleanup=typeof cleanup==='function'?cleanup:undefined;});}}
+type Node={type:unknown;props:Record<string,unknown>};
+function nodes(value:unknown):Node[]{
+ if(Array.isArray(value))return value.flatMap(nodes);
+ if(!isValidElement<Record<string,unknown>>(value))return [];
+ return [value,...nodes(value.props.children)];
+}
+function text(value:unknown):string{return typeof value==='string'?value:Array.isArray(value)?value.map(text).join(''):isValidElement<Record<string,unknown>>(value)?text(value.props.children):'';}
+let visible:Node[]=[];
+function render(){index=0;effects=[];visible=nodes(App!());for(const effect of effects)effect();}
+function find(type:string,predicate:(props:Record<string,unknown>)=>boolean=()=>true):Node{const found=visible.find(node=>node.type===type&&predicate(node.props));assert.ok(found,`missing ${type}`);return found;}
+function button(label:string):Node{return find('button',props=>text(props.children)===label);}
+function click(node:Node){(node.props.onClick as ()=>void)();}
+function change(node:Node,value:unknown){(node.props.onChange as (event:{target:unknown})=>void)({target:value});}
+function has(label:string){return visible.some(node=>text(node.props.children)===label);}
+async function until(check:()=>boolean){const deadline=Date.now()+2000;do{render();if(check())return;await tick();}while(Date.now()<deadline);assert.fail('App predicate not reached');}
+async function fixture(save:(real:LocalStore,patch:Partial<SetupDraft>)=>Promise<void>){
+ await loadApp();
+ const archiveStore=await openStore(new IDBFactory(),'app-archive');
+ await archiveStore.saveSetupDraft({name:'QA Restored',profile:'services'});
+ const archive=await archiveStore.exportBackup(2);archiveStore.close();
+ const factory=new IDBFactory(),real=await openStore(factory,'app-target');
+ await real.saveSetupDraft({name:'QA previous',profile:'universal'});
+ store={...real,saveSetupDraft:patch=>save(real,patch)};
+ slots=[];Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){}},document:{documentElement:{dataset:{}}}});
+ await until(()=>visible.some(node=>node.type==='input'&&node.props.value==='QA previous'));
+ async function restore(beforeConfirm?:()=>void){
+  change(find('input',props=>props.type==='file'),{files:[new File([JSON.stringify(archive)],'archive.json')]});
+  beforeConfirm?.();
+  await until(()=>has('Проверить полную копию')&&button('Подтвердить восстановление').props.disabled===false);
+  click(button('Подтвердить восстановление'));
+  await until(()=>visible.some(node=>node.type==='input'&&node.props.value==='QA Restored')&&has('Черновик восстановлен'));
+ }
+ async function verifyReopen(){const fresh=await openStore(factory,'app-target');try{assert.deepEqual(await fresh.readSetupDraft(),{name:'QA Restored',profile:'repair'});}finally{fresh.close();}}
+ return {restore,verifyReopen,close(){for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');Reflect.deleteProperty(globalThis,'document');real.close();}};
+}
+
+test('App explicit restore discards failed pending name',async()=>{
+ let fail=true,attempts=0;
+ const f=await fixture((real,patch)=>{attempts++;return fail?Promise.reject(new Error('QA draft save failed')):real.saveSetupDraft(patch);});
+ try{
+  change(find('input',props=>props.value==='QA previous'),{value:'QA Old unsaved'});
+  await until(()=>has('Черновик не сохранён'));
+  await f.restore();
+  fail=false;
+  change(find('select',props=>props.value==='services'),{value:'repair'});
+  await until(()=>has('Черновик сохранён на устройстве'));
+  await f.verifyReopen();
+  assert.equal(attempts,2,'only initial failed edit and explicit post-restore profile edit');
+ }finally{f.close();}
+});
+
+test('App ignores late failed-save completion from before acknowledged full restore',async()=>{
+ let release:(reason:Error)=>void=()=>assert.fail('draft save not pending');
+ const pending=new Promise<void>((_resolve,reject)=>{release=reject;});let first=true;
+ const f=await fixture((real,patch)=>{if(first){first=false;return pending;}return real.saveSetupDraft(patch);});
+ try{
+  change(find('input',props=>props.value==='QA previous'),{value:'QA Old unsaved'});
+  await f.restore();
+  release(new Error('QA delayed failure'));await tick();render();
+  assert.ok(has('Черновик восстановлен'),'previous completion must not replace restored status');
+  assert.equal(has('Черновик не сохранён'),false);
+  change(find('select',props=>props.value==='services'),{value:'repair'});
+  await until(()=>has('Черновик сохранён на устройстве'));await f.verifyReopen();
+ }finally{f.close();}
+});
+
+
+test('App blocks previously rendered draft retry synchronously while full backup is being checked',async()=>{
+ let attempts=0;
+ const f=await fixture(()=>{attempts++;return Promise.reject(new Error('QA draft save failed'));});
+ try{
+  change(find('input',props=>props.value==='QA previous'),{value:'QA Old unsaved'});
+  await until(()=>has('Черновик не сохранён'));
+  const retry=button('Повторить сохранение черновика');
+  await f.restore(()=>{click(retry);assert.equal(attempts,1,'busy backup must not start another save');});
+ }finally{f.close();}
+});

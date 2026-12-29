@@ -2,11 +2,12 @@ import { createWorkspace, initialState, PROFILES, validateSnapshot, type Profile
 
 import { createOrderStores,makeOrderStore,type LocalOrderStore } from './order-store.ts';
 import { createDirectoryStores,makeDirectoryStore,type LocalDirectoryStore } from './directory-store.ts';
+import {makeFullBackupStore,validateBackup,readRestoreGeneration,RESTORE_GENERATION_KEY,RestoreGenerationError,type TransactionGuard,type TransactionRead,type LocalBackup,type FullBackup,type SettingsBackup,type BackupPreview} from './local-backup.ts';
+export {validateBackup,RestoreGenerationError,type LocalBackup,type FullBackup,type SettingsBackup,type BackupPreview} from './local-backup.ts';
 
 export type StateRecord = { readonly revision: number; readonly state: WorkspaceState };
 export type SetupDraft = { readonly name: string; readonly profile: ProfileId };
 export type JournalEntry = { readonly revision: number; readonly businessId: string | null };
-export type LocalBackup = { readonly formatVersion: 1; readonly state: WorkspaceState };
 export class DraftConflictError extends Error {
   readonly current: SetupDraft;
   constructor(current:SetupDraft){
@@ -51,13 +52,6 @@ function migrateLegacyRecord(value: unknown): StateRecord {
   const defaults = createWorkspace(initialState(),legacy.id as string,legacy.name as string,legacy.profile as ProfileId).workspace!;
   return validateRecord({...value,state:{...old,workspace:{...w,cards:defaults.cards}}});
 }
-export function validateBackup(input: unknown): LocalBackup {
-  if (typeof input !== 'object' || input === null || !('formatVersion' in input) ||
-      input.formatVersion !== 1 || !('state' in input) || Object.keys(input).length !== 2) {
-    throw new Error('Не поддерживается версия резервной копии.');
-  }
-  return { formatVersion: 1, state: validateSnapshot(input.state) };
-}
 function validateDraft(value: unknown): SetupDraft {
   if (typeof value !== 'object' || value === null || !('name' in value) || !('profile' in value) || typeof value.name !== 'string' || value.name.length > 100 || typeof value.profile !== 'string' || !Object.hasOwn(PROFILES,value.profile)) throw new Error('Некорректный черновик.');
   return { name:value.name,profile:value.profile as ProfileId };
@@ -70,8 +64,11 @@ export interface LocalStore extends LocalOrderStore,LocalDirectoryStore {
   readState(): Promise<StateRecord>;
   updateState(change: (state: WorkspaceState) => WorkspaceState): Promise<StateRecord>;
   replaceState(expectedRevision: number, proposed: WorkspaceState): Promise<StateRecord>;
-  exportBackup(): Promise<LocalBackup>;
-  restoreBackup(input: unknown, expectedRevision: number): Promise<StateRecord>;
+  exportBackup(): Promise<SettingsBackup>;
+  exportBackup(version:2): Promise<FullBackup>;
+  previewBackup(input:unknown):Promise<BackupPreview>;
+  restoreBackup(input: unknown, expectedRevision: number|BackupPreview): Promise<StateRecord>;
+  readRestoreReserve():Promise<FullBackup|null>;
   close(): void;
 }
 export function openLocalStore(factory: IDBFactory = indexedDB, name = 'business-helper-local'): Promise<LocalStore> {
@@ -107,12 +104,23 @@ export function openLocalStore(factory: IDBFactory = indexedDB, name = 'business
       : request.error ?? new Error('Не удалось открыть локальную базу.')));
     request.onsuccess = () => {
       if (refused) { request.result.close(); return; }
-      resolve(makeStore(request.result));
+      const db=request.result,tx=db.transaction(STORE,'readonly'),get=tx.objectStore(STORE).get(RESTORE_GENERATION_KEY);
+      let generation=0,failure:unknown,invalidated=false;
+      db.onversionchange=()=>{invalidated=true;db.close();};
+      get.onsuccess=()=>{try{generation=readRestoreGeneration(get.result);}catch(error){failure=error;try{tx.abort();}catch{}}};
+      tx.oncomplete=()=>{if(invalidated){db.close();reject(new Error('Локальная база обновлена. Откройте приложение снова.'));}else resolve(makeStore(db,generation));};
+      tx.onabort=()=>{db.close();reject(failure??tx.error??new Error('Не удалось подтвердить локальную базу.'));};
     };
   });
 }
-function makeStore(db: IDBDatabase): LocalStore {
-  let closed = false;
+function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
+  let closed = false,generation=initialGeneration;
+  const guard:TransactionGuard=(tx,read,start)=>{
+    const expectedGeneration=generation;
+    read(tx.objectStore(STORE).get(RESTORE_GENERATION_KEY),raw=>{
+      if(readRestoreGeneration(raw)!==expectedGeneration)throw new RestoreGenerationError();start();
+    });
+  };
   function close() { closed = true; db.close(); }
   db.onversionchange = close;
 
@@ -125,7 +133,6 @@ function makeStore(db: IDBDatabase): LocalStore {
       let result: StateRecord | undefined, failure: unknown;
       tx.oncomplete = () => result ? resolve(result) : reject(new Error('Не удалось прочитать локальные данные.'));
       tx.onabort = () => reject(failure ?? tx.error ?? new Error('Сохранение прервано. Повторите операцию.'));
-      const request = store.get(KEY);
       function fail(error:unknown) {
         failure = error instanceof DOMException && error.name === 'TransactionInactiveError' ? new Error('Сохранение прервано.',{cause:error}) : error;
         try { tx.abort(); } catch { /* it may already be aborting */ }
@@ -141,21 +148,17 @@ function makeStore(db: IDBDatabase): LocalStore {
         if (state.workspace && !current.state.workspace) store.delete(DRAFT_KEY);
         store.put(result, KEY);
       }
-      request.onsuccess = () => {
-        try {
-          const current = request.result === undefined ? initialRecord() : validateRecord(request.result);
-          if(!expectedDraft){apply(current);return;}
-          if(current.state.workspace)throw new Error('Бизнес уже создан в другом окне.');
-          const get=store.get(DRAFT_KEY);
-          get.onsuccess=()=>{
-            try{
-              const actual=get.result===undefined?{name:'',profile:'universal' as const}:validateDraft(get.result);
-              if(actual.name!==expectedDraft.name||actual.profile!==expectedDraft.profile)throw new DraftConflictError(actual);
-              apply(current);
-            }catch(e){fail(e);}
-          };
-        } catch (error) { fail(error); }
-      };
+      const read:TransactionRead=(request,success)=>{request.onsuccess=()=>{try{success(request.result);}catch(error){fail(error);}};};
+      guard(tx,read,()=>read(store.get(KEY),raw=>{
+        const current = raw === undefined ? initialRecord() : validateRecord(raw);
+        if(!expectedDraft){apply(current);return;}
+        if(current.state.workspace)throw new Error('Бизнес уже создан в другом окне.');
+        read(store.get(DRAFT_KEY),draft=>{
+          const actual=draft===undefined?{name:'',profile:'universal' as const}:validateDraft(draft);
+          if(actual.name!==expectedDraft.name||actual.profile!==expectedDraft.profile)throw new DraftConflictError(actual);
+          apply(current);
+        });
+      }));
     });
   }
   function replace(expected: number, proposed: WorkspaceState, restore = false) {
@@ -171,11 +174,11 @@ function makeStore(db: IDBDatabase): LocalStore {
     return new Promise((resolve,reject) => {
       if (closed) { reject(new Error('Локальная база закрыта или обновлена.')); return; }
       const tx=db.transaction(STORE,'readonly');
-      const get=tx.objectStore(STORE).get(DRAFT_KEY);
       let result:SetupDraft|null=null, failure:unknown;
-      get.onsuccess=()=>{try { result=get.result===undefined?null:validateDraft(get.result); } catch(e) { failure=e; }};
+      const read:TransactionRead=(request,success)=>{request.onsuccess=()=>{try{success(request.result);}catch(error){failure=error;try{tx.abort();}catch{}}};};
+      guard(tx,read,()=>read(tx.objectStore(STORE).get(DRAFT_KEY),raw=>{result=raw===undefined?null:validateDraft(raw);}));
       tx.oncomplete=()=>failure?reject(failure):resolve(result);
-      tx.onabort=()=>reject(tx.error??new Error('Чтение прервано.'));
+      tx.onabort=()=>reject(failure??tx.error??new Error('Чтение прервано.'));
     });
   }
   function saveDraft(draft:Partial<SetupDraft>):Promise<void> {
@@ -183,38 +186,33 @@ function makeStore(db: IDBDatabase): LocalStore {
       if(closed){reject(new Error('Локальная база закрыта или обновлена.'));return;}
       if(Object.keys(draft).some(k=>k!=='name'&&k!=='profile')){reject(new Error('Некорректный черновик.'));return;}
       const tx=db.transaction(STORE,'readwrite'), store=tx.objectStore(STORE);
-      const get=store.get(KEY);
       let failure:unknown;
       tx.oncomplete=()=>resolve();
       tx.onabort=()=>reject(failure??tx.error??new Error('Сохранение черновика прервано.'));
-      get.onsuccess=()=>{
-        try {
-          // A stale onboarding tab cannot recreate a draft after business creation.
-          if (get.result!==undefined && validateRecord(get.result).state.workspace) throw new Error('Бизнес уже создан в другом окне.');
-          const previous=store.get(DRAFT_KEY);
-          previous.onsuccess=()=>{
-            try {
-              const base=previous.result===undefined?{name:'',profile:'universal'}:validateDraft(previous.result);
-              store.put(validateDraft({...base,...draft}),DRAFT_KEY);
-            } catch(e) { failure=e; try{tx.abort();}catch{} }
-          };
-        } catch(e) { failure=e; try{tx.abort();}catch{} }
-      };
+      const read:TransactionRead=(request,success)=>{request.onsuccess=()=>{try{success(request.result);}catch(error){failure=error;try{tx.abort();}catch{}}};};
+      guard(tx,read,()=>read(store.get(KEY),raw=>{
+        // A stale onboarding tab cannot recreate a draft after business creation.
+        if(raw!==undefined&&validateRecord(raw).state.workspace)throw new Error('Бизнес уже создан в другом окне.');
+        read(store.get(DRAFT_KEY),previous=>{
+          const base=previous===undefined?{name:'',profile:'universal'}:validateDraft(previous);
+          store.put(validateDraft({...base,...draft}),DRAFT_KEY);
+        });
+      }));
     });
   }
   function readJournal():Promise<JournalEntry[]> {
     return new Promise((resolve,reject)=>{
       if(closed){reject(new Error('Локальная база закрыта или обновлена.'));return;}
-      const tx=db.transaction(STORE,'readonly'), cursor=tx.objectStore(STORE).openCursor();
-      const entries:JournalEntry[]=[];
-      cursor.onsuccess=()=>{
-        const row=cursor.result;
+      const tx=db.transaction(STORE,'readonly');
+      const entries:JournalEntry[]=[];let failure:unknown;
+      const read:TransactionRead=(request,success)=>{request.onsuccess=()=>{try{success(request.result);}catch(error){failure=error;try{tx.abort();}catch{}}};};
+      guard(tx,read,()=>read(tx.objectStore(STORE).openCursor(),row=>{
         if(!row)return;
-        if(typeof row.key==='string'&&row.key.startsWith('journal:')) entries.push(row.value as JournalEntry);
+        if(typeof row.key==='string'&&row.key.startsWith('journal:'))entries.push(row.value as JournalEntry);
         row.continue();
-      };
+      }));
       tx.oncomplete=()=>resolve(entries);
-      tx.onabort=()=>reject(tx.error??new Error('Чтение журнала прервано.'));
+      tx.onabort=()=>reject(failure??tx.error??new Error('Чтение журнала прервано.'));
     });
   }
   const readWorkspace=(raw:unknown)=>{
@@ -223,8 +221,14 @@ function makeStore(db: IDBDatabase): LocalStore {
     return state.state.workspace;
   };
   const readWorkspaceId=(raw:unknown)=>readWorkspace(raw).id;
-  const orderStore=makeOrderStore(db,raw=>{const workspace=readWorkspace(raw);return {businessId:workspace.id,businessName:workspace.name};},()=>closed);
-  const directoryStore=makeDirectoryStore(db,readWorkspaceId,()=>closed);
+  const orderStore=makeOrderStore(db,raw=>{const workspace=readWorkspace(raw);return {businessId:workspace.id,businessName:workspace.name};},()=>closed,guard);
+  const directoryStore=makeDirectoryStore(db,readWorkspaceId,()=>closed,guard);
+  const fullBackup=makeFullBackupStore(db,()=>closed,()=>generation,value=>{generation=value;});
+  function exportBackup():Promise<SettingsBackup>;
+  function exportBackup(version:2):Promise<FullBackup>;
+  async function exportBackup(version?:2):Promise<LocalBackup>{
+    return version===2?fullBackup.exportFullBackup():{formatVersion:1,state:(await run(false)).state};
+  }
   return {
     ...orderStore,...directoryStore,
     saveSetupDraft:saveDraft, readSetupDraft:readDraft, readJournal,
@@ -232,8 +236,24 @@ function makeStore(db: IDBDatabase): LocalStore {
     readState: () => run(false),
     updateState: change => run(true, current => change(current.state)),
     replaceState: (expected, proposed) => replace(expected, proposed),
-    exportBackup: async () => ({ formatVersion: 1, state: (await run(false)).state }),
-    restoreBackup: async (input, expected) => replace(expected, validateBackup(input).state, true),
+    exportBackup,
+    previewBackup:async input=>{
+      const value=validateBackup(input);
+      if(value.formatVersion===2)return fullBackup.previewFullBackup(value);
+      const current=await run(false);
+      if(current.state.workspace&&current.state.workspace.id!==value.state.workspace?.id)throw new Error('Это копия другого бизнеса. Текущие данные сохранены.');
+      return {value,revision:current.revision,counts:null,currentCounts:null,currentToken:null,sourceToken:JSON.stringify(value)};
+    },
+    restoreBackup: async (input, expected) => {
+      const value=validateBackup(input);
+      if(value.formatVersion===2){
+        if(typeof expected==='number')throw new Error('Сначала проверьте полную копию.');
+        return fullBackup.restoreFullBackup(value,expected);
+      }
+      if(typeof expected!=='number'&&expected.sourceToken!==JSON.stringify(value))throw new Error('Копия изменилась после предпросмотра.');
+      return replace(typeof expected==='number'?expected:expected.revision,value.state,true);
+    },
+    readRestoreReserve:fullBackup.readRestoreReserve,
     close,
   };
 }
