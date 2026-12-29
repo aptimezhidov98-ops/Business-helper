@@ -24,6 +24,16 @@ export class RestoreGenerationError extends Error{
 export function readRestoreGeneration(raw:unknown):number{if(raw===undefined)return 0;if(!revision(raw))throw fail();return raw;}
 export type TransactionRead=<T>(request:IDBRequest<T>,success:(value:T)=>void)=>void;
 export type TransactionGuard=(tx:IDBTransaction,read:TransactionRead,start:()=>void)=>void;
+export type DirectoryReplacementPin={readonly currentToken:string;readonly planToken:string};
+export type DirectoryReplacementProjection={readonly records:readonly unknown[];readonly receipts:readonly unknown[]};
+/** Use the existing full archive and previous-copy slot inside the caller's
+ * transaction. No additional store, generation or persistent format. */
+export type DirectoryReplacementBackupAccess={
+ readonly stores:readonly string[];
+ prepare(tx:IDBTransaction,read:TransactionRead,expectedGeneration:number,planToken:string,projection:DirectoryReplacementProjection,done:(pin:DirectoryReplacementPin)=>void):void;
+ verify(tx:IDBTransaction,read:TransactionRead,expectedGeneration:number,pin:DirectoryReplacementPin,projection:DirectoryReplacementProjection,done:(matched:boolean)=>void):void;
+};
+
 const STORES=[WORKSPACE,ORDER_STORE,OPERATION_STORE,...DIRECTORY_STORES];
 const DATA_STORES=[ORDER_STORE,OPERATION_STORE,...DIRECTORY_STORES];
 const fields=['formatVersion','state','revision','draft','journal','orders','orderOperations','directoryRecords','directoryOperations'];
@@ -80,6 +90,24 @@ export function validateBackup(input:unknown):LocalBackup{
  return {formatVersion:2,state,revision:input.revision,draft,journal,orders,orderOperations,directoryRecords,directoryOperations};
 }
 function full(input:unknown):FullBackup{const value=validateBackup(input);if(value.formatVersion!==2)throw fail();return value;}
+/** Validate the exact content that the confirmed replacement batch would
+ * leave in the full archive, using the same validation and bounds as export. */
+function validateReplacementProjection(value:FullBackup,projection:DirectoryReplacementProjection):void{
+ function key(row:unknown,receipt=false):string{
+  if(!obj(row))throw fail();
+  const parts=receipt?[row.businessId,row.opId]:[row.businessId,row.kind,row.entityId];
+  if(parts.some(part=>typeof part!=='string'))throw fail();
+  return JSON.stringify(parts);
+ }
+ // The current archive is already validated. Replace envelopes by their
+ // primary keys, append receipts, and order by the same ASCII key tuples.
+ const records=new Map(value.directoryRecords.map(row=>[key(row),row]));
+ for(const row of projection.records)records.set(key(row),row);
+ if(records.size>MAX_ROWS||value.directoryOperations.length+projection.receipts.length>MAX_ROWS)throw tooLarge();
+ const ordered=(rows:Iterable<readonly [string,unknown]>)=>[...rows].sort(([a],[b])=>a<b?-1:a>b?1:0).map(([,row])=>row);
+ const operations=[...value.directoryOperations,...projection.receipts];
+ full({...value,directoryRecords:ordered(records),directoryOperations:ordered(operations.map(row=>[key(row,true),row] as const))});
+}
 function counts(value:FullBackup):BackupCounts{
  const clients=value.directoryRecords.filter(row=>obj(row)&&row.kind==='client').length;
  return {orders:value.orders.length,clients,catalog:value.directoryRecords.length-clients,orderOperations:value.orderOperations.length,directoryOperations:value.directoryOperations.length};
@@ -88,7 +116,7 @@ function sameBusiness(current:WorkspaceState,incoming:WorkspaceState):void{
  if(current.workspace&&current.workspace.id!==incoming.workspace?.id)throw new Error('Это копия другого бизнеса. Текущие данные сохранены.');
 }
 function journalKey(rev:number):string{return 'journal:'+String(rev).padStart(16,'0');}
-function snapshot(keys:IDBValidKey[],values:unknown[],data:unknown[][]):{value:FullBackup;reserve:unknown;generation:number}{
+function snapshot(keys:IDBValidKey[],values:unknown[],data:unknown[][]):{value:FullBackup;reserve:unknown;generation:number;workspaceKeys:number}{
  if(keys.length!==values.length||keys.length>MAX_ROWS)throw tooLarge();
  let record:StateRecord={revision:0,state:initialState()},draft:unknown=null,reserve:unknown,generation=0;
  const journal:unknown[]=[];
@@ -101,7 +129,7 @@ function snapshot(keys:IDBValidKey[],values:unknown[],data:unknown[][]):{value:F
   else if(typeof key==='string'&&obj(value)&&revision(value.revision)&&key===journalKey(value.revision))journal.push(value);
   else throw fail();
  }
- return {value:full({formatVersion:2,state:record.state,revision:record.revision,draft,journal,orders:data[0],orderOperations:data[1],directoryRecords:data[2],directoryOperations:data[3]}),reserve,generation};
+ return {value:full({formatVersion:2,state:record.state,revision:record.revision,draft,journal,orders:data[0],orderOperations:data[1],directoryRecords:data[2],directoryOperations:data[3]}),reserve,generation,workspaceKeys:keys.length};
 }
 function readSnapshot(tx:IDBTransaction,read:TransactionRead,done:(value:ReturnType<typeof snapshot>)=>void){
  const data:unknown[][]=[],store=tx.objectStore(WORKSPACE);let keys:IDBValidKey[]=[];let values:unknown[]=[];let pending=2+DATA_STORES.length;
@@ -125,7 +153,28 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    readSnapshot(tx,read,current=>{currentGeneration(current.generation,expectedGeneration);work(tx,current,value=>{result=value;completed=true;});});
   });
  }
+ const replacementAccess:DirectoryReplacementBackupAccess={
+  stores:STORES,
+  prepare:(tx,read,expectedGeneration,planToken,projection,done)=>readSnapshot(tx,read,current=>{
+   currentGeneration(current.generation,expectedGeneration);
+   if(current.reserve!==undefined)full(current.reserve); // same recovery-slot integrity rule as restore
+   else if(current.workspaceKeys>=MAX_ROWS)throw tooLarge(); // adding a slot must keep subsequent full snapshots readable
+   validateReplacementProjection(current.value,projection);
+   tx.objectStore(WORKSPACE).put(current.value,RESERVE);
+   done({currentToken:JSON.stringify([current.generation,current.value]),planToken});
+  }),
+  verify:(tx,read,expectedGeneration,pin,projection,done)=>readSnapshot(tx,read,current=>{
+   currentGeneration(current.generation,expectedGeneration);
+   if(current.reserve===undefined){done(false);return;}
+   const previous=full(current.reserve);
+   const matched=pin.currentToken===JSON.stringify([current.generation,current.value])&&
+                 pin.currentToken===JSON.stringify([current.generation,previous]);
+   if(matched)validateReplacementProjection(current.value,projection);
+   done(matched);
+  }),
+ };
  return {
+  replacementAccess,
   exportFullBackup:()=>run<FullBackup>(false,(_tx,current,finish)=>finish(current.value)),
   previewFullBackup:(value:FullBackup)=>run<BackupPreview>(false,(_tx,current,finish)=>{
    sameBusiness(current.value.state,value.state);finish({value,revision:current.value.revision,counts:counts(value),currentCounts:counts(current.value),currentToken:JSON.stringify([current.generation,current.value]),sourceToken:JSON.stringify(value)});

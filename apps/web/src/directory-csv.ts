@@ -121,7 +121,7 @@ function activity(raw:string,fallback:boolean|undefined):boolean{
  if(['false','0','нет','неактивна','неактивная'].includes(value))return false;
  throw new Error('Некорректная доступность позиции.');
 }
-export type ImportDecision='include'|'separate'|'skip'|'merge'|{readonly mergeTargetId:string};
+export type ImportDecision='include'|'separate'|'skip'|'merge'|'replace'|{readonly mergeTargetId:string}|{readonly replaceTargetId:string};
 type MergeSource={readonly opId:string;readonly values:Readonly<Partial<Record<ImportField,string>>>};
 export type ImportPreviewRow={readonly number:number;readonly entry:DirectoryEntry|null;readonly command:DirectoryAppendCommand|null;readonly error:string;readonly duplicates:readonly string[];readonly merge:MergeSource|null};
 export type ImportPreview={readonly snapshot:DirectoryImportSnapshot;readonly rows:readonly ImportPreviewRow[]};
@@ -229,28 +229,31 @@ export function previewDirectoryImport(snapshot:DirectoryImportSnapshot,source:D
 }
 export type MergeChange={readonly label:string;readonly before:string;readonly after:string};
 export type DirectoryMergeProposal={readonly before:DirectoryEntry;readonly after:DirectoryEntry;readonly command:DirectoryAppendCommand;readonly changes:readonly MergeChange[]};
-function mergeChanges(before:DirectoryEntry,after:DirectoryEntry):MergeChange[]{
+function mergeChanges(before:DirectoryEntry,after:DirectoryEntry,all=false):MergeChange[]{
  const changes:MergeChange[]=[];
  if('phone'in before&&'phone'in after){
   for(const [key,label] of [['name','Имя'],['phone','Телефон'],['contact','Другой контакт'],['note','Заметка']] as const){
-   if(before[key]!==after[key])changes.push({label,before:before[key]===null?'(пусто)':JSON.stringify(before[key]),after:after[key]===null?'(пусто)':JSON.stringify(after[key])});
+   if(all||before[key]!==after[key])changes.push({label,before:before[key]===null?'(пусто)':JSON.stringify(before[key]),after:after[key]===null?'(пусто)':JSON.stringify(after[key])});
   }
  }else if('priceRule'in before&&'priceRule'in after){
   const old=directoryFields(before),next=directoryFields(after);
   for(const [i,key] of (['name','kind','unit','active','unitCost','priceRule','unitPrice'] as const).entries()){
-   if(JSON.stringify(before[key])!==JSON.stringify(after[key]))changes.push({label:old[i].label,before:old[i].value,after:next[i].value});
+   if(all||JSON.stringify(before[key])!==JSON.stringify(after[key]))changes.push({label:old[i].label,before:old[i].value,after:next[i].value});
   }
  }else throw new Error('Не совпадает вид справочника.');
  return changes;
+}
+function chosenTarget(preview:ImportPreview,targetId:string):DirectoryEntry{
+ const matches=preview.snapshot.entries.filter(entry=>entry.id===targetId&&entry.businessId===preview.snapshot.businessId&&('phone'in entry?'client':'catalog')===preview.snapshot.kind);
+ if(matches.length!==1)throw new Error('Явно выберите одну существующую запись этого справочника.');
+ return matches[0];
 }
 /** Build the exact versioned update from the explicitly chosen snapshot target.
  * Defaults are only for new cards; missing/blank mapped fields keep the target. */
 export function prepareDirectoryMerge(preview:ImportPreview,number:number,targetId:string):DirectoryMergeProposal{
  const row=preview.rows.find(row=>row.number===number);
  if(!row?.merge)throw new Error(row?.error||'Обновление этой строки недоступно.');
- const matches=preview.snapshot.entries.filter(entry=>entry.id===targetId&&entry.businessId===preview.snapshot.businessId&&('phone'in entry?'client':'catalog')===preview.snapshot.kind);
- if(matches.length!==1)throw new Error('Явно выберите одну существующую запись этого справочника.');
- const before=matches[0],values=row.merge.values,form=formFromDirectory(before,row.merge.opId);
+ const before=chosenTarget(preview,targetId),values=row.merge.values,form=formFromDirectory(before,row.merge.opId);
  form.name=values.name??form.name;
  if(form.kind==='client'){
   for(const key of ['phone','contact','note'] as const)if(values[key]!==undefined)form[key]=values[key];
@@ -272,21 +275,37 @@ export function prepareDirectoryMerge(preview:ImportPreview,number:number,target
  if(!changes.length)throw new Error('Нет изменений. Пропустите строку.');
  return {before,after,command,changes};
 }
-export type ResolvedImportRow={readonly number:number;command:DirectoryAppendCommand|null;merge:DirectoryMergeProposal|null;error:string};
+/** Full replacement follows new-card validation, but retains target identity,
+ * advances its existing revision and requires a separately confirmed backup. */
+export function prepareDirectoryReplacement(preview:ImportPreview,number:number,targetId:string):DirectoryMergeProposal{
+ const row=preview.rows.find(row=>row.number===number);
+ if(!row?.command||row.error||row.command.expectedRevision!==null)throw new Error(row?.error||'Полная замена этой строки недоступна.');
+ const before=chosenTarget(preview,targetId),source=row.command;
+ const form=formFromDirectory(row.entry!,source.opId);
+ form.id=before.id;
+ const command:DirectoryAppendCommand={...prepareDirectoryCommand({form,original:before},preview.snapshot.businessId),replace:true};
+ const after={...(command.kind==='client'?createClient(command.input):createCatalogItem(command.input)),revision:before.revision+1};
+ if(!mergeChanges(before,after).length)throw new Error('Нет изменений. Пропустите строку.');
+ return {before,after,command,changes:mergeChanges(before,after,true)};
+}
+export type ResolvedImportRow={readonly number:number;command:DirectoryAppendCommand|null;merge:DirectoryMergeProposal|null;replace:DirectoryMergeProposal|null;error:string};
 /** One decision evaluation serves both the visible preview and final plan. */
 export function resolveImportSelection(preview:ImportPreview,decisions:Readonly<Record<number,ImportDecision>>):ResolvedImportRow[]{
  const targets=new Map<string,ResolvedImportRow>(),resolved:ResolvedImportRow[]=[];
  for(const row of preview.rows){
   const choice=decisions[row.number]??(row.error||row.duplicates.length?null:'include');
-  const result:ResolvedImportRow={number:row.number,command:null,merge:null,error:''};
+  const result:ResolvedImportRow={number:row.number,command:null,merge:null,replace:null,error:''};
   resolved.push(result);
   if(choice==='skip')continue;
-  if(object(choice)&&Object.keys(choice).length===1&&typeof choice.mergeTargetId==='string'){
+  if(object(choice)&&Object.keys(choice).length===1){
    try{
-    const proposal=prepareDirectoryMerge(preview,row.number,choice.mergeTargetId);
+    const replacement='replaceTargetId'in choice;
+    const target=replacement?choice.replaceTargetId:'mergeTargetId'in choice?choice.mergeTargetId:undefined;
+    if(typeof target!=='string')throw new Error('Явно выберите существующую запись.');
+    const proposal=replacement?prepareDirectoryReplacement(preview,row.number,target):prepareDirectoryMerge(preview,row.number,target);
     const prior=targets.get(proposal.before.id);
     // Keep the comparison visible but prevent either row from being committed.
-    result.merge=proposal;result.command=proposal.command;
+    if(replacement)result.replace=proposal;else result.merge=proposal;result.command=proposal.command;
     const selected=result;
     if(prior){
      prior.command=null;selected.command=null;
@@ -295,7 +314,7 @@ export function resolveImportSelection(preview:ImportPreview,decisions:Readonly<
    }catch(error){result.error=error instanceof Error?error.message:'Не удалось проверить обновление.';}
    continue;
   }
-  if(choice==='merge'){result.error='Явно выберите существующую запись.';continue;}
+  if(choice==='merge'||choice==='replace'){result.error='Явно выберите существующую запись.';continue;}
   if(!row.command||row.error||(row.duplicates.length?choice!=='separate':choice!=='include'&&choice!=='separate')){
    result.error='Выберите действие для каждой ошибочной или совпадающей строки.';continue;
   }

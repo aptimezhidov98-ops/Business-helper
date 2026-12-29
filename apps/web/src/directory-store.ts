@@ -1,4 +1,4 @@
-import type {TransactionGuard} from './local-backup.ts';
+import type {TransactionGuard,DirectoryReplacementPin,DirectoryReplacementBackupAccess} from './local-backup.ts';
 import { createClient,type Client,type ClientInput } from '../../../packages/domain/src/clients.ts';
 import { createCatalogItem,type CatalogItem,type CatalogInput,type PriceRule } from '../../../packages/domain/src/catalog.ts';
 import { nonNegativeInteger,positiveInteger } from '../../../packages/domain/src/money.ts';
@@ -14,9 +14,9 @@ type InputByKind={client:ClientInput;catalog:CatalogInput};
 type Entry=EntryByKind[Kind];
 export type DirectoryImportSnapshot={readonly businessId:string;readonly kind:Kind;readonly generation:number;readonly entries:readonly Entry[]};
 export type DirectoryAppendCommand=
- | {readonly kind:'client';readonly input:Required<ClientInput>;readonly expectedRevision:number|null;readonly opId:string}
- | {readonly kind:'catalog';readonly input:Required<CatalogInput>;readonly expectedRevision:number|null;readonly opId:string};
-export type DirectoryAppendPlan={readonly snapshot:DirectoryImportSnapshot;readonly commands:readonly DirectoryAppendCommand[]};
+ | {readonly kind:'client';readonly input:Required<ClientInput>;readonly expectedRevision:number|null;readonly opId:string;readonly replace?:true}
+ | {readonly kind:'catalog';readonly input:Required<CatalogInput>;readonly expectedRevision:number|null;readonly opId:string;readonly replace?:true};
+export type DirectoryAppendPlan={readonly snapshot:DirectoryImportSnapshot;readonly commands:readonly DirectoryAppendCommand[];readonly replacementBackup?:DirectoryReplacementPin};
 export type DirectoryAppendResult={readonly count:number;readonly replayed:boolean};
 export class DirectoryImportConflictError extends Error{
  constructor(){super('Справочник или бизнес изменился после предпросмотра. Проверьте файл заново. Данные не изменены.');this.name='DirectoryImportConflictError';}
@@ -150,6 +150,7 @@ export function validateDirectoryArchive(businessId:string|null,records:readonly
 
 export interface LocalDirectoryStore{
  readDirectorySnapshot(kind:Kind):Promise<DirectoryImportSnapshot>;
+ prepareDirectoryReplacementBackup(plan:DirectoryAppendPlan):Promise<DirectoryReplacementPin>;
  appendDirectoryImport(plan:DirectoryAppendPlan):Promise<DirectoryAppendResult>;
  createLocalClient(input:ClientInput,opId:string):Promise<Client>;
  updateLocalClient(input:Required<ClientInput>,expectedRevision:number,opId:string):Promise<Client>;
@@ -194,11 +195,11 @@ export function readValidatedDirectoryEntry<K extends Kind>(tx:IDBTransaction,bu
  readEnvelope({businessId,records:tx.objectStore(RECORDS),operations:tx.objectStore(OPERATIONS),read},kind,id(entityId),loaded=>then(loaded?.entry??null),onIntegrityError);
 }
 
-export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=>string,isClosed:()=>boolean,guard?:TransactionGuard,getGeneration:()=>number=()=>0):LocalDirectoryStore{
- function run<T>(write:boolean,work:(ctx:TxContext,finish:(value:T)=>void)=>void):Promise<T>{
+export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=>string,isClosed:()=>boolean,guard?:TransactionGuard,getGeneration:()=>number=()=>0,replacementBackup?:DirectoryReplacementBackupAccess):LocalDirectoryStore{
+ function run<T>(write:boolean,work:(ctx:TxContext,finish:(value:T)=>void)=>void,fullArchive=false):Promise<T>{
   return new Promise((resolve,reject)=>{
    if(isClosed()){reject(new Error('Локальная база закрыта или обновлена.'));return;}
-   const tx=db.transaction([WORKSPACE,RECORDS,OPERATIONS],write?'readwrite':'readonly');
+   const tx=db.transaction(fullArchive&&replacementBackup?[...replacementBackup.stores]:[WORKSPACE,RECORDS,OPERATIONS],write?'readwrite':'readonly');
    const records=tx.objectStore(RECORDS),operations=tx.objectStore(OPERATIONS);
    let result:T,completed=false,failure:unknown;
    function fail(error:unknown){
@@ -281,10 +282,17 @@ export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=
   const tokens=new Map(expected.map(entry=>[entry.id,fingerprint(kind,entry)]));
   return tokens.size===expected.length&&actual.every(entry=>tokens.get(entry.id)===fingerprint(kind,entry));
  }
- async function appendImport(original:DirectoryAppendPlan):Promise<DirectoryAppendResult>{
-  // Copy the confirmed command before the asynchronous transaction can run.
+ function importBatch(original:DirectoryAppendPlan,prepare:true):Promise<DirectoryReplacementPin>;
+ function importBatch(original:DirectoryAppendPlan,prepare:false):Promise<DirectoryAppendResult>;
+ async function importBatch(original:DirectoryAppendPlan,prepare:boolean):Promise<DirectoryAppendResult|DirectoryReplacementPin>{
+  // Copy the confirmed plan before the asynchronous transaction can run.
   const plan=structuredClone(original);
-  return run(true,(ctx,finish)=>{
+  if(!obj(plan))throw new DirectoryImportConflictError();
+  const replaces=Array.isArray(plan.commands)&&plan.commands.some(command=>obj(command)&&command.replace===true);
+  const hasPin=Object.hasOwn(plan,'replacementBackup');
+  if(!exact(plan,hasPin?['snapshot','commands','replacementBackup']:['snapshot','commands'])||
+     (prepare?(!replaces||hasPin):replaces!==hasPin)||((prepare||replaces)&&!replacementBackup))throw new DirectoryImportConflictError();
+  return run<DirectoryAppendResult|DirectoryReplacementPin>(true,(ctx,finish)=>{
    const snapshot=plan.snapshot;
    if(!exact(snapshot,['businessId','kind','generation','entries'])||!Array.isArray(snapshot.entries)||
       (snapshot.kind!=='client'&&snapshot.kind!=='catalog')||snapshot.businessId!==ctx.businessId||
@@ -293,9 +301,14 @@ export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=
    const before=snapshot.entries.map(raw=>canonical(kind,raw)),beforeById=new Map(before.map(entry=>[entry.id,entry]));
    if(beforeById.size!==before.length||before.some(entry=>entry.businessId!==businessId))throw new DirectoryImportConflictError();
    if(!Array.isArray(plan.commands)||!plan.commands.length||plan.commands.length>1000)throw new Error('Выберите от 1 до 1000 записей.');
+   const planToken=replaces?JSON.stringify([snapshot.businessId,snapshot.kind,snapshot.generation,plan.commands]):'';
+   const pin=plan.replacementBackup;
+   if(!prepare&&replaces&&(!exact(pin,['currentToken','planToken'])||typeof pin.currentToken!=='string'||pin.planToken!==planToken))throw new DirectoryImportConflictError();
    const opIds=new Set<string>(),targets=new Set<string>(),afterById=new Map(beforeById);
    const changes=plan.commands.map(command=>{
-    if(!exact(command,['kind','input','expectedRevision','opId'])||command.kind!==kind||
+    const replacement=obj(command)&&Object.hasOwn(command,'replace');
+    if(!exact(command,replacement?['kind','input','expectedRevision','opId','replace']:['kind','input','expectedRevision','opId'])||command.kind!==kind||
+       (replacement&&(command.replace!==true||command.expectedRevision===null))||
        (command.expectedRevision!==null&&(!Number.isSafeInteger(command.expectedRevision)||(command.expectedRevision as number)<0)))throw new DirectoryImportConflictError();
     const expected=command.expectedRevision as number|null,next=wantedEntry(kind,command.input as InputByKind[typeof kind],expected),opId=id(command.opId);
     const previous=beforeById.get(next.id);
@@ -316,14 +329,32 @@ export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=
      if(replayed&&replayed!==changes.length)throw new DirectoryImportConflictError();
      const expected=replayed?[...afterById.values()]:before;
      if(!scopeMatches(kind,expected,current))throw new DirectoryImportConflictError();
-     if(!replayed)for(const row of changes){
+     if(replayed){
+      if(prepare)throw new DirectoryImportConflictError();
+      finish({count:changes.length,replayed:true});return;
+     }
+     const writes=changes.map(row=>{
       const previous=envelopes.get(row.next.id);
       if(row.expected===null?previous!==undefined:!previous||previous.record.revision!==row.expected)throw new DirectoryImportConflictError();
       const envelope:Envelope={businessId,kind,entityId:row.next.id,operationKeys:[...(previous?.operationKeys??[]),row.key],record:row.next};
-      if(row.expected===null)ctx.records.add(envelope);else ctx.records.put(envelope);
-      ctx.operations.add(row.receipt);
+      return {envelope,receipt:row.receipt,create:row.expected===null};
+     });
+     function writeChanges(){
+      for(const row of writes){
+       if(row.create)ctx.records.add(row.envelope);else ctx.records.put(row.envelope);
+       ctx.operations.add(row.receipt);
+      }
+      finish({count:changes.length,replayed:false});
      }
-     finish({count:changes.length,replayed:replayed===changes.length});
+     if(replaces){
+      // Check the exact projected archive against the ordinary full-backup
+      // bounds before saving the reserve, and recheck in the mutation tx.
+      const projection={records:writes.map(row=>row.envelope),receipts:writes.map(row=>row.receipt)};
+      if(prepare){replacementBackup!.prepare(ctx.records.transaction,ctx.read,snapshot.generation,planToken,projection,finish);return;}
+      replacementBackup!.verify(ctx.records.transaction,ctx.read,snapshot.generation,pin!,projection,matched=>{
+       if(!matched)throw new DirectoryImportConflictError();writeChanges();
+      });
+     }else writeChanges();
     }
     for(const row of changes)ctx.read(ctx.operations.get([businessId,row.receipt.opId]),existing=>{
      if(existing!==undefined){
@@ -335,10 +366,10 @@ export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=
      });
     });
    });
-  });
+  },replaces);
  }
  return {
-  readDirectorySnapshot:readSnapshot,appendDirectoryImport:appendImport,
+  readDirectorySnapshot:readSnapshot,prepareDirectoryReplacementBackup:plan=>importBatch(plan,true),appendDirectoryImport:plan=>importBatch(plan,false),
   createLocalClient:(input,opId)=>mutate('client',input,opId,'create'),
   updateLocalClient:(input,revision,opId)=>mutate('client',input,opId,'edit',revision),
   readLocalClient:entityId=>readEntry('client',entityId),listLocalClients:()=>list('client'),
