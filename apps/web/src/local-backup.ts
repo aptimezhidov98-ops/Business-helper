@@ -3,7 +3,8 @@ import {snapshotClient} from '../../../packages/domain/src/clients.ts';
 import {snapshotCatalogItem,type CatalogItem} from '../../../packages/domain/src/catalog.ts';
 import {createStockLedger,applyStockCommand,stockSummary,type StockCommand,type StockLedger,type StockReservation} from '../../../packages/domain/src/stock.ts';
 import {STOCK_STORE,assertManualStockAction,validateStockArchive,type StockReturnCommand} from './stock-store.ts';
-import type {Order} from '../../../packages/domain/src/orders.ts';
+import {createOrder,applyOrderCommand,type Order} from '../../../packages/domain/src/orders.ts';
+import {stockDirectoryRows,draftStockPreview,type StockDirectorySnapshot,type OrderStockSnapshot} from './stock-view.ts';
 import {DIRECTORY_STORES,validateDirectoryArchive,DirectoryIntegrityError} from './directory-store.ts';
 import {ORDER_STORE,OPERATION_STORE,validateOrderArchive,appendOrderEvent,type OrderStockAccess,type RecordEnvelope} from './order-store.ts';
 import {chooseConfirmStockScope,unknownConfirmStockScope,stockActionsFor,type OrderStockMetadata,type OrderStockView,type StoredOrderEvent} from './order-stock.ts';
@@ -219,6 +220,27 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    done(matched);
   }),
  };
+ function stockView(value:FullBackup,record:RecordEnvelope):OrderStockView{
+  const orderId=record.orderId;
+   const confirmed=record.events.find(event=>event.action.type==='confirm');
+   if(!confirmed)return {state:'draft',lines:[]};
+   if(!confirmed.stock?.scope)return {state:'legacy',lines:[]};
+   const bySku=new Map(v3(value).stockLedgers.map(ledger=>[ledger.scope.catalogId,ledger]));
+   const reservations=new Map<string,Map<string,StockReservation>>();
+   const lines=confirmed.stock.scope.map(binding=>{
+    if(binding.mode!=='tracked')return {binding,reservation:null};
+    const ledger=bySku.get(binding.source.catalogId);if(!ledger)throw fail();
+    let own=reservations.get(binding.source.catalogId);if(!own){own=new Map(stockSummary(ledger).reservations.filter(row=>row.orderId===orderId).map(row=>[row.lineId,row]));reservations.set(binding.source.catalogId,own);}
+    const reservation=own.get(binding.lineId);if(!reservation)throw fail();
+    return {binding,reservation};
+   });
+   return {state:'confirmed',confirmOpId:confirmed.opId,confirmRevision:confirmed.expectedRevision+1,lines};
+ }
+ function stockOrderRecord(value:FullBackup,orderId:string):RecordEnvelope|undefined{
+  if(typeof orderId!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(orderId))throw new Error('Некорректный идентификатор заказа.');
+  if(!value.state.workspace)throw new Error('Сначала создайте бизнес.');
+  return value.orders.find(row=>obj(row)&&row.orderId===orderId) as RecordEnvelope|undefined;
+ }
  const stockOrderAccess:OrderStockAccess={
   stores:STORES,
   coordinate:(tx,read,request,done)=>readSnapshot(tx,read,current=>{
@@ -286,24 +308,23 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    if(!current.value.state.workspace)throw new Error('Сначала создайте бизнес.');
    finish(v3(current.value).stockLedgers.find(ledger=>ledger.scope.catalogId===catalogId)??null);
   }),
+  readLocalStockDirectory:()=>run<StockDirectorySnapshot>(false,(_tx,current,finish)=>{
+   const workspace=current.value.state.workspace;if(!workspace)throw new Error('Сначала создайте бизнес.');
+   finish({businessId:workspace.id,rows:stockDirectoryRows(workspace.id,[...catalogMap(current.value.directoryRecords).values()],v3(current.value).stockLedgers)});
+  }),
   readLocalOrderStock:(orderId:string)=>run<OrderStockView|null>(false,(_tx,current,finish)=>{
-   if(typeof orderId!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(orderId))throw new Error('Некорректный идентификатор заказа.');
-   if(!current.value.state.workspace)throw new Error('Сначала создайте бизнес.');
-   const record=current.value.orders.find(row=>obj(row)&&row.orderId===orderId) as RecordEnvelope|undefined;
-   if(!record){finish(null);return;}
-   const confirmed=record.events.find(event=>event.action.type==='confirm');
-   if(!confirmed){finish({state:'draft',lines:[]});return;}
-   if(!confirmed.stock?.scope){finish({state:'legacy',lines:[]});return;}
-   const bySku=new Map(v3(current.value).stockLedgers.map(ledger=>[ledger.scope.catalogId,ledger]));
-   const reservations=new Map<string,Map<string,StockReservation>>();
-   const lines=confirmed.stock.scope.map(binding=>{
-    if(binding.mode!=='tracked')return {binding,reservation:null};
-    const ledger=bySku.get(binding.source.catalogId);if(!ledger)throw fail();
-    let own=reservations.get(binding.source.catalogId);if(!own){own=new Map(stockSummary(ledger).reservations.filter(row=>row.orderId===orderId).map(row=>[row.lineId,row]));reservations.set(binding.source.catalogId,own);}
-    const reservation=own.get(binding.lineId);if(!reservation)throw fail();
-    return {binding,reservation};
-   });
-   finish({state:'confirmed',confirmOpId:confirmed.opId,confirmRevision:confirmed.expectedRevision+1,lines});
+   const record=stockOrderRecord(current.value,orderId);finish(record?stockView(current.value,record):null);
+  }),
+  readLocalOrderStockSnapshot:(orderId:string)=>run<OrderStockSnapshot|null>(false,(_tx,current,finish)=>{
+   const record=stockOrderRecord(current.value,orderId);if(!record){finish(null);return;}
+   const value=current.value,view=stockView(value,record),ledgers=v3(value).stockLedgers;
+   let preview:OrderStockSnapshot['preview']=[];
+   if(view.state==='draft'){
+    const order=record.events.reduce((previous,event)=>applyOrderCommand(previous,event),createOrder(record.initial));
+    preview=draftStockPreview(order,catalogMap(value.directoryRecords),ledgers);
+   }
+   const relevant=new Set(view.lines.flatMap(row=>row.binding.mode==='tracked'?[row.binding.source.catalogId]:[]));
+   finish({businessId:record.businessId,orderId:record.orderId,orderRevision:record.events.length,view,preview,ledgerRevisions:ledgers.filter(l=>relevant.has(l.scope.catalogId)).map(l=>({catalogId:l.scope.catalogId,revision:l.events.length}))});
   }),
   applyLocalStock:async(original:StockCommand)=>{
    const command=structuredClone(original);

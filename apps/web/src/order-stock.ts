@@ -38,13 +38,14 @@ function linkedMode(line:OrderLine,item:CatalogItem,tracked:boolean):Exclude<Sto
  if(item.kind!=='product')return 'non_product';
  return physical(item.unit)?'untracked':'unknown';
 }
+export function chooseConfirmStockLine(line:OrderLine,catalog:ReadonlyMap<string,CatalogItem>,tracked:ReadonlySet<string>):StockLineBinding{
+ const source=lineSource(line);if(!source)return {lineId:line.id,mode:'manual'};
+ const item=catalog.get(source.catalogId);if(!item)throw invalid();
+ return {lineId:line.id,mode:linkedMode(line,item,tracked.has(source.catalogId)),source,observedCatalogRevision:item.revision};
+}
 export function chooseConfirmStockScope(order:Order,catalog:ReadonlyMap<string,CatalogItem>,ledgers:readonly StockLedger[]):StockLineBinding[]{
  const tracked=new Set(ledgers.map(l=>l.scope.catalogId));
- return [...order.lines].sort((a,b)=>compare(a.id,b.id)).map(line=>{
-  const source=lineSource(line);if(!source)return {lineId:line.id,mode:'manual'};
-  const item=catalog.get(source.catalogId);if(!item)throw invalid();
-  return {lineId:line.id,mode:linkedMode(line,item,tracked.has(source.catalogId)),source,observedCatalogRevision:item.revision};
- });
+ return [...order.lines].sort((a,b)=>compare(a.id,b.id)).map(line=>chooseConfirmStockLine(line,catalog,tracked));
 }
 /** When the old unchanged source cannot be re-attested, only the separately
  * proven absence of stock permits this unknown decision, never untracked. */

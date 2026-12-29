@@ -1,12 +1,15 @@
 import {stockSummary,stockActionFingerprint,type StockAction,type StockCommand,type StockLedger,type StockScope} from '../../../packages/domain/src/stock.ts';
 import type {CatalogItem} from '../../../packages/domain/src/catalog.ts';
 import type {ExpectedStockEffect,OrderStockView} from './order-stock.ts';
+import type {StockDirectorySnapshot,OrderStockSnapshot} from './stock-view.ts';
 
 // One durable event ledger per explicit SKU. No stored balance or extra receipt table.
 export const STOCK_STORE='stock_ledgers';
 export type StockReturnCommand=StockScope&{readonly opId:string;readonly expectedRevision:number;readonly expectedOrderRevision:number;readonly orderId:string;readonly lineId:string;readonly quantityMilli:number};
 export interface LocalStockStore{
  readLocalStock(catalogId:string):Promise<StockLedger|null>;
+ readLocalStockDirectory():Promise<StockDirectorySnapshot>;
+ readLocalOrderStockSnapshot(orderId:string):Promise<OrderStockSnapshot|null>;
  readLocalOrderStock(orderId:string):Promise<OrderStockView|null>;
  applyLocalStock(command:StockCommand):Promise<StockLedger>;
  applyLocalStockReturn(command:StockReturnCommand):Promise<StockLedger>;

@@ -1,0 +1,119 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {registerHooks} from 'node:module';
+import {fileURLToPath} from 'node:url';
+import {setImmediate as tick} from 'node:timers/promises';
+import {transformWithOxc} from 'vite';
+import {isValidElement} from 'react';
+import {IDBFactory} from 'fake-indexeddb';
+import {openLocalStore,type LocalStore} from '../apps/web/src/local-store.ts';
+import {createWorkspace} from '../packages/domain/src/workspace.ts';
+import {stockSummary} from '../packages/domain/src/stock.ts';
+import {snapshotCatalogItem} from '../packages/domain/src/catalog.ts';
+
+// Actual TSX handlers with the real fake-IDB store and a tiny React hook host;
+// this is not a native browser/layout claim.
+const panelURL=new URL('../apps/web/src/StockPanel.tsx',import.meta.url);
+const {code}=await transformWithOxc(await readFile(panelURL,'utf8'),fileURLToPath(panelURL),{jsx:{runtime:'automatic'}});
+let Panel:typeof import('../apps/web/src/StockPanel.tsx').StockPanel;
+async function loadPanel(){
+ const modules=registerHooks({resolve(specifier,context,next){if(context.parentURL===panelURL.href&&specifier==='react')return {url:import.meta.url,shortCircuit:true};return next(specifier,context);},load(url,context,next){return url===panelURL.href?{format:'module',source:code,shortCircuit:true}:next(url,context);}});
+ try{({StockPanel:Panel}=await import('../apps/web/src/StockPanel.tsx'));}finally{modules.deregister();}
+}
+type Slot={value?:unknown;deps?:readonly unknown[];cleanup?:()=>void};
+let slots:Slot[]=[],index=0,effects:(()=>void)[]=[];
+function slot():Slot{return slots[index++]??(slots[index-1]={});}
+export function useState<T>(initial:T){const current=slot();if(!Object.hasOwn(current,'value'))current.value=initial;return [current.value,(next:T|((previous:T)=>T))=>{current.value=typeof next==='function'?(next as (previous:T)=>T)(current.value as T):next;}];}
+export function useRef<T>(initial:T){const current=slot();return current.value??(current.value={current:initial});}
+export function useEffect(effect:()=>void|(()=>void),deps:readonly unknown[]){const current=slot();if(!current.deps||deps.some((value,i)=>!Object.is(value,current.deps![i]))||deps.length!==current.deps.length){current.deps=deps;effects.push(()=>{current.cleanup?.();const cleanup=effect();current.cleanup=typeof cleanup==='function'?cleanup:undefined;});}}
+export const useLayoutEffect=useEffect;
+type Node={type:unknown;props:Record<string,unknown>};
+function nodes(value:unknown):Node[]{if(Array.isArray(value))return value.flatMap(nodes);if(!isValidElement<Record<string,unknown>>(value))return [];return [value,...nodes(value.props.children)];}
+function text(value:unknown):string{return typeof value==='string'?value:typeof value==='number'?String(value):Array.isArray(value)?value.map(text).join(''):isValidElement<Record<string,unknown>>(value)?text(value.props.children):'';}
+let visible:Node[]=[],store:LocalStore,parentBusy=false,interaction={dirty:false,busy:false},component:()=>unknown;
+function render(){index=0;effects=[];visible=nodes(component());for(const effect of effects)effect();}
+function find(type:string,predicate:(props:Record<string,unknown>)=>boolean=()=>true):Node{const found=visible.find(node=>node.type===type&&predicate(node.props));assert.ok(found,`missing ${type}`);return found;}
+function button(label:string):Node{return find('button',props=>text(props.children).includes(label));}
+function click(node:Node){(node.props.onClick as ()=>void)();}
+function change(node:Node,value:unknown){(node.props.onChange as (event:{target:unknown})=>void)({target:{value}});}
+function submit(node:Node){(node.props.onSubmit as (event:{preventDefault:()=>void})=>void)({preventDefault(){}});}
+function has(label:string){return visible.some(node=>text(node.props.children).includes(label));}
+async function until(check:()=>boolean){const deadline=Date.now()+2000;do{render();if(check())return;await tick();}while(Date.now()<deadline);assert.fail('StockPanel predicate not reached');}
+
+test('actual StockPanel handler blocks stale parent busy/double submit, reconciles lost acknowledgment without duplicating intake',async()=>{
+ await loadPanel();const real=await openLocalStore(new IDBFactory(),'stock-panel-qa');await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));await real.createLocalCatalogItem({businessId:'biz',id:'sku',name:'QA товар',kind:'product',unit:'piece',unitCost:null,priceRule:{kind:'manual',unitPrice:null}},'create');
+ let calls=0,release:()=>void=()=>{},mode:'wait'|'lost'='wait';const gate=new Promise<void>(ok=>{release=ok;});
+ component=()=>Panel({store,businessId:'biz',demo:false,parentBusy:false,isParentBusy:()=>parentBusy,onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ store={...real,applyLocalStock:async command=>{calls++;if(mode==='wait'){await gate;return real.applyLocalStock(command);}await real.applyLocalStock(command);throw Error('QA lost acknowledgment');}};
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];
+ try{
+  await until(()=>has('Учёт не включён'));click(button('Включить учёт'));render();const input=find('input',p=>p.inputMode==='decimal');change(input,'0');render();
+  const form=find('form');parentBusy=true;submit(form);assert.equal(calls,0);parentBusy=false;
+  submit(form);submit(form);assert.equal(calls,1);assert.equal(interaction.busy,true);assert.equal(await real.readLocalStock('sku'),null);release();
+  await until(()=>has('Движение сохранено')&&has('Приход товара'));assert.equal((await real.readLocalStock('sku'))?.events.length,1);
+  mode='lost';click(button('Приход товара'));render();change(find('input',p=>p.inputMode==='decimal'),'3');render();submit(find('form'));await until(()=>has('Проверьте сохранение')&&button('Сверить с базой').props.disabled===false);
+  assert.equal(interaction.busy,true);assert.equal(calls,2);assert.equal(stockSummary((await real.readLocalStock('sku'))!).physicalMilli,3000);
+  click(button('Сверить с базой'));await until(()=>has('Операция уже была сохранена')&&has('Приход товара'));assert.equal(calls,2);assert.equal((await real.readLocalStock('sku'))?.events.length,2);assert.equal(interaction.busy,false);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
+
+test('stale opening button after peer enabled stock does not throw or change the current selection',async()=>{
+ await loadPanel();const real=await openLocalStore(new IDBFactory(),'stock-panel-stale-opening');await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));await real.createLocalCatalogItem({businessId:'biz',id:'sku',name:'QA товар',kind:'product',unit:'piece',unitCost:null,priceRule:{kind:'manual',unitPrice:null}},'create');
+ let focus:()=>void=()=>{},readDone:()=>void=()=>{},calls=0;
+ store={...real,readLocalStockDirectory:async()=>{const value=await real.readLocalStockDirectory();readDone();return value;},applyLocalStock:async command=>{calls++;return real.applyLocalStock(command);}};
+ component=()=>Panel({store,businessId:'biz',demo:false,parentBusy:false,isParentBusy:()=>parentBusy,onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(type:string,handler:()=>void){if(type==='focus')focus=handler;},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ try{
+  await until(()=>has('Учёт не включён'));const stale=button('Включить учёт');
+  const actual=await real.applyLocalStock({businessId:'biz',catalogId:'sku',unit:'piece',opId:'peer-opening',expectedRevision:0,action:{type:'opening',quantityMilli:2000}});
+  const refreshed=new Promise<void>(ok=>{readDone=ok;});focus();await refreshed;await tick(); // ref updated, rendered click still stale
+  assert.doesNotThrow(()=>click(stale));render();assert.equal(has('Состояние учёта изменилось'),true);assert.equal(has('Физически'),true);assert.equal(has('К списку'),false);assert.equal(has('Подтвердить движение'),false);assert.equal(has('Движение сохранено'),false);assert.deepEqual(interaction,{dirty:false,busy:false});assert.equal(calls,0);
+  click(button('Открыть товар'));render();assert.equal(has('К списку'),true);assert.equal(has('Приход товара'),true);assert.equal(has('Подтвердить движение'),false);assert.equal(has('Состояние учёта изменилось'),false);assert.equal(calls,0);assert.deepEqual(await real.readLocalStock('sku'),actual);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
+
+export const OrderDocuments=()=>null; // Document rendering is outside this focused handler test.
+async function loadOrdersPanel(){
+ const url=new URL('../apps/web/src/OrdersPanel.tsx',import.meta.url),transformed=await transformWithOxc(await readFile(url,'utf8'),fileURLToPath(url),{jsx:{runtime:'automatic'}});
+ const modules=registerHooks({resolve(specifier,context,next){if(context.parentURL===url.href&&['react','./OrderDocuments.tsx'].includes(specifier))return {url:import.meta.url,shortCircuit:true};return next(specifier,context);},load(u,context,next){return u===url.href?{format:'module',source:transformed.code,shortCircuit:true}:next(u,context);}});
+ try{return (await import('../apps/web/src/OrdersPanel.tsx')).OrdersPanel;}finally{modules.deregister();}
+}
+test('actual order handler labels draft shortage, reflects committed concurrent stock, and guards/reconciles physical return separately from money',async()=>{
+ const OrdersPanel=await loadOrdersPanel(),real=await openLocalStore(new IDBFactory(),'order-stock-panel-qa');await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));
+ const item=await real.createLocalCatalogItem({businessId:'biz',id:'sku',name:'QA товар',kind:'product',unit:'piece',unitCost:null,priceRule:{kind:'manual',unitPrice:10000}},'create');
+ await real.applyLocalStock({businessId:'biz',catalogId:'sku',unit:'piece',opId:'opening',expectedRevision:0,action:{type:'opening',quantityMilli:5000}});
+ const draft=await real.createLocalOrder({businessId:'biz',id:'order',title:'QA заказ',lines:[{id:'line',label:item.name,unit:'piece',quantityMilli:6000,unitPrice:10000,unitCost:null,catalogSnapshot:snapshotCatalogItem(item,'biz')}]},'draft');
+ let calls=0,release:()=>void=()=>{},mode:'wait'|'lost'='wait';const gate=new Promise<void>(ok=>{release=ok;});
+ store={...real,applyLocalStockReturn:async command=>{calls++;if(mode==='wait'){await gate;return real.applyLocalStockReturn(command);}await real.applyLocalStockReturn(command);throw Error('QA lost physical return acknowledgment');}};
+ component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ try{
+  await until(()=>has('QA заказ'));click(button('Подробнее'));await until(()=>has('Предварительный резерв')&&has('Нехватка: 1 шт.'));
+  assert.notEqual(button('Подтвердить заказ').props.disabled,true);await real.applyLocalStock({businessId:'biz',catalogId:'sku',unit:'piece',opId:'concurrent-intake',expectedRevision:1,action:{type:'intake',quantityMilli:1000}});
+  click(button('Подтвердить заказ'));await until(()=>has('В резерве: 6 шт.')&&has('Нехватка: 0 шт.'));assert.equal(has('Предварительный резерв'),false);
+  click(button('Отметить выполнение'));render();const action=find('input',p=>p.inputMode==='decimal');change(action,'4');render();submit(find('form'));await until(()=>has('Физический возврат')&&has('Выполнено 4'));
+  const issued=(await real.readLocalOrder(draft.id))!;click(button('Физический возврат'));render();change(find('input',p=>p.inputMode==='decimal'),'1');render();const form=find('form');
+  parentBusy=true;submit(form);assert.equal(calls,0);parentBusy=false;submit(form);submit(form);assert.equal(calls,1);assert.equal(interaction.busy,true);release();
+  await until(()=>has('Физический возврат сохранён')&&has('Физически возвращено: 1 шт.'));assert.deepEqual(await real.readLocalOrder(draft.id),issued);
+  mode='lost';click(button('Физический возврат'));render();change(find('input',p=>p.inputMode==='decimal'),'1');render();submit(find('form'));await until(()=>has('Проверьте физический возврат')&&button('Сверить возврат с базой').props.disabled===false);
+  assert.equal(interaction.busy,true);assert.equal(calls,2);click(button('Сверить возврат с базой'));await until(()=>has('Физический возврат уже был сохранён')&&has('Физически возвращено: 2 шт.'));assert.equal(calls,2);assert.equal(interaction.busy,false);assert.deepEqual(await real.readLocalOrder(draft.id),issued);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
+
+test('order UI cannot report successful confirmation from only an order receipt when its actual stock movement is lost',async()=>{
+ const OrdersPanel=await loadOrdersPanel(),factory=new IDBFactory(),real=await openLocalStore(factory,'order-stock-corrupt');await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));
+ const item=await real.createLocalCatalogItem({businessId:'biz',id:'sku',name:'QA товар',kind:'product',unit:'piece',unitCost:null,priceRule:{kind:'manual',unitPrice:10000}},'create');
+ await real.applyLocalStock({businessId:'biz',catalogId:'sku',unit:'piece',opId:'open',expectedRevision:0,action:{type:'opening',quantityMilli:1000}});
+ await real.createLocalOrder({businessId:'biz',id:'order',title:'QA заказ',lines:[{id:'line',label:item.name,unit:'piece',quantityMilli:1000,unitPrice:10000,unitCost:null,catalogSnapshot:snapshotCatalogItem(item,'biz')}]},'draft');
+ store={...real,applyLocalOrder:async cmd=>{await real.applyLocalOrder(cmd);throw Error('QA lost order acknowledgment');}};
+ component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ try{
+  await until(()=>has('QA заказ'));click(button('Подробнее'));await until(()=>has('Предварительный резерв'));click(button('Подтвердить заказ'));await until(()=>has('Проверьте сохранение')&&button('Сверить с базой').props.disabled===false);
+  const request=factory.open('order-stock-corrupt',5),raw=await new Promise<IDBDatabase>((ok,no)=>{request.onsuccess=()=>ok(request.result);request.onerror=()=>no(request.error);});
+  await new Promise<void>((ok,no)=>{const tx=raw.transaction('stock_ledgers','readwrite');tx.objectStore('stock_ledgers').delete(['biz','sku']);tx.oncomplete=()=>ok();tx.onabort=()=>no(tx.error);});raw.close();
+  click(button('Сверить с базой'));await until(()=>has('Проверьте сохранение')&&has('В истории склада отсутствуют')&&button('Сверить с базой').props.disabled===false);
+  assert.equal(has('Операция уже была сохранена'),false);assert.equal(has('В резерве:'),false);assert.equal(interaction.busy,true);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});

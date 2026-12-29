@@ -250,7 +250,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
   }
   return {
     ...orderStore,...directoryStore,
-    readLocalStock:fullBackup.readLocalStock,readLocalOrderStock:fullBackup.readLocalOrderStock,applyLocalStock:fullBackup.applyLocalStock,applyLocalStockReturn:fullBackup.applyLocalStockReturn,
+    readLocalStock:fullBackup.readLocalStock,readLocalStockDirectory:fullBackup.readLocalStockDirectory,readLocalOrderStock:fullBackup.readLocalOrderStock,readLocalOrderStockSnapshot:fullBackup.readLocalOrderStockSnapshot,applyLocalStock:fullBackup.applyLocalStock,applyLocalStockReturn:fullBackup.applyLocalStockReturn,
     saveSetupDraft:saveDraft, readSetupDraft:readDraft, readJournal,
     createFromDraft:(id,expected)=>run(true,current=>createWorkspace(current.state,id,expected.name,expected.profile),validateDraft(expected)),
     readState: () => run(false),

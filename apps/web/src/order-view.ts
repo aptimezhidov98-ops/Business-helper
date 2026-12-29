@@ -11,6 +11,7 @@ export const ORDER_STATUSES:readonly {id:OrderStatus;label:string}[]=[
 export const STATUS_LABEL:Record<OrderStatus,string>={
  draft:'Черновик',confirmed:'Подтверждён',in_progress:'В работе',completed:'Выполнен',partially_completed:'Выполнен частично',cancelled:'Отменён',
 };
+export const ORDER_CHANNEL='bh-orders-v3';
 export const UNITS:Record<Unit,string>={piece:'шт.',kg:'кг',g:'г',liter:'л',meter:'м',hour:'ч',service:'услуга'};
 export type LineForm={id:string;label:string;unit:Unit;quantity:string;price:string;cost:string;catalogSnapshot?:CatalogLineSnapshot|null};
 export type OrderForm={
