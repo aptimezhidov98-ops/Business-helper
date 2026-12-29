@@ -65,6 +65,7 @@ function envelope(value:unknown,businessId:string,orderId:string,receipts:readon
 }
 type TxContext={
  businessId:string;
+ businessName?:string;
  transaction:IDBTransaction;
  orders:IDBObjectStore;
  operations:IDBObjectStore;
@@ -121,10 +122,12 @@ function attestNewSources(ctx:TxContext,previous:Order|null,next:Order,done:()=>
   },()=>{throw new OrderSourceConflictError('client',client.clientId,'unavailable');});
  }else checkCatalog(0);
 }
+export type OrderDocumentSnapshot={readonly businessId:string;readonly businessName:string;readonly order:Order|null};
 export interface LocalOrderStore{
  createLocalOrder(input:OrderInput,opId:string):Promise<Order>;
  applyLocalOrder(command:OrderCommand):Promise<Order>;
  readLocalOrder(orderId:string):Promise<Order|null>;
+ readLocalOrderDocumentSnapshot(orderId:string):Promise<OrderDocumentSnapshot>;
  listLocalOrders():Promise<Order[]>;
 }
 export function createOrderStores(db:IDBDatabase){
@@ -135,7 +138,7 @@ export function createOrderStores(db:IDBDatabase){
   const s=db.createObjectStore(OPERATION_STORE,{keyPath:['businessId','opId']});s.createIndex(ORDER_INDEX,['businessId','orderId']);s.createIndex(BUSINESS_INDEX,'businessId');
  }
 }
-export function makeOrderStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=>string,isClosed:()=>boolean):LocalOrderStore{
+export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown)=>string|{businessId:string;businessName:string},isClosed:()=>boolean):LocalOrderStore{
  function run<T>(write:boolean,work:(ctx:TxContext,finish:(value:T)=>void)=>void):Promise<T>{
   return new Promise((resolve,reject)=>{
    if(isClosed()){reject(new Error('Локальная база закрыта или обновлена.'));return;}
@@ -154,8 +157,9 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=>str
    tx.oncomplete=()=>completed?resolve(result):reject(failure??new Error('Операция не подтверждена.'));
    tx.onabort=()=>reject(failure??tx.error??new Error('Сохранение прервано.'));
    read(tx.objectStore(WORKSPACE_STORE).get('current'),raw=>{
-    const businessId=readWorkspaceId(raw);
-    work({businessId,transaction:tx,orders,operations,read},value=>{result=value;completed=true;});
+    const identity=readWorkspaceIdentity(raw),businessId=typeof identity==='string'?identity:identity.businessId;
+    const businessName=typeof identity==='string'?undefined:identity.businessName;
+    work({businessId,businessName,transaction:tx,orders,operations,read},value=>{result=value;completed=true;});
    });
   });
  }
@@ -220,6 +224,12 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=>str
    });
   }),
   readLocalOrder:orderId=>run<Order|null>(false,(ctx,finish)=>readEnvelope(ctx,id(orderId),value=>finish(value?.order??null))),
+  // Same readonly workspace/order/receipt transaction: the seller is independently current, not inferred from order revision.
+  readLocalOrderDocumentSnapshot:orderId=>run<OrderDocumentSnapshot>(false,(ctx,finish)=>{
+   const businessName=ctx.businessName;
+   if(typeof businessName!=='string'||!businessName.trim())throw new Error('Название текущего бизнеса не подтверждено.');
+   readEnvelope(ctx,id(orderId),value=>finish({businessId:ctx.businessId,businessName,order:value?.order??null}));
+  }),
   listLocalOrders:()=>run<Order[]>(false,(ctx,finish)=>{
    ctx.read(ctx.orders.index(BUSINESS_INDEX).getAll(ctx.businessId),raw=>{
     ctx.read(ctx.operations.index(BUSINESS_INDEX).getAll(ctx.businessId),receipts=>{

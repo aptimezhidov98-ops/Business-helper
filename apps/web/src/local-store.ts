@@ -217,12 +217,13 @@ function makeStore(db: IDBDatabase): LocalStore {
       tx.onabort=()=>reject(tx.error??new Error('Чтение журнала прервано.'));
     });
   }
-  const readWorkspaceId=(raw:unknown)=>{
+  const readWorkspace=(raw:unknown)=>{
     const state=raw===undefined?initialRecord():validateRecord(raw);
     if(!state.state.workspace)throw new Error('Сначала создайте бизнес.');
-    return state.state.workspace.id;
+    return state.state.workspace;
   };
-  const orderStore=makeOrderStore(db,readWorkspaceId,()=>closed);
+  const readWorkspaceId=(raw:unknown)=>readWorkspace(raw).id;
+  const orderStore=makeOrderStore(db,raw=>{const workspace=readWorkspace(raw);return {businessId:workspace.id,businessName:workspace.name};},()=>closed);
   const directoryStore=makeDirectoryStore(db,readWorkspaceId,()=>closed);
   return {
     ...orderStore,...directoryStore,

@@ -3,6 +3,7 @@ import { applyOrderCommand,createOrder,orderActionFingerprint,orderSummary,type 
 import { formatMoney,parseMoney,parseQuantity } from '../../../packages/domain/src/money.ts';
 import { captureOrderIntent,commandFromIntent,createOrderPreview,displayAmount,filterOrders,formFromOrder,formatQuantity,makeEditConflict,resolveOrderEdit,makeLineForm,makeOrderForm,orderBoard,ORDER_STATUSES,STATUS_LABEL,selectOrderClient,clearOrderClient,selectCatalogLine,detachCatalogLine,orderEditAction,captureOrderCreation,affectedCatalogLineIds,type OrderCreationAttempt,UNITS,type LineForm,type OrderFilter,type OrderForm,type OrderIntent,type OrderEditConflict } from './order-view.ts';
 import type { LocalStore } from './local-store.ts';
+import { OrderDocuments } from './OrderDocuments.tsx';
 
 import type { Client } from '../../../packages/domain/src/clients.ts';
 import type { CatalogItem } from '../../../packages/domain/src/catalog.ts';
@@ -18,7 +19,7 @@ const unitEntries=Object.entries(UNITS) as [Unit,string][];
 const clientCaption=(value:Pick<OrderForm,'clientId'|'clientSnapshot'>)=>value.clientSnapshot?`${value.clientSnapshot.name} · данные на момент выбора (версия ${value.clientSnapshot.clientRevision})`:value.clientId?`Имя не сохранено (старая ссылка ${value.clientId})`:'Не указан';
 function catalogCaption(line:Pick<LineForm,'catalogSnapshot'>){const s=line.catalogSnapshot;return s?`${s.name} · данные на момент выбора (версия ${s.catalogVersion}) · Цена в каталоге при выборе: ${s.unitPrice===null?'Уточняется':formatMoney(s.unitPrice)} · Себестоимость в каталоге при выборе: ${s.unitCost===null?'Неизвестна':formatMoney(s.unitCost)}`:'';}
 
-export function OrdersPanel({store,businessId,demo,demoEntries,parentBusy,isParentBusy,onChanged,onInteractionState}:{store:LocalStore|null;businessId:string;demo:boolean;demoEntries:readonly DirectoryEntry[];parentBusy:boolean;isParentBusy:()=>boolean;onChanged:()=>void;onInteractionState:(dirty:boolean,busy:boolean)=>void}){
+export function OrdersPanel({store,businessId,businessName,demo,demoEntries,parentBusy,isParentBusy,onChanged,onWorkspaceChanged,onInteractionState}:{store:LocalStore|null;businessId:string;businessName:string;demo:boolean;demoEntries:readonly DirectoryEntry[];parentBusy:boolean;isParentBusy:()=>boolean;onChanged:()=>void;onWorkspaceChanged:()=>void;onInteractionState:(dirty:boolean,busy:boolean)=>void}){
  const [orders,setOrders]=useState<Order[]>([]);
  const [loading,setLoading]=useState(!demo);
  const [loadError,setLoadError]=useState('');
@@ -302,6 +303,7 @@ export function OrdersPanel({store,businessId,demo,demoEntries,parentBusy,isPare
    {actionForm.kind==='receive'||actionForm.kind==='refund'?<><p className="muted">Отметь только уже полученные или возвращённые деньги. Приложение не проводит банковский платёж. Сейчас {actionForm.kind==='receive'?'к получению':'к возврату'}: {displayAmount(actionForm.kind==='receive'?s.remainingDue:s.refundDue)}.</p><label>Сумма, ₽<input inputMode="decimal" value={actionForm.value} required disabled={parentBusy||busy||!!failedCommand} onChange={e=>setActionForm({...actionForm,value:e.target.value})}/></label></>:actionForm.kind==='cancel_all'?<p>Все невыполненные позиции будут отменены. Уже выполненные и фактические платежи останутся в истории.</p>:<label>{actionForm.kind==='set_price'?'Цена за единицу, ₽':'Количество'}<input inputMode="decimal" value={actionForm.value} required={actionForm.kind!=='set_price'} disabled={parentBusy||busy||!!failedCommand} onChange={e=>setActionForm({...actionForm,value:e.target.value})}/></label>}
    <div className="actions"><button className="btn" type="submit" disabled={parentBusy||busy||!!failedCommand||actionForm.intent.expectedRevision!==selected.revision}>{busy?'Сохраняем…':actionForm.kind==='receive'?'Подтвердить запись оплаты':actionForm.kind==='refund'?'Подтвердить запись возврата':actionForm.kind==='cancel_all'||actionForm.kind==='cancel_line'?'Подтвердить отмену':actionForm.kind==='fulfill_line'?'Подтвердить выполнение':'Сохранить цену'}</button><button className="btn secondary" type="button" disabled={parentBusy||busy||!!failedCommand} onClick={()=>setActionForm(null)}>Отмена</button></div>
   </form></section>}
+  <OrderDocuments key={selected.id} order={selected} context={{businessId,businessName,demo}} store={store} disabled={locked||!!actionForm||!!loadError||loading} isParentBusy={isParentBusy} onObserved={upsert} onWorkspaceChanged={onWorkspaceChanged}/>
   {selected.notes&&<section className="card"><h2>Комментарий</h2><p>{selected.notes}</p></section>}
   <section className="card"><h2>Позиции заказа</h2>{selected.lines.map(l=>{
    const remaining=l.quantityMilli-l.fulfilledMilli-l.cancelledMilli;
