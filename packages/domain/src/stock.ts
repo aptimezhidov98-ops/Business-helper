@@ -12,6 +12,7 @@ export type StockAction=
  | {readonly type:'opening'|'intake'|'writeoff';readonly quantityMilli:number}
  | {readonly type:'adjust';readonly physicalMilli:number}
  | {readonly type:'reserve';readonly orderId:string;readonly lines:readonly StockReservationInput[]}
+ | {readonly type:'cancel_all';readonly orderId:string;readonly lines:readonly {readonly lineId:string;readonly quantityMilli:number}[]}
  | {readonly type:'fulfill'|'cancel'|'return';readonly orderId:string;readonly lineId:string;readonly quantityMilli:number};
 export type StockCommand=StockScope&{readonly opId:string;readonly expectedRevision:number;readonly action:StockAction};
 export type StockEvent={readonly opId:string;readonly revision:number;readonly fingerprint:string;readonly action:StockAction};
@@ -80,6 +81,16 @@ function normalize(scope:StockScope,value:unknown):StockAction{
    lines.sort((a,b)=>stableId(a.lineId,b.lineId));
    return {type:'reserve',orderId:id(row.orderId),lines};
   }
+  case 'cancel_all':{
+   if(!exact(row,['type','orderId','lines'])||!Array.isArray(row.lines)||row.lines.length<1||row.lines.length>1000||Object.keys(row.lines).length!==row.lines.length)throw new Error('Некорректная групповая отмена склада.');
+   const seen=new Set<string>(),lines:{lineId:string;quantityMilli:number}[]=[];
+   for(const raw of row.lines){
+    if(!exact(raw,['lineId','quantityMilli']))throw new Error('Некорректная позиция отмены.');
+    const lineId=id(raw.lineId);if(seen.has(lineId))throw new Error('Повторяющийся идентификатор позиции.');
+    seen.add(lineId);lines.push({lineId,quantityMilli:quantity(raw.quantityMilli,scope)});
+   }
+   lines.sort((a,b)=>stableId(a.lineId,b.lineId));return {type:'cancel_all',orderId:id(row.orderId),lines};
+  }
   case 'fulfill':case 'cancel':case 'return':
    if(!exact(row,['type','orderId','lineId','quantityMilli']))throw new Error('Некорректная операция позиции заказа.');
    return {type,orderId:id(row.orderId),lineId:id(row.lineId),quantityMilli:quantity(row.quantityMilli,scope)};
@@ -87,6 +98,7 @@ function normalize(scope:StockScope,value:unknown):StockAction{
  }
 }
 const fingerprint=(scope:StockScope,opId:string,action:StockAction)=>JSON.stringify([scope.businessId,scope.catalogId,scope.unit,opId,action]);
+export function stockActionFingerprint(scope:StockScope,opId:string,action:StockAction):string{const checked=scopeOf(scope);return fingerprint(checked,id(opId),normalize(checked,action));}
 type Demand={orderId:string;lineId:string;catalogVersion:number;confirmSequence:number;orderedMilli:number;fulfilledMilli:number;cancelledMilli:number;returnedMilli:number};
 type Projection={opened:boolean;physical:number;outstanding:number;lines:Map<string,Demand>;orders:Set<string>;operations:Map<string,string>};
 const lineKey=(orderId:string,lineId:string)=>orderId+':'+lineId;
@@ -123,6 +135,13 @@ function reduce(state:Projection,action:StockAction,sequence:number):void{
     orderId:action.orderId,lineId:line.lineId,catalogVersion:line.source.catalogVersion,confirmSequence:sequence,
     orderedMilli:line.quantityMilli,fulfilledMilli:0,cancelledMilli:0,returnedMilli:0,
    });
+   return;
+  }
+  case 'cancel_all':{
+   const open=[...state.lines.values()].filter(line=>line.orderId===action.orderId&&need(line)>0);
+   if(open.length!==action.lines.length)throw new Error('Групповая отмена должна включать все оставшиеся позиции товара.');
+   for(const row of action.lines){const line=state.lines.get(lineKey(action.orderId,row.lineId));if(!line||need(line)!==row.quantityMilli)throw new Error('Количество групповой отмены не совпадает с остатком позиции.');}
+   for(const line of open){const qty=need(line);line.cancelledMilli+=qty;state.outstanding-=qty;}
    return;
   }
   case 'fulfill':case 'cancel':case 'return':{

@@ -1,11 +1,12 @@
 import {initialState,PROFILES,validateSnapshot,type ProfileId,type WorkspaceState} from '../../../packages/domain/src/workspace.ts';
 import {snapshotClient} from '../../../packages/domain/src/clients.ts';
 import {snapshotCatalogItem,type CatalogItem} from '../../../packages/domain/src/catalog.ts';
-import {createStockLedger,applyStockCommand,type StockCommand,type StockLedger} from '../../../packages/domain/src/stock.ts';
+import {createStockLedger,applyStockCommand,stockSummary,type StockCommand,type StockLedger,type StockReservation} from '../../../packages/domain/src/stock.ts';
 import {STOCK_STORE,assertManualStockAction,validateStockArchive} from './stock-store.ts';
 import type {Order} from '../../../packages/domain/src/orders.ts';
-import {DIRECTORY_STORES,validateDirectoryArchive} from './directory-store.ts';
-import {ORDER_STORE,OPERATION_STORE,validateOrderArchive} from './order-store.ts';
+import {DIRECTORY_STORES,validateDirectoryArchive,DirectoryIntegrityError} from './directory-store.ts';
+import {ORDER_STORE,OPERATION_STORE,validateOrderArchive,appendOrderEvent,type OrderStockAccess,type RecordEnvelope} from './order-store.ts';
+import {chooseConfirmStockScope,unknownConfirmStockScope,stockActionsFor,type OrderStockMetadata,type OrderStockView,type StoredOrderEvent} from './order-stock.ts';
 import type {StateRecord,SetupDraft,JournalEntry} from './local-store.ts';
 
 export type SettingsBackup={readonly formatVersion:1;readonly state:WorkspaceState};
@@ -98,21 +99,26 @@ export function validateBackup(input:unknown):LocalBackup{
  const journal=checkedJournal(input.journal,input.revision,businessId);
  const orders=rows(input.orders),orderOperations=rows(input.orderOperations),directoryRecords=rows(input.directoryRecords),directoryOperations=rows(input.directoryOperations);
  const history=validateDirectoryArchive(businessId,directoryRecords,directoryOperations);
- validateOrderArchive(businessId,orders,orderOperations,order=>checkSources(order,history));
+ const evidence=validateOrderArchive(businessId,orders,orderOperations,order=>checkSources(order,history),(id,revision)=>{
+  const item=history.get(JSON.stringify(['catalog',id,revision]));return item&&'priceRule'in item?item:null;
+ });
  const base={state,revision:input.revision,draft,journal,orders,orderOperations,directoryRecords,directoryOperations};
- if(input.formatVersion===2)return {formatVersion:2,...base};
- const stockLedgers=validateStockArchive(businessId,rows(input.stockLedgers),catalogMap(directoryRecords),MAX_ROWS);
+ if(input.formatVersion===2){if(evidence.hasScope)throw new Error('Формат 2 не поддерживает новые подтверждения складских связей.');return {formatVersion:2,...base};}
+ const stockLedgers=validateStockArchive(businessId,rows(input.stockLedgers),catalogMap(directoryRecords),MAX_ROWS,evidence.effects);
  return {formatVersion:3,...base,stockLedgers};
 }
 function full(input:unknown):FullBackup{const value=validateBackup(input);if(value.formatVersion===1)throw fail();return value;}
 function fullV3(input:unknown):FullBackupV3{const value=full(input);if(value.formatVersion!==3)throw fail();return value;}
 function v3(value:FullBackup):FullBackupV3{return value.formatVersion===3?value:{...value,formatVersion:3,stockLedgers:[]};}
 /** Only a genuine empty store may use the old envelope when the added
- * V3 field alone crosses the old byte cap. Both declared formats retain
+ * V3 field alone crosses the old byte cap, with no newer order scope. Both declared formats retain
  * their original validation and limits; invalid data never triggers fallback. */
+export function hasStockOrderMetadata(records:unknown):boolean{
+ return Array.isArray(records)&&records.some(row=>obj(row)&&Array.isArray(row.events)&&row.events.some(event=>obj(event)&&Object.hasOwn(event,'stock')));
+}
 function compatibleSnapshot(input:Record<string,unknown>&{formatVersion:3;stockLedgers:readonly unknown[]}):FullBackup{
  try{return fullV3(input);}catch(error){
-  if(!(error instanceof BackupByteLimitError)||input.stockLedgers.length!==0||Object.keys(input.stockLedgers).length!==0)throw error;
+  if(!(error instanceof BackupByteLimitError)||input.stockLedgers.length!==0||Object.keys(input.stockLedgers).length!==0||hasStockOrderMetadata(input.orders))throw error;
   const {stockLedgers:_,...legacy}=input;return full({...legacy,formatVersion:2});
  }
 }
@@ -146,7 +152,7 @@ function sameBusiness(current:WorkspaceState,incoming:WorkspaceState):void{
  if(current.workspace&&current.workspace.id!==incoming.workspace?.id)throw new Error('Это копия другого бизнеса. Текущие данные сохранены.');
 }
 function journalKey(rev:number):string{return 'journal:'+String(rev).padStart(16,'0');}
-function snapshot(keys:IDBValidKey[],values:unknown[],data:unknown[][]):{value:FullBackup;reserve:unknown;generation:number;workspaceKeys:number}{
+function rawSnapshot(keys:IDBValidKey[],values:unknown[],data:unknown[][]){
  if(keys.length!==values.length||keys.length>MAX_ROWS)throw tooLarge();
  let record:StateRecord={revision:0,state:initialState()},draft:unknown=null,reserve:unknown,generation=0;
  const journal:unknown[]=[];
@@ -159,11 +165,21 @@ function snapshot(keys:IDBValidKey[],values:unknown[],data:unknown[][]):{value:F
   else if(typeof key==='string'&&obj(value)&&revision(value.revision)&&key===journalKey(value.revision))journal.push(value);
   else throw fail();
  }
- return {value:compatibleSnapshot({formatVersion:3,state:record.state,revision:record.revision,draft,journal,orders:data[0],orderOperations:data[1],directoryRecords:data[2],directoryOperations:data[3],stockLedgers:data[4]}),reserve,generation,workspaceKeys:keys.length};
+ return {value:{formatVersion:3 as const,state:record.state,revision:record.revision,draft,journal,orders:data[0],orderOperations:data[1],directoryRecords:data[2],directoryOperations:data[3],stockLedgers:data[4]},reserve,generation,workspaceKeys:keys.length};
 }
-function readSnapshot(tx:IDBTransaction,read:TransactionRead,done:(value:ReturnType<typeof snapshot>)=>void){
+type RawSnapshot=ReturnType<typeof rawSnapshot>;
+type CurrentSnapshot=Omit<RawSnapshot,'value'>&{value:FullBackup};
+function readSnapshot(tx:IDBTransaction,read:TransactionRead,done:(value:CurrentSnapshot)=>void,onDirectoryFailure?:(raw:RawSnapshot,error:DirectoryIntegrityError)=>void){
  const data:unknown[][]=[],store=tx.objectStore(WORKSPACE);let keys:IDBValidKey[]=[];let values:unknown[]=[];let pending=2+DATA_STORES.length;
- const finish=()=>{if(--pending===0)done(snapshot(keys,values,data));};
+ const finish=()=>{
+  if(--pending!==0)return;
+  const raw=rawSnapshot(keys,values,data);let value:FullBackup;
+  try{value=compatibleSnapshot(raw.value);}catch(error){
+   if(onDirectoryFailure&&error instanceof DirectoryIntegrityError){onDirectoryFailure(raw,error);return;}
+   throw error;
+  }
+  done({...raw,value});
+ };
  read(store.getAllKeys(undefined,MAX_ROWS+1),value=>{keys=value;finish();});
  read(store.getAll(undefined,MAX_ROWS+1),value=>{values=value;finish();});
  DATA_STORES.forEach((name,index)=>read(tx.objectStore(name).getAll(undefined,MAX_ROWS+1),value=>{data[index]=value;finish();}));
@@ -171,7 +187,7 @@ function readSnapshot(tx:IDBTransaction,read:TransactionRead,done:(value:ReturnT
 export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generation:()=>number,restored:(value:number)=>void){
  function currentGeneration(raw:number,expected:number){if(raw!==expected)throw new RestoreGenerationError();}
  function interrupted(error:unknown):unknown{return error instanceof DOMException&&['InvalidStateError','TransactionInactiveError','AbortError'].includes(error.name)?new Error('Восстановление прервано.',{cause:error}):error;}
- function run<T>(write:boolean,work:(tx:IDBTransaction,current:ReturnType<typeof snapshot>,finish:(value:T)=>void)=>void):Promise<T>{
+ function run<T>(write:boolean,work:(tx:IDBTransaction,current:CurrentSnapshot,finish:(value:T)=>void)=>void):Promise<T>{
   return new Promise((resolve,reject)=>{
    if(isClosed()){reject(new Error('Локальная база закрыта или обновлена.'));return;}
    const expectedGeneration=generation();
@@ -203,13 +219,91 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    done(matched);
   }),
  };
+ const stockOrderAccess:OrderStockAccess={
+  stores:STORES,
+  coordinate:(tx,read,request,done)=>readSnapshot(tx,read,current=>{
+   currentGeneration(current.generation,generation());
+   // The current snapshot is already validated in both directions. A retry
+   // cannot heal or append a missing stock effect; inconsistencies fail closed.
+   if(request.repeated){done(null);return;}
+   const archive=v3(current.value),catalog=catalogMap(archive.directoryRecords);
+   const bySku=new Map(archive.stockLedgers.map(ledger=>[ledger.scope.catalogId,ledger]));
+   const {order,command,receipt,record}=request;
+   const confirming=command.action.type==='confirm';
+   const scope=confirming?chooseConfirmStockScope(order,catalog,archive.stockLedgers):request.scope;
+   const ledgers:StockLedger[]=[],refs:{catalogId:string;revision:number}[]=[];
+   for(const planned of stockActionsFor(order,command.action,scope)){
+    const previous=bySku.get(planned.scope.catalogId);if(!previous)throw fail();
+    const next=applyStockCommand(previous,{...planned.scope,opId:command.opId,expectedRevision:previous.events.length,action:planned.action});
+    if(next===previous)throw fail();
+    bySku.set(planned.scope.catalogId,next);ledgers.push(next);refs.push({catalogId:planned.scope.catalogId,revision:next.events.length});
+   }
+   const metadata:OrderStockMetadata|undefined=confirming||refs.length?{version:1,...(confirming?{scope}:{}),effects:refs}:undefined;
+   const event:StoredOrderEvent={...command,...(metadata?{stock:metadata}:{})};
+   const commit=appendOrderEvent(record,event,receipt);
+   const orders=archive.orders.map(row=>obj(row)&&row.orderId===order.id?commit.record:row);
+   // Before any order, receipt or ledger write, validate the exact complete
+   // proposed archive with the same limits and bidirectional evidence rules.
+   fullV3({...archive,orders,orderOperations:[...archive.orderOperations,commit.receipt],stockLedgers:[...bySku.values()]});
+   done({...commit,ledgers});
+  },(raw,error)=>{
+   // Preserve the established ability to confirm an unchanged historical
+   // order despite incomplete directory history, but only on a stockless
+   // database. No other validation errors or tracked attempts are relaxed.
+   if(request.command.action.type!=='confirm'||raw.value.stockLedgers.length||request.scope?.some(binding=>binding.mode==='tracked'))throw error;
+   currentGeneration(raw.generation,generation());assertSize(raw.value);
+   // Directory validation normally precedes order validation. In this one
+   // fallback the directory failure cannot hide already recorded stock
+   // commitments or corrupt order receipts. Replay the bounded raw order
+   // history without re-attesting the damaged directory, and require no
+   // tracked effects anywhere before treating the stock store as absent.
+   const evidence=validateOrderArchive(raw.value.state.workspace?.id??null,rows(raw.value.orders),rows(raw.value.orderOperations),()=>{});
+   if(evidence.effects.length)throw fail();
+   const ids=[...new Set(request.order.lines.flatMap(line=>line.catalogSnapshot?[line.catalogSnapshot.catalogId]:[]))];
+   let pending=ids.length;
+   function proveAbsent(){
+    if(pending)return;
+    if(request.repeated){done(null);return;}
+    if(raw.value.orderOperations.length>=MAX_ROWS)throw tooLarge();
+    const event:StoredOrderEvent={...request.command,stock:{version:1,scope:unknownConfirmStockScope(request.order),effects:[]}};
+    const commit=appendOrderEvent(request.record,event,request.receipt);
+    // Existing directory corruption remains a backup failure. This only
+    // preserves ordinary order progress, and cannot push past the byte cap.
+    assertSize({...raw.value,orders:raw.value.orders.map(row=>obj(row)&&row.orderId===request.order.id?commit.record:row),orderOperations:[...raw.value.orderOperations,commit.receipt]});
+    done(commit);
+   }
+   if(!pending){proveAbsent();return;}
+   for(const catalogId of ids)read(tx.objectStore(STOCK_STORE).get([request.order.businessId,catalogId]),ledger=>{
+    if(ledger!==undefined)throw error;pending--;proveAbsent();
+   });
+  }),
+ };
  return {
-  replacementAccess,
+  replacementAccess,stockOrderAccess,
   exportFullBackup:()=>run<FullBackup>(false,(_tx,current,finish)=>finish(current.value)),
   readLocalStock:(catalogId:string)=>run<StockLedger|null>(false,(_tx,current,finish)=>{
    if(typeof catalogId!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(catalogId))throw new Error('Некорректный идентификатор склада.');
    if(!current.value.state.workspace)throw new Error('Сначала создайте бизнес.');
    finish(v3(current.value).stockLedgers.find(ledger=>ledger.scope.catalogId===catalogId)??null);
+  }),
+  readLocalOrderStock:(orderId:string)=>run<OrderStockView|null>(false,(_tx,current,finish)=>{
+   if(typeof orderId!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(orderId))throw new Error('Некорректный идентификатор заказа.');
+   if(!current.value.state.workspace)throw new Error('Сначала создайте бизнес.');
+   const record=current.value.orders.find(row=>obj(row)&&row.orderId===orderId) as RecordEnvelope|undefined;
+   if(!record){finish(null);return;}
+   const confirmed=record.events.find(event=>event.action.type==='confirm');
+   if(!confirmed){finish({state:'draft',lines:[]});return;}
+   if(!confirmed.stock?.scope){finish({state:'legacy',lines:[]});return;}
+   const bySku=new Map(v3(current.value).stockLedgers.map(ledger=>[ledger.scope.catalogId,ledger]));
+   const reservations=new Map<string,Map<string,StockReservation>>();
+   const lines=confirmed.stock.scope.map(binding=>{
+    if(binding.mode!=='tracked')return {binding,reservation:null};
+    const ledger=bySku.get(binding.source.catalogId);if(!ledger)throw fail();
+    let own=reservations.get(binding.source.catalogId);if(!own){own=new Map(stockSummary(ledger).reservations.filter(row=>row.orderId===orderId).map(row=>[row.lineId,row]));reservations.set(binding.source.catalogId,own);}
+    const reservation=own.get(binding.lineId);if(!reservation)throw fail();
+    return {binding,reservation};
+   });
+   finish({state:'confirmed',confirmOpId:confirmed.opId,confirmRevision:confirmed.expectedRevision+1,lines});
   }),
   applyLocalStock:async(original:StockCommand)=>{
    const command=structuredClone(original);

@@ -3,7 +3,7 @@ import { createWorkspace, initialState, PROFILES, validateSnapshot, type Profile
 import { createOrderStores,makeOrderStore,type LocalOrderStore } from './order-store.ts';
 import { createDirectoryStores,makeDirectoryStore,type LocalDirectoryStore } from './directory-store.ts';
 import {createStockStore,type LocalStockStore} from './stock-store.ts';
-import {makeFullBackupStore,validateBackup,readRestoreGeneration,RESTORE_GENERATION_KEY,RestoreGenerationError,type TransactionGuard,type TransactionRead,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type SettingsBackup,type BackupPreview} from './local-backup.ts';
+import {makeFullBackupStore,validateBackup,hasStockOrderMetadata,readRestoreGeneration,RESTORE_GENERATION_KEY,RestoreGenerationError,type TransactionGuard,type TransactionRead,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type SettingsBackup,type BackupPreview} from './local-backup.ts';
 export {validateBackup,RestoreGenerationError,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type SettingsBackup,type BackupPreview} from './local-backup.ts';
 
 export type StateRecord = { readonly revision: number; readonly state: WorkspaceState };
@@ -225,8 +225,8 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
     return state.state.workspace;
   };
   const readWorkspaceId=(raw:unknown)=>readWorkspace(raw).id;
-  const orderStore=makeOrderStore(db,raw=>{const workspace=readWorkspace(raw);return {businessId:workspace.id,businessName:workspace.name};},()=>closed,guard);
   const fullBackup=makeFullBackupStore(db,()=>closed,()=>generation,value=>{generation=value;});
+  const orderStore=makeOrderStore(db,raw=>{const workspace=readWorkspace(raw);return {businessId:workspace.id,businessName:workspace.name};},()=>closed,guard,fullBackup.stockOrderAccess);
   const directoryStore=makeDirectoryStore(db,readWorkspaceId,()=>closed,guard,()=>generation,fullBackup.replacementAccess);
   function exportBackup():Promise<SettingsBackup>;
   function exportBackup(version:2):Promise<FullBackupV2>;
@@ -243,14 +243,14 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
       const value=await fullBackup.exportFullBackup();
       if(value.formatVersion===2)return value;
       const {stockLedgers,...legacy}=value;
-      if(stockLedgers.length)throw new Error('Склад можно сохранить только в полной копии формата 3.');
+      if(stockLedgers.length||hasStockOrderMetadata(value.orders))throw new Error('Склад и подтверждённые складские связи можно сохранить только в полной копии формата 3.');
       return {...legacy,formatVersion:2};
     }
     return {formatVersion:1,state:(await run(false)).state};
   }
   return {
     ...orderStore,...directoryStore,
-    readLocalStock:fullBackup.readLocalStock,applyLocalStock:fullBackup.applyLocalStock,
+    readLocalStock:fullBackup.readLocalStock,readLocalOrderStock:fullBackup.readLocalOrderStock,applyLocalStock:fullBackup.applyLocalStock,
     saveSetupDraft:saveDraft, readSetupDraft:readDraft, readJournal,
     createFromDraft:(id,expected)=>run(true,current=>createWorkspace(current.state,id,expected.name,expected.profile),validateDraft(expected)),
     readState: () => run(false),
