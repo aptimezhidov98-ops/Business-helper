@@ -1,5 +1,6 @@
 import { createOrder,orderSummary,businessSummary,type Order,type OrderAction,type OrderCommand,type OrderInput,type OrderStatus,type Unit } from '../../../packages/domain/src/orders.ts';
 import { parseMoney,parseQuantity,formatMoney } from '../../../packages/domain/src/money.ts';
+import type {LocalStore} from './local-store.ts';
 
 import { snapshotClient,type Client,type ClientSnapshot } from '../../../packages/domain/src/clients.ts';
 import { snapshotCatalogItem,type CatalogItem,type CatalogLineSnapshot } from '../../../packages/domain/src/catalog.ts';
@@ -72,13 +73,23 @@ export function orderBoard(orders:readonly Order[],filter:OrderFilter,search:str
  const visible=filterOrders(orders,filter,search);
  return ORDER_STATUSES.filter(s=>filter==='all'||s.id===filter).map(s=>({...s,orders:visible.filter(o=>o.status===s.id)}));
 }
+export const isOpenOrder=(o:Pick<Order,'status'>)=>o.status==='confirmed'||o.status==='in_progress';
+export function localOrderDate(now=new Date()):string{return [String(now.getFullYear()).padStart(4,'0'),String(now.getMonth()+1).padStart(2,'0'),String(now.getDate()).padStart(2,'0')].join('-');}
+export function orderDeadlines(orders:readonly Order[],today:string){
+ const open=orders.filter(isOpenOrder),dated=open.filter(o=>o.dueDate!==null).sort((a,b)=>a.dueDate!.localeCompare(b.dueDate!));
+ return {open,dueToday:dated.filter(o=>o.dueDate===today),overdue:dated.filter(o=>o.dueDate!<today),upcoming:dated.filter(o=>o.dueDate!>today),next:dated[0]??null};
+}
 export function orderDashboard(orders:readonly Order[],today:string){
- const open=orders.filter(o=>o.status==='confirmed'||o.status==='in_progress');
- return {openCount:open.length,draftCount:orders.filter(o=>o.status==='draft').length,
- todayCount:open.filter(o=>o.dueDate===today).length,
- overdueCount:open.filter(o=>o.dueDate!==null&&o.dueDate<today).length,
- next:open.filter(o=>o.dueDate!==null).sort((a,b)=>a.dueDate!.localeCompare(b.dueDate!))[0]??null,
- finance:businessSummary(orders)};
+ const deadlines=orderDeadlines(orders,today);
+ return {openCount:deadlines.open.length,draftCount:orders.filter(o=>o.status==='draft').length,todayCount:deadlines.dueToday.length,overdueCount:deadlines.overdue.length,next:deadlines.next,finance:businessSummary(orders)};
+}
+export async function readScopedOrders(store:Pick<LocalStore,'listLocalOrders'|'readState'>,businessId:string):Promise<Order[]>{
+ // The guarded order query validates receipts and scopes to the current workspace.
+ // Check identity even for an empty list, and reject a workspace revision change during observation.
+ const before=await store.readState();if(before.state.workspace?.id!==businessId)throw new Error('Отчёт относится к другому бизнесу.');
+ const rows=await store.listLocalOrders(),after=await store.readState();
+ if(after.state.workspace?.id!==businessId||before.revision!==after.revision)throw new Error('Рабочее пространство изменилось. Обновите отчёт.');
+ return rows;
 }
 
 export type OrderIntent={readonly businessId:string;readonly orderId:string;readonly expectedRevision:number;readonly opId:string};

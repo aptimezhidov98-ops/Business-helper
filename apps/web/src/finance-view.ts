@@ -1,7 +1,7 @@
 import {businessSummary,orderSummary,type Order,type OrderStatus,type OrderSummary} from '../../../packages/domain/src/orders.ts';
 import {formatMoney,sumIntegers} from '../../../packages/domain/src/money.ts';
 import {safeCell} from './directory-csv.ts';
-import {STATUS_LABEL} from './order-view.ts';
+import {STATUS_LABEL,readScopedOrders} from './order-view.ts';
 import type {LocalStore} from './local-store.ts';
 
 export type KnownAmount={readonly value:number|null;readonly known:number;readonly unknownOrders:number};
@@ -21,12 +21,7 @@ export function financeReport(businessId:string,orders:readonly Order[]):Finance
   revenue:subtotal(rows.map(({summary:s})=>s.recognizedRevenue)),cost:subtotal(rows.map(({summary:s})=>s.recognizedCost)),margin:amount(margin,rows.length-comparable.length)};
 }
 export async function readFinanceReport(store:Pick<LocalStore,'listLocalOrders'|'readState'>,businessId:string):Promise<FinanceReport>{
- // The guarded order query validates receipts and scopes to the current workspace.
- // Check identity even for an empty list, and reject a workspace revision change during observation.
- const before=await store.readState();if(before.state.workspace?.id!==businessId)throw new Error('Отчёт относится к другому бизнесу.');
- const rows=await store.listLocalOrders(),after=await store.readState();
- if(after.state.workspace?.id!==businessId||before.revision!==after.revision)throw new Error('Рабочее пространство изменилось. Обновите отчёт.');
- return financeReport(businessId,rows);
+ return financeReport(businessId,await readScopedOrders(store,businessId));
 }
 function decimal(value:number|null):string{return value===null?'':formatMoney(value).replace(/[ ₽]/g,'').replace('−','-');}
 export function exportFinanceCsv(report:FinanceReport):string{

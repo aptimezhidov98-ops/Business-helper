@@ -8,10 +8,11 @@ import { OrdersPanel, ORDER_CHANNEL } from './OrdersPanel.tsx';
 import { DirectoryPanel } from './DirectoryPanel.tsx';
 import { StockPanel } from './StockPanel.tsx';
 import { FinancePanel } from './FinancePanel.tsx';
+import { CalendarPanel } from './CalendarPanel.tsx';
 import type { DirectoryEntry } from './directory-view.ts';
-import { orderDashboard } from './order-view.ts';
+import { orderDeadlines,localOrderDate } from './order-view.ts';
 import { formatMoney } from '../../../packages/domain/src/money.ts';
-import type { Order } from '../../../packages/domain/src/orders.ts';
+import { businessSummary,type Order } from '../../../packages/domain/src/orders.ts';
 import { dashboardOverview, dashboardTitle } from '../../../packages/domain/src/dashboard.ts';
 import { openLocalStore, DraftConflictError, type BackupPreview, type LocalBackup, type LocalStore, type StateRecord, type SetupDraft } from './local-store.ts';
 import { FULL_BACKUP_MAX_BYTES } from './local-backup.ts';
@@ -153,7 +154,7 @@ export function App() {
   }
   useEffect(()=>{
     if(!ready)return;
-    if(page==='finance'){setActualOrders(null);return;}
+    if(page==='finance'||page==='calendar'){setActualOrders(null);return;}
     void refreshOrders();
     if(demo)return;
     const bc='BroadcastChannel'in window?new BroadcastChannel(ORDER_CHANNEL):null;
@@ -285,14 +286,17 @@ export function App() {
   const navButton = (target: PageId) => <button type="button" key={target} disabled={busy} className={'nav '+(target===page?'active':'')} aria-current={target===page?'page':undefined} onClick={()=>navigate(target)}><span aria-hidden="true">{icons[target]}</span><span>{pageName(target)}</span></button>;
   const mobilePages = [...new Set<PageId>(['home',...PROFILES[w.profile].primary.filter(m=>w.modules.includes(m)).slice(0,3)])];
   const overview = dashboardOverview(view);
-  const localToday=new Date();
-  const today=[localToday.getFullYear(),String(localToday.getMonth()+1).padStart(2,'0'),String(localToday.getDate()).padStart(2,'0')].join('-');
-  const actual=!demo&&actualOrders!==null?orderDashboard(actualOrders,today):null;
-  const actualWidgets:Partial<Record<ModuleId,{value:string;status:string;detail:string}>>=actual?{
-    orders:{value:String(actual.openCount),status:'активных заказов',detail:actual.draftCount+' черновиков · '+actual.overdueCount+' просрочено'},
-    calendar:{value:String(actual.todayCount),status:'сроков сегодня',detail:actual.next?'Ближайший: '+actual.next.title+' · '+actual.next.dueDate:'Нет открытых заказов со сроком'},
-    finance:{value:formatMoney(Math.abs(actual.finance.received-actual.finance.refunded)),status:actual.finance.received>=actual.finance.refunded?'чистые поступления':'чистые возвраты',detail:actual.finance.unknownPriceOrders? 'Известно к получению: '+formatMoney(actual.finance.knownRemainingDue)+' · К возврату: '+formatMoney(actual.finance.knownRefundDue)+' · Итог неполный: '+actual.finance.unknownPriceOrders+' без цены':'К получению: '+formatMoney(actual.finance.remainingDue!)+' · К возврату: '+formatMoney(actual.finance.refundDue!)}
-  }:{};
+  const rows=page==='home'&&!demo?actualOrders:null;
+  const actual=rows?orderDeadlines(rows,localOrderDate()):null;
+  const actualWidgets:Partial<Record<ModuleId,{value:string;status:string;detail:string}>>={};
+  if(actual&&rows){
+    actualWidgets.orders={value:String(actual.open.length),status:'активных заказов',detail:rows.filter(o=>o.status==='draft').length+' черновиков · '+actual.overdue.length+' просрочено'};
+    actualWidgets.calendar={value:String(actual.dueToday.length),status:'сроков сегодня',detail:actual.next?'Ближайший: '+actual.next.title+' · '+actual.next.dueDate:'Нет открытых заказов со сроком'};
+    // Individually valid order amounts may exceed the aggregate finance limit.
+    // Failure of that widget must not hide valid deadlines or break navigation.
+    try{const finance=businessSummary(rows);actualWidgets.finance={value:formatMoney(Math.abs(finance.received-finance.refunded)),status:finance.received>=finance.refunded?'чистые поступления':'чистые возвраты',detail:finance.unknownPriceOrders? 'Известно к получению: '+formatMoney(finance.knownRemainingDue)+' · К возврату: '+formatMoney(finance.knownRefundDue)+' · Итог неполный: '+finance.unknownPriceOrders+' без цены':'К получению: '+formatMoney(finance.remainingDue!)+' · К возврату: '+formatMoney(finance.refundDue!)};}
+    catch(e){actualWidgets.finance={value:'Неизвестно',status:'Финансовый итог не подтверждён',detail:message(e)};}
+  }
   const rawCards = w.cards;
 
   return <div className="layout">
@@ -315,7 +319,7 @@ export function App() {
           </section>)}
         </div>
         {!overview.widgets.length && <section className="card"><h2>Показатели скрыты</h2><button className="btn" onClick={()=>navigate('settings')}>Настроить карточки</button></section>}
-      </> : page==='orders' ? <OrdersPanel key={(demo?'demo':'local')+':'+w.id+':'+restoreViewEpoch} store={demo?null:repository.current} businessId={w.id} businessName={w.name} demo={!!demo} demoEntries={demoDirectory} parentBusy={busy} isParentBusy={()=>busyRef.current} onChanged={()=>void refreshOrders()} onWorkspaceChanged={()=>void refreshFromStore()} onInteractionState={(dirty,busy)=>{orderInteraction.current={dirty,busy};}}/> : (page==='clients'||page==='catalog') ? <DirectoryPanel key={(demo?'demo':'local')+':'+w.id+':'+page+':'+restoreViewEpoch} kind={page==='clients'?'client':'catalog'} profile={w.profile} parentBusy={busy} isParentBusy={()=>busyRef.current} store={demo?null:repository.current} businessId={w.id} demo={!!demo} demoEntries={demoDirectory} onDemoEntry={saveDemoDirectory} onInteractionState={(dirty,busy)=>{orderInteraction.current={dirty,busy};}}/> : page==='stock' ? <StockPanel key={(demo?'demo':'local')+':'+w.id+':'+restoreViewEpoch} store={demo?null:repository.current} businessId={w.id} demo={!!demo} parentBusy={busy} isParentBusy={()=>busyRef.current} onInteractionState={(dirty,busy)=>{orderInteraction.current={dirty,busy};}}/> : page==='finance' ? <FinancePanel key={(demo?'demo':'local')+':'+w.id+':'+restoreViewEpoch} store={demo?null:repository.current} businessId={w.id} demo={!!demo} parentBusy={busy} isParentBusy={()=>busyRef.current}/> : page==='settings' ? <><div className="heading"><div><h1>Настройки</h1><p className="muted">Данные, оформление и разделы</p></div></div>
+      </> : page==='orders' ? <OrdersPanel key={(demo?'demo':'local')+':'+w.id+':'+restoreViewEpoch} store={demo?null:repository.current} businessId={w.id} businessName={w.name} demo={!!demo} demoEntries={demoDirectory} parentBusy={busy} isParentBusy={()=>busyRef.current} onChanged={()=>void refreshOrders()} onWorkspaceChanged={()=>void refreshFromStore()} onInteractionState={(dirty,busy)=>{orderInteraction.current={dirty,busy};}}/> : (page==='clients'||page==='catalog') ? <DirectoryPanel key={(demo?'demo':'local')+':'+w.id+':'+page+':'+restoreViewEpoch} kind={page==='clients'?'client':'catalog'} profile={w.profile} parentBusy={busy} isParentBusy={()=>busyRef.current} store={demo?null:repository.current} businessId={w.id} demo={!!demo} demoEntries={demoDirectory} onDemoEntry={saveDemoDirectory} onInteractionState={(dirty,busy)=>{orderInteraction.current={dirty,busy};}}/> : page==='stock' ? <StockPanel key={(demo?'demo':'local')+':'+w.id+':'+restoreViewEpoch} store={demo?null:repository.current} businessId={w.id} demo={!!demo} parentBusy={busy} isParentBusy={()=>busyRef.current} onInteractionState={(dirty,busy)=>{orderInteraction.current={dirty,busy};}}/> : page==='finance' ? <FinancePanel key={(demo?'demo':'local')+':'+w.id+':'+restoreViewEpoch} store={demo?null:repository.current} businessId={w.id} demo={!!demo} parentBusy={busy} isParentBusy={()=>busyRef.current}/> : page==='calendar' ? <CalendarPanel key={(demo?'demo':'local')+':'+w.id+':'+restoreViewEpoch} store={demo?null:repository.current} businessId={w.id} demo={!!demo} parentBusy={busy} isParentBusy={()=>busyRef.current} onOpenOrders={pages.includes('orders')?()=>navigate('orders'):undefined}/> : page==='settings' ? <><div className="heading"><div><h1>Настройки</h1><p className="muted">Данные, оформление и разделы</p></div></div>
         <div className="grid settings-grid">
         <section className="card"><h2>Сфера бизнеса</h2><label className="form">Профиль<select disabled={busy} value={w.profile} onChange={e=>{const profile=e.target.value as ProfileId;void commit(s=>setProfile(s,profile));}}>{profiles.map(([id,p])=><option key={id} value={id}>{p.name}</option>)}</select></label><p className="muted">Профиль меняет меню, но сохраняет рабочие данные.</p></section>
         <section className="card"><h2>Оформление</h2>{themePicker}</section>
