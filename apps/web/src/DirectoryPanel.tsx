@@ -5,6 +5,7 @@ import { formatMoney } from '../../../packages/domain/src/money.ts';
 import type { ProfileId } from '../../../packages/domain/src/workspace.ts';
 import type { Unit } from '../../../packages/domain/src/orders.ts';
 import { DirectoryRevisionConflictError } from './directory-store.ts';
+import { DirectoryCsvPanel } from './DirectoryCsvPanel.tsx';
 import type { LocalStore } from './local-store.ts';
 import { UNITS } from './order-view.ts';
 import { DIRECTORY_CHANNEL,CATALOG_KIND_LABELS,PRICE_MODE_LABELS,makeClientForm,makeCatalogForm,formFromDirectory,prepareDirectoryCommand,makeDirectoryConflict,resolveDirectoryConflict,previewCatalog,searchClients,filterCatalog,directoryFields,switchCatalogPriceMode,type PriceDrafts,type DirectoryEntry,type DirectoryEdit,type DirectoryCommand,type DirectoryConflict,type ClientForm,type CatalogForm,type CatalogFilter } from './directory-view.ts';
@@ -20,6 +21,7 @@ const kindOf=(entry:DirectoryEntry):Kind=>isClient(entry)?'client':'catalog';
 export function DirectoryPanel({kind,profile,parentBusy,isParentBusy,store,businessId,demo,demoEntries,onDemoEntry,onInteractionState}:Props){
  const [rows,setRows]=useState<DirectoryEntry[]>([]),[loading,setLoading]=useState(!demo),[loadError,setLoadError]=useState('');
  const [error,setError]=useState(''),[success,setSuccess]=useState(''),[busy,setBusy]=useState(false);
+ const [csvOpen,setCsvOpen]=useState(false);
  const [lastSaved,setLastSaved]=useState<DirectoryEntry|null>(null);
  const resultRef=useRef<HTMLDivElement|null>(null),priceDrafts=useRef<PriceDrafts>({});
  const [search,setSearch]=useState(''),[filter,setFilter]=useState<CatalogFilter>('active');
@@ -50,11 +52,11 @@ export function DirectoryPanel({kind,profile,parentBusy,isParentBusy,store,busin
   void refresh();const focus=()=>void refresh();window.addEventListener('focus',focus);
   return()=>{loadSeq.current++;channel.current?.close();channel.current=null;window.removeEventListener('focus',focus);};
  },[store,businessId,kind,demo]);
- useLayoutEffect(()=>{onInteractionState(Boolean(editing||pending||conflict),busy||Boolean(pending));return()=>onInteractionState(false,false);},[editing,pending,conflict,busy]);
+ useLayoutEffect(()=>{onInteractionState(Boolean(editing||pending||conflict||csvOpen),busy||Boolean(pending));return()=>onInteractionState(false,false);},[editing,pending,conflict,busy,csvOpen]);
  useEffect(()=>{
-  const warn=(event:BeforeUnloadEvent)=>{if(editing||pending||conflict||busyRef.current){event.preventDefault();event.returnValue='';}};
+  const warn=(event:BeforeUnloadEvent)=>{if(editing||pending||conflict||csvOpen||busyRef.current){event.preventDefault();event.returnValue='';}};
   window.addEventListener('beforeunload',warn);return()=>window.removeEventListener('beforeunload',warn);
- },[editing,pending,conflict]);
+ },[editing,pending,conflict,csvOpen]);
  function open(entry:DirectoryEntry|null){
   if(isParentBusy()||busyRef.current||pending)return;
   priceDrafts.current={};setLastSaved(null);
@@ -153,8 +155,13 @@ export function DirectoryPanel({kind,profile,parentBusy,isParentBusy,store,busin
    <button type="submit" className="btn" disabled={disabled}>{busy?'Сохраняем…':form.kind==='client'&&duplicates.length?'Сохранить отдельным клиентом':editing.original?'Сохранить изменения':form.kind==='client'?'Сохранить клиента':'Сохранить позицию'}</button>
    </form></section></>;
  }
+ if(csvOpen&&store&&!demo)return <DirectoryCsvPanel kind={kind} businessId={businessId} store={store} parentBusy={parentBusy} isParentBusy={isParentBusy}
+  onBusy={value=>{busyRef.current=value;setBusy(value);onInteractionState(true,value);if(value)loadSeq.current++;}}
+  onChanged={()=>{try{channel.current?.postMessage({businessId,kind});}catch{/* Already committed. */}void refresh();}}
+  onClose={()=>{setCsvOpen(false);void refresh();}}/>;
  const visible=kind==='client'?searchClients(clients,search):filterCatalog(catalog,filter,search);
  return <><div className="heading"><div><h1>{title}</h1><p className="muted">{demo?'Демо-записи не затрагивают реальный бизнес.':kind==='client'?'Локальный справочник клиентов':'Локальный каталог и цены'}</p></div>{count>0&&<button type="button" className="btn" disabled={parentBusy||loading||!!loadError||busy} onClick={()=>open(null)}>+ {newLabel}</button>}</div>{alerts}
+  {!demo&&store&&!loading&&!loadError&&<div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>{if(!isParentBusy()&&!busyRef.current){setCsvOpen(true);onInteractionState(true,false);}}}>Импорт и экспорт CSV</button></div>}
   {loading&&<p role="status">Загрузка справочника…</p>}
   {!loading&&!loadError&&<><section className="card order-filter"><label>Поиск<input type="search" value={search} onChange={e=>setSearch(e.target.value)} placeholder={kind==='client'?'Имя, телефон или контакт':'Название позиции'}/></label>{kind==='catalog'&&<label>Доступность<select value={filter} onChange={e=>setFilter(e.target.value as CatalogFilter)}><option value="active">Активные</option><option value="inactive">Неактивные</option><option value="all">Все позиции</option></select></label>}</section>
   {count===0?<section className="card"><h2>{kind==='client'?'Клиентов ещё нет':'Каталог пока пуст'}</h2><p className="muted">{kind==='client'?'Добавьте клиента вручную, если нужно сохранить контакт.':'Добавьте товар, услугу, рецепт или комплект.'}</p><button type="button" className="btn" disabled={parentBusy} onClick={()=>open(null)}>{newLabel}</button></section>:!visible.length?<section className="card"><h2>Нет записей по фильтру</h2></section>:<div className="grid card-grid">{visible.map(entry=><article className="card directory-card" key={entry.id}><h2>{entry.name}</h2>{isClient(entry)?<><p>{entry.phone??'Телефон не указан'}</p>{entry.contact&&<p className="muted">{entry.contact}</p>}</>:<><p className="muted">{CATALOG_KIND_LABELS[entry.kind]} · {UNITS[entry.unit]} · {entry.active?'Активна':'Неактивна'}</p><strong>{priceText(entry.unitPrice)} за единицу</strong><p className="muted">Себестоимость: {entry.unitCost===null?'Неизвестна':formatMoney(entry.unitCost)} за единицу</p></>}<button type="button" className="btn secondary" aria-label={'Изменить: '+entry.name} disabled={parentBusy} onClick={()=>open(entry)}>Изменить</button></article>)}</div>}

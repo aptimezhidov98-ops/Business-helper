@@ -7,10 +7,20 @@ export const DIRECTORY_STORES=['directory_records','directory_operations'] as co
 const [RECORDS,OPERATIONS]=DIRECTORY_STORES;
 const WORKSPACE='workspace_state';
 const SCOPE='scope',ENTITY='entity',OP_KEYS='operation_keys';
-type Kind='client'|'catalog';
+export type DirectoryKind='client'|'catalog';
+type Kind=DirectoryKind;
 type EntryByKind={client:Client;catalog:CatalogItem};
 type InputByKind={client:ClientInput;catalog:CatalogInput};
 type Entry=EntryByKind[Kind];
+export type DirectoryImportSnapshot={readonly businessId:string;readonly kind:Kind;readonly generation:number;readonly entries:readonly Entry[]};
+export type DirectoryAppendCommand=
+ | {readonly kind:'client';readonly input:Required<ClientInput>;readonly expectedRevision:null;readonly opId:string}
+ | {readonly kind:'catalog';readonly input:Required<CatalogInput>;readonly expectedRevision:null;readonly opId:string};
+export type DirectoryAppendPlan={readonly snapshot:DirectoryImportSnapshot;readonly commands:readonly DirectoryAppendCommand[]};
+export type DirectoryAppendResult={readonly count:number;readonly replayed:boolean};
+export class DirectoryImportConflictError extends Error{
+ constructor(){super('Справочник или бизнес изменился после предпросмотра. Проверьте файл заново. Данные не изменены.');this.name='DirectoryImportConflictError';}
+}
 export class DirectoryRevisionConflictError extends Error{
  readonly current:Client|CatalogItem|null;
  constructor(current:Client|CatalogItem|null){
@@ -139,6 +149,8 @@ export function validateDirectoryArchive(businessId:string|null,records:readonly
 }
 
 export interface LocalDirectoryStore{
+ readDirectorySnapshot(kind:Kind):Promise<DirectoryImportSnapshot>;
+ appendDirectoryImport(plan:DirectoryAppendPlan):Promise<DirectoryAppendResult>;
  createLocalClient(input:ClientInput,opId:string):Promise<Client>;
  updateLocalClient(input:Required<ClientInput>,expectedRevision:number,opId:string):Promise<Client>;
  readLocalClient(id:string):Promise<Client|null>;
@@ -182,7 +194,7 @@ export function readValidatedDirectoryEntry<K extends Kind>(tx:IDBTransaction,bu
  readEnvelope({businessId,records:tx.objectStore(RECORDS),operations:tx.objectStore(OPERATIONS),read},kind,id(entityId),loaded=>then(loaded?.entry??null),onIntegrityError);
 }
 
-export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=>string,isClosed:()=>boolean,guard?:TransactionGuard):LocalDirectoryStore{
+export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=>string,isClosed:()=>boolean,guard?:TransactionGuard,getGeneration:()=>number=()=>0):LocalDirectoryStore{
  function run<T>(write:boolean,work:(ctx:TxContext,finish:(value:T)=>void)=>void):Promise<T>{
   return new Promise((resolve,reject)=>{
    if(isClosed()){reject(new Error('Локальная база закрыта или обновлена.'));return;}
@@ -234,8 +246,7 @@ export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=
  function readEntry<K extends Kind>(kind:K,entityId:string):Promise<EntryByKind[K]|null>{
   return run(false,(ctx,finish)=>readEnvelope(ctx,kind,id(entityId),loaded=>finish(loaded?.entry??null)));
  }
- function list<K extends Kind>(kind:K):Promise<EntryByKind[K][]> {
-  return run(false,(ctx,finish)=>{
+ function readScope<K extends Kind>(ctx:TxContext,kind:K,finish:(entries:EntryByKind[K][])=>void){
    const key=[ctx.businessId,kind];
    ctx.read(ctx.records.index(SCOPE).getAll(key),rows=>ctx.read(ctx.operations.index(SCOPE).getAll(key),receipts=>{
     const byEntity=new Map<string,unknown[]>();
@@ -253,9 +264,70 @@ export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=
     if(byEntity.size)throw integrity();
     finish(entries);
    }));
+ }
+ function list<K extends Kind>(kind:K):Promise<EntryByKind[K][]> {
+  return run(false,(ctx,finish)=>readScope(ctx,kind,finish));
+ }
+ function readSnapshot(kind:Kind):Promise<DirectoryImportSnapshot>{
+  return run(false,(ctx,finish)=>{
+   if(kind!=='client'&&kind!=='catalog')throw new Error('Неизвестный справочник.');
+   readScope(ctx,kind,entries=>finish({businessId:ctx.businessId,kind,generation:getGeneration(),entries}));
+  });
+ }
+ function scopeMatches(kind:Kind,expected:readonly Entry[],actual:readonly Entry[]):boolean{
+  if(expected.length!==actual.length)return false;
+  const tokens=new Map(expected.map(entry=>[entry.id,fingerprint(kind,entry)]));
+  return tokens.size===expected.length&&actual.every(entry=>tokens.get(entry.id)===fingerprint(kind,entry));
+ }
+ async function appendImport(original:DirectoryAppendPlan):Promise<DirectoryAppendResult>{
+  // Copy the confirmed command before the asynchronous transaction can run.
+  const plan=structuredClone(original);
+  return run(true,(ctx,finish)=>{
+   const snapshot=plan.snapshot;
+   if(!exact(snapshot,['businessId','kind','generation','entries'])||!Array.isArray(snapshot.entries)||
+      (snapshot.kind!=='client'&&snapshot.kind!=='catalog')||snapshot.businessId!==ctx.businessId||
+      snapshot.generation!==getGeneration())throw new DirectoryImportConflictError();
+   const kind=snapshot.kind,businessId=ctx.businessId;
+   const before=snapshot.entries.map(raw=>canonical(kind,raw)),entityIds=new Set(before.map(entry=>entry.id));
+   if(entityIds.size!==before.length||before.some(entry=>entry.businessId!==businessId))throw new DirectoryImportConflictError();
+   if(!Array.isArray(plan.commands)||!plan.commands.length||plan.commands.length>1000)throw new Error('Выберите от 1 до 1000 записей.');
+   const opIds=new Set<string>();
+   const additions=plan.commands.map(command=>{
+    if(!exact(command,['kind','input','expectedRevision','opId'])||command.kind!==kind||command.expectedRevision!==null)throw new DirectoryImportConflictError();
+    const next=wantedEntry(kind,command.input as InputByKind[typeof kind],null),opId=id(command.opId);
+    if(next.businessId!==businessId||entityIds.has(next.id)||opIds.has(opId))throw new DirectoryImportConflictError();
+    entityIds.add(next.id);opIds.add(opId);
+    const key=operationKey(businessId,opId);
+    const receipt:Receipt={businessId,kind,entityId:next.id,opId,revision:0,fingerprint:fingerprint(kind,next)};
+    const envelope:Envelope={businessId,kind,entityId:next.id,operationKeys:[key],record:next};
+    return {key,receipt,envelope};
+   });
+   readScope(ctx,kind,current=>{
+    let checked=0,replayed=0;
+    function checkedOne(existing:boolean){
+     checked++;if(existing)replayed++;
+     if(checked!==additions.length)return;
+     // All receipts must be absent, or all must match the exact replay.
+     if(replayed&&replayed!==additions.length)throw new DirectoryImportConflictError();
+     const expected=replayed?[...before,...additions.map(row=>row.envelope.record)]:before;
+     if(!scopeMatches(kind,expected,current))throw new DirectoryImportConflictError();
+     if(!replayed)for(const row of additions){ctx.records.add(row.envelope);ctx.operations.add(row.receipt);}
+     finish({count:additions.length,replayed:replayed===additions.length});
+    }
+    for(const row of additions)ctx.read(ctx.operations.get([businessId,row.receipt.opId]),existing=>{
+     if(existing!==undefined){
+      if(!sameShape(existing,row.receipt))throw new DirectoryImportConflictError();
+      checkedOne(true);
+     }else ctx.read(ctx.records.index(OP_KEYS).get(row.key),allocated=>{
+      if(allocated!==undefined)throw integrity();
+      checkedOne(false);
+     });
+    });
+   });
   });
  }
  return {
+  readDirectorySnapshot:readSnapshot,appendDirectoryImport:appendImport,
   createLocalClient:(input,opId)=>mutate('client',input,opId,'create'),
   updateLocalClient:(input,revision,opId)=>mutate('client',input,opId,'edit',revision),
   readLocalClient:entityId=>readEntry('client',entityId),listLocalClients:()=>list('client'),

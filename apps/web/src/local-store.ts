@@ -222,7 +222,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
   };
   const readWorkspaceId=(raw:unknown)=>readWorkspace(raw).id;
   const orderStore=makeOrderStore(db,raw=>{const workspace=readWorkspace(raw);return {businessId:workspace.id,businessName:workspace.name};},()=>closed,guard);
-  const directoryStore=makeDirectoryStore(db,readWorkspaceId,()=>closed,guard);
+  const directoryStore=makeDirectoryStore(db,readWorkspaceId,()=>closed,guard,()=>generation);
   const fullBackup=makeFullBackupStore(db,()=>closed,()=>generation,value=>{generation=value;});
   function exportBackup():Promise<SettingsBackup>;
   function exportBackup(version:2):Promise<FullBackup>;
