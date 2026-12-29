@@ -32,7 +32,8 @@ function checkedName(value:string):string{
 function checkedMoney(value:number|null,label:string):number|null{
  return value===null?null:nonNegativeInteger(value,label);
 }
-function calculatePrice(cost:number|null,rule:PriceRule):{priceRule:PriceRule;unitPrice:number|null}{
+export function calculatePrice(cost:number|null,rule:PriceRule):{priceRule:PriceRule;unitPrice:number|null}{
+ checkedMoney(cost,'Себестоимость');
  if(!rule||typeof rule!=='object')throw new Error('Выберите способ расчёта цены.');
  switch(rule.kind){
   case 'manual':{

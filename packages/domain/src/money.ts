@@ -12,6 +12,13 @@ function checkedBigInt(n:bigint):number {
   if(n<0n||n>MAX)throw new Error('Сумма или количество превышает допустимый предел.');
   return Number(n);
 }
+/** Round an exact integer ratio to nearest integer, halves away from zero. */
+export function roundRatioHalfUp(numerator:bigint,denominator:bigint):number {
+  if(denominator<=0n)throw new Error('Основание расчёта должно быть больше нуля.');
+  const negative=numerator<0n,value=negative?-numerator:numerator;
+  const rounded=checkedBigInt((value+denominator/2n)/denominator);
+  return negative&&rounded!==0?-rounded:rounded;
+}
 export function sumIntegers(values:readonly number[]):number {
   return checkedBigInt(values.reduce((sum,n)=>sum+BigInt(nonNegativeInteger(n)),0n));
 }
@@ -33,12 +40,12 @@ export function formatMoney(kopecks:number):string {
   return (kopecks<0?'−':'')+rubles+','+(value%100n).toString().padStart(2,'0')+' ₽';
 }
 export function lineAmount(unitPrice:number,quantityMilli:number):number {
-  return checkedBigInt((BigInt(nonNegativeInteger(unitPrice,'Цена'))*BigInt(nonNegativeInteger(quantityMilli))+500n)/1000n);
+  return roundRatioHalfUp(BigInt(nonNegativeInteger(unitPrice,'Цена'))*BigInt(nonNegativeInteger(quantityMilli)),1000n);
 }
 export function priceFromMarkup(cost:number,markupBasisPoints:number):number {
   const c=BigInt(nonNegativeInteger(cost,'Себестоимость'));
   const bp=BigInt(nonNegativeInteger(markupBasisPoints,'Наценка'));
-  return checkedBigInt((c*(10000n+bp)+5000n)/10000n);
+  return roundRatioHalfUp(c*(10000n+bp),10000n);
 }
 export function priceFromProfit(cost:number,profit:number):number {return sumIntegers([cost,profit]);}
 export function massInGrams(input:string,unit:'kg'|'g'):number {
