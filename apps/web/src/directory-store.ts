@@ -14,8 +14,8 @@ type InputByKind={client:ClientInput;catalog:CatalogInput};
 type Entry=EntryByKind[Kind];
 export type DirectoryImportSnapshot={readonly businessId:string;readonly kind:Kind;readonly generation:number;readonly entries:readonly Entry[]};
 export type DirectoryAppendCommand=
- | {readonly kind:'client';readonly input:Required<ClientInput>;readonly expectedRevision:null;readonly opId:string}
- | {readonly kind:'catalog';readonly input:Required<CatalogInput>;readonly expectedRevision:null;readonly opId:string};
+ | {readonly kind:'client';readonly input:Required<ClientInput>;readonly expectedRevision:number|null;readonly opId:string}
+ | {readonly kind:'catalog';readonly input:Required<CatalogInput>;readonly expectedRevision:number|null;readonly opId:string};
 export type DirectoryAppendPlan={readonly snapshot:DirectoryImportSnapshot;readonly commands:readonly DirectoryAppendCommand[]};
 export type DirectoryAppendResult={readonly count:number;readonly replayed:boolean};
 export class DirectoryImportConflictError extends Error{
@@ -246,7 +246,7 @@ export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=
  function readEntry<K extends Kind>(kind:K,entityId:string):Promise<EntryByKind[K]|null>{
   return run(false,(ctx,finish)=>readEnvelope(ctx,kind,id(entityId),loaded=>finish(loaded?.entry??null)));
  }
- function readScope<K extends Kind>(ctx:TxContext,kind:K,finish:(entries:EntryByKind[K][])=>void){
+ function readScope<K extends Kind>(ctx:TxContext,kind:K,finish:(entries:EntryByKind[K][],envelopes:ReadonlyMap<string,Envelope>)=>void){
    const key=[ctx.businessId,kind];
    ctx.read(ctx.records.index(SCOPE).getAll(key),rows=>ctx.read(ctx.operations.index(SCOPE).getAll(key),receipts=>{
     const byEntity=new Map<string,unknown[]>();
@@ -255,14 +255,16 @@ export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=
      const entityId=id(receipt.entityId),group=byEntity.get(entityId)??[];
      group.push(receipt);byEntity.set(entityId,group);
     }
+    const envelopes=new Map<string,Envelope>();
     const entries=rows.map(raw=>{
      if(!obj(raw))throw integrity();
      const entityId=id(raw.entityId),own=byEntity.get(entityId)??[];
      byEntity.delete(entityId);
-     return validateEnvelope(kind,ctx.businessId,entityId,raw,own).entry;
+     const loaded=validateEnvelope(kind,ctx.businessId,entityId,raw,own);
+     envelopes.set(entityId,loaded.envelope);return loaded.entry;
     });
     if(byEntity.size)throw integrity();
-    finish(entries);
+    finish(entries,envelopes);
    }));
  }
  function list<K extends Kind>(kind:K):Promise<EntryByKind[K][]> {
@@ -288,33 +290,42 @@ export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=
       (snapshot.kind!=='client'&&snapshot.kind!=='catalog')||snapshot.businessId!==ctx.businessId||
       snapshot.generation!==getGeneration())throw new DirectoryImportConflictError();
    const kind=snapshot.kind,businessId=ctx.businessId;
-   const before=snapshot.entries.map(raw=>canonical(kind,raw)),entityIds=new Set(before.map(entry=>entry.id));
-   if(entityIds.size!==before.length||before.some(entry=>entry.businessId!==businessId))throw new DirectoryImportConflictError();
+   const before=snapshot.entries.map(raw=>canonical(kind,raw)),beforeById=new Map(before.map(entry=>[entry.id,entry]));
+   if(beforeById.size!==before.length||before.some(entry=>entry.businessId!==businessId))throw new DirectoryImportConflictError();
    if(!Array.isArray(plan.commands)||!plan.commands.length||plan.commands.length>1000)throw new Error('Выберите от 1 до 1000 записей.');
-   const opIds=new Set<string>();
-   const additions=plan.commands.map(command=>{
-    if(!exact(command,['kind','input','expectedRevision','opId'])||command.kind!==kind||command.expectedRevision!==null)throw new DirectoryImportConflictError();
-    const next=wantedEntry(kind,command.input as InputByKind[typeof kind],null),opId=id(command.opId);
-    if(next.businessId!==businessId||entityIds.has(next.id)||opIds.has(opId))throw new DirectoryImportConflictError();
-    entityIds.add(next.id);opIds.add(opId);
+   const opIds=new Set<string>(),targets=new Set<string>(),afterById=new Map(beforeById);
+   const changes=plan.commands.map(command=>{
+    if(!exact(command,['kind','input','expectedRevision','opId'])||command.kind!==kind||
+       (command.expectedRevision!==null&&(!Number.isSafeInteger(command.expectedRevision)||(command.expectedRevision as number)<0)))throw new DirectoryImportConflictError();
+    const expected=command.expectedRevision as number|null,next=wantedEntry(kind,command.input as InputByKind[typeof kind],expected),opId=id(command.opId);
+    const previous=beforeById.get(next.id);
+    if(next.businessId!==businessId||targets.has(next.id)||opIds.has(opId)||
+       (expected===null?previous!==undefined:!previous||previous.revision!==expected))throw new DirectoryImportConflictError();
+    targets.add(next.id);opIds.add(opId);afterById.set(next.id,next);
     const key=operationKey(businessId,opId);
-    const receipt:Receipt={businessId,kind,entityId:next.id,opId,revision:0,fingerprint:fingerprint(kind,next)};
-    const envelope:Envelope={businessId,kind,entityId:next.id,operationKeys:[key],record:next};
-    return {key,receipt,envelope};
+    const receipt:Receipt={businessId,kind,entityId:next.id,opId,revision:next.revision,fingerprint:fingerprint(kind,next)};
+    return {key,receipt,next,expected};
    });
-   readScope(ctx,kind,current=>{
+   readScope(ctx,kind,(current,envelopes)=>{
     let checked=0,replayed=0;
     function checkedOne(existing:boolean){
      checked++;if(existing)replayed++;
-     if(checked!==additions.length)return;
-     // All receipts must be absent, or all must match the exact replay.
-     if(replayed&&replayed!==additions.length)throw new DirectoryImportConflictError();
-     const expected=replayed?[...before,...additions.map(row=>row.envelope.record)]:before;
+     if(checked!==changes.length)return;
+     // All receipts must be absent, or all must match the exact replay of
+     // the complete resulting scope (including updated revisions).
+     if(replayed&&replayed!==changes.length)throw new DirectoryImportConflictError();
+     const expected=replayed?[...afterById.values()]:before;
      if(!scopeMatches(kind,expected,current))throw new DirectoryImportConflictError();
-     if(!replayed)for(const row of additions){ctx.records.add(row.envelope);ctx.operations.add(row.receipt);}
-     finish({count:additions.length,replayed:replayed===additions.length});
+     if(!replayed)for(const row of changes){
+      const previous=envelopes.get(row.next.id);
+      if(row.expected===null?previous!==undefined:!previous||previous.record.revision!==row.expected)throw new DirectoryImportConflictError();
+      const envelope:Envelope={businessId,kind,entityId:row.next.id,operationKeys:[...(previous?.operationKeys??[]),row.key],record:row.next};
+      if(row.expected===null)ctx.records.add(envelope);else ctx.records.put(envelope);
+      ctx.operations.add(row.receipt);
+     }
+     finish({count:changes.length,replayed:replayed===changes.length});
     }
-    for(const row of additions)ctx.read(ctx.operations.get([businessId,row.receipt.opId]),existing=>{
+    for(const row of changes)ctx.read(ctx.operations.get([businessId,row.receipt.opId]),existing=>{
      if(existing!==undefined){
       if(!sameShape(existing,row.receipt))throw new DirectoryImportConflictError();
       checkedOne(true);

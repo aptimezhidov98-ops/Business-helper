@@ -1,7 +1,7 @@
 import {createClient,phoneSuggestionKey} from '../../../packages/domain/src/clients.ts';
 import {createCatalogItem,type CatalogKind,type PriceRule} from '../../../packages/domain/src/catalog.ts';
 import type {Unit} from '../../../packages/domain/src/orders.ts';
-import {CATALOG_KIND_LABELS,PRICE_MODE_LABELS,formFromDirectory,toClientInput,toCatalogInput,type DirectoryEntry} from './directory-view.ts';
+import {CATALOG_KIND_LABELS,PRICE_MODE_LABELS,formFromDirectory,toClientInput,toCatalogInput,prepareDirectoryCommand,directoryFields,type DirectoryEntry} from './directory-view.ts';
 import {UNITS} from './order-view.ts';
 import type {DirectoryAppendCommand,DirectoryAppendPlan,DirectoryImportSnapshot,DirectoryKind} from './directory-store.ts';
 import type {XlsxSheetTable,XlsxIssueReason} from './directory-xlsx.ts';
@@ -121,12 +121,13 @@ function activity(raw:string,fallback:boolean|undefined):boolean{
  if(['false','0','нет','неактивна','неактивная'].includes(value))return false;
  throw new Error('Некорректная доступность позиции.');
 }
-export type ImportDecision='include'|'separate'|'skip';
-export type ImportPreviewRow={readonly number:number;readonly entry:DirectoryEntry|null;readonly command:DirectoryAppendCommand|null;readonly error:string;readonly duplicates:readonly string[]};
+export type ImportDecision='include'|'separate'|'skip'|'merge'|{readonly mergeTargetId:string};
+type MergeSource={readonly opId:string;readonly values:Readonly<Partial<Record<ImportField,string>>>};
+export type ImportPreviewRow={readonly number:number;readonly entry:DirectoryEntry|null;readonly command:DirectoryAppendCommand|null;readonly error:string;readonly duplicates:readonly string[];readonly merge:MergeSource|null};
 export type ImportPreview={readonly snapshot:DirectoryImportSnapshot;readonly rows:readonly ImportPreviewRow[]};
-function rowValues(snapshot:DirectoryImportSnapshot,config:ImportConfig,row:readonly string[]):{entry:DirectoryEntry;command:DirectoryAppendCommand}{
+function rowValues(snapshot:DirectoryImportSnapshot,config:ImportConfig,row:readonly string[],opId:string):{entry:DirectoryEntry;command:DirectoryAppendCommand}{
  const cell=(field:ImportField)=>config.mapping[field]===undefined?'':row[config.mapping[field]!];
- const id=crypto.randomUUID(),opId=crypto.randomUUID(),name=cell('name');
+ const id=crypto.randomUUID(),name=cell('name');
  if(config.kind==='client'){
   const input=toClientInput({kind:'client',id,opId,name,phone:cell('phone'),contact:cell('contact'),note:cell('note')},snapshot.businessId);
   return {entry:createClient(input),command:{kind:'client',input,opId,expectedRevision:null}};
@@ -137,7 +138,7 @@ function rowValues(snapshot:DirectoryImportSnapshot,config:ImportConfig,row:read
   cost:cell('cost'),priceMode:enumValue(cell('priceMode'),PRICE_MODE_LABELS,d.priceMode,'способ расчёта цены'),priceValue:cell('priceValue')},snapshot.businessId);
  return {entry:createCatalogItem(input),command:{kind:'catalog',input,opId,expectedRevision:null}};
 }
-function duplicateKeys(entry:DirectoryEntry):string[]{
+function duplicateKeys(entry:{name:string;phone?:string|null}):string[]{
  const keys=['name:'+fold(entry.name)];
  if('phone'in entry&&entry.phone?.trim()){
   const raw=entry.phone.trim(),exact=phoneSuggestionKey(raw)??raw;
@@ -153,13 +154,16 @@ function duplicateKeys(entry:DirectoryEntry):string[]{
  }
  return keys;
 }
+function rowSuggestion(row:ImportPreviewRow){
+ return row.entry??(row.merge?.values.name?{name:row.merge.values.name,phone:row.merge.values.phone}:null);
+}
 function duplicateIndex(snapshot:DirectoryImportSnapshot,rows:readonly ImportPreviewRow[]){
  const index=new Map<string,{key:string;label:string}[]>();
- function add(entry:DirectoryEntry,key:string,label:string){
+ function add(entry:{name:string;phone?:string|null},key:string,label:string){
   for(const candidate of duplicateKeys(entry)){const list=index.get(candidate)??[];list.push({key,label});index.set(candidate,list);}
  }
  for(const entry of snapshot.entries)add(entry,'existing:'+entry.id,'В справочнике: '+entry.name);
- for(const row of rows)if(row.entry)add(row.entry,'row:'+row.number,'Строка '+row.number+': '+row.entry.name);
+ for(const row of rows){const entry=rowSuggestion(row);if(entry)add(entry,'row:'+row.number,'Строка '+row.number+': '+entry.name);}
  return index;
 }
 export type DirectoryImportTable=readonly (readonly string[])[]|XlsxSheetTable;
@@ -197,19 +201,23 @@ export function previewDirectoryImport(snapshot:DirectoryImportSnapshot,source:D
  if(config.mapping.name===undefined)throw new Error('Сопоставьте обязательное поле имени или названия.');
  if(!width||width>MAX_COLUMNS||table.length-offset<1||table.length-offset>MAX_ROWS||Object.values(config.mapping).some(column=>column>=width))throw new Error('Проверьте строки и сопоставление столбцов.');
  const rows:ImportPreviewRow[]=table.slice(offset).map((row,i)=>{
-  const number=i+offset+1;
+  const number=i+offset+1;let merge:MergeSource|null=null;
   try{
    if(row.length!==width||row.some(cell=>typeof cell!=='string'))throw new Error('Число столбцов не совпадает. Исключите строку или исправьте файл.');
    validateRow?.(number,row);
-   const {entry,command}=rowValues(snapshot,config,row);
-   return {number,entry,command,error:'',duplicates:[]};
-  }catch(error){return {number,entry:null,command:null,error:error instanceof Error?error.message:'Некорректная строка.',duplicates:[]};}
+   const values:Partial<Record<ImportField,string>>={};
+   for(const [field,column] of Object.entries(config.mapping) as [ImportField,number][])if(row[column].trim())values[field]=row[column];
+   if(!values.name)throw new Error('Введите имя или название.');
+   const opId=crypto.randomUUID();merge={opId,values};
+   const {entry,command}=rowValues(snapshot,config,row,opId);
+   return {number,entry,command,error:'',duplicates:[],merge};
+  }catch(error){return {number,entry:null,command:null,error:error instanceof Error?error.message:'Некорректная строка.',duplicates:[],merge};}
  });
  const index=duplicateIndex(snapshot,rows);
  return {snapshot,rows:rows.map(row=>{
-  if(!row.entry)return row;
+  const entry=rowSuggestion(row);if(!entry)return row;
   const matches=new Map<string,string>();
-  for(const key of duplicateKeys(row.entry)){
+  for(const key of duplicateKeys(entry)){
    for(const match of index.get(key)??[]){
     if(match.key==='row:'+row.number)continue;
     matches.set(match.key,match.label);if(matches.size>=5)break;
@@ -219,15 +227,87 @@ export function previewDirectoryImport(snapshot:DirectoryImportSnapshot,source:D
   return {...row,duplicates:[...matches.values()]};
  })};
 }
-export function createAppendPlan(preview:ImportPreview,decisions:Readonly<Record<number,ImportDecision>>):DirectoryAppendPlan{
- const commands:DirectoryAppendCommand[]=[];
- for(const row of preview.rows){
-  const decision=decisions[row.number]??(row.error||row.duplicates.length?null:'include');
-  if(decision==='skip')continue;
-  if(!row.command||row.error||(row.duplicates.length?decision!=='separate':decision!=='include'&&decision!=='separate'))throw new Error('Выберите действие для каждой ошибочной или совпадающей строки.');
-  commands.push(row.command);
+export type MergeChange={readonly label:string;readonly before:string;readonly after:string};
+export type DirectoryMergeProposal={readonly before:DirectoryEntry;readonly after:DirectoryEntry;readonly command:DirectoryAppendCommand;readonly changes:readonly MergeChange[]};
+function mergeChanges(before:DirectoryEntry,after:DirectoryEntry):MergeChange[]{
+ const changes:MergeChange[]=[];
+ if('phone'in before&&'phone'in after){
+  for(const [key,label] of [['name','Имя'],['phone','Телефон'],['contact','Другой контакт'],['note','Заметка']] as const){
+   if(before[key]!==after[key])changes.push({label,before:before[key]===null?'(пусто)':JSON.stringify(before[key]),after:after[key]===null?'(пусто)':JSON.stringify(after[key])});
+  }
+ }else if('priceRule'in before&&'priceRule'in after){
+  const old=directoryFields(before),next=directoryFields(after);
+  for(const [i,key] of (['name','kind','unit','active','unitCost','priceRule','unitPrice'] as const).entries()){
+   if(JSON.stringify(before[key])!==JSON.stringify(after[key]))changes.push({label:old[i].label,before:old[i].value,after:next[i].value});
+  }
+ }else throw new Error('Не совпадает вид справочника.');
+ return changes;
+}
+/** Build the exact versioned update from the explicitly chosen snapshot target.
+ * Defaults are only for new cards; missing/blank mapped fields keep the target. */
+export function prepareDirectoryMerge(preview:ImportPreview,number:number,targetId:string):DirectoryMergeProposal{
+ const row=preview.rows.find(row=>row.number===number);
+ if(!row?.merge)throw new Error(row?.error||'Обновление этой строки недоступно.');
+ const matches=preview.snapshot.entries.filter(entry=>entry.id===targetId&&entry.businessId===preview.snapshot.businessId&&('phone'in entry?'client':'catalog')===preview.snapshot.kind);
+ if(matches.length!==1)throw new Error('Явно выберите одну существующую запись этого справочника.');
+ const before=matches[0],values=row.merge.values,form=formFromDirectory(before,row.merge.opId);
+ form.name=values.name??form.name;
+ if(form.kind==='client'){
+  for(const key of ['phone','contact','note'] as const)if(values[key]!==undefined)form[key]=values[key];
+ }else{
+  if(values.itemKind!==undefined)form.itemKind=enumValue(values.itemKind,CATALOG_KIND_LABELS,undefined,'вид позиции');
+  if(values.unit!==undefined)form.unit=enumValue(values.unit,UNITS,undefined,'единицу измерения');
+  if(values.active!==undefined)form.active=activity(values.active,undefined);
+  if(values.cost!==undefined)form.cost=values.cost;
+  if(values.priceMode!==undefined){
+   const mode=enumValue(values.priceMode,PRICE_MODE_LABELS,undefined,'способ расчёта цены');
+   if(mode!==form.priceMode&&values.priceValue===undefined)throw new Error('При изменении способа расчёта укажите значение цены, наценки или прибыли.');
+   form.priceMode=mode;
+  }
+  if(values.priceValue!==undefined)form.priceValue=values.priceValue;
  }
- if(!commands.length)throw new Error('Выберите хотя бы одну строку для добавления.');
+ const command=prepareDirectoryCommand({form,original:before},preview.snapshot.businessId);
+ const after={...(command.kind==='client'?createClient(command.input):createCatalogItem(command.input)),revision:before.revision+1};
+ const changes=mergeChanges(before,after);
+ if(!changes.length)throw new Error('Нет изменений. Пропустите строку.');
+ return {before,after,command,changes};
+}
+export type ResolvedImportRow={readonly number:number;command:DirectoryAppendCommand|null;merge:DirectoryMergeProposal|null;error:string};
+/** One decision evaluation serves both the visible preview and final plan. */
+export function resolveImportSelection(preview:ImportPreview,decisions:Readonly<Record<number,ImportDecision>>):ResolvedImportRow[]{
+ const targets=new Map<string,ResolvedImportRow>(),resolved:ResolvedImportRow[]=[];
+ for(const row of preview.rows){
+  const choice=decisions[row.number]??(row.error||row.duplicates.length?null:'include');
+  const result:ResolvedImportRow={number:row.number,command:null,merge:null,error:''};
+  resolved.push(result);
+  if(choice==='skip')continue;
+  if(object(choice)&&Object.keys(choice).length===1&&typeof choice.mergeTargetId==='string'){
+   try{
+    const proposal=prepareDirectoryMerge(preview,row.number,choice.mergeTargetId);
+    const prior=targets.get(proposal.before.id);
+    // Keep the comparison visible but prevent either row from being committed.
+    result.merge=proposal;result.command=proposal.command;
+    const selected=result;
+    if(prior){
+     prior.command=null;selected.command=null;
+     prior.error=selected.error='Одна существующая запись выбрана в нескольких строках. Измените выбор.';
+    }else targets.set(proposal.before.id,selected);
+   }catch(error){result.error=error instanceof Error?error.message:'Не удалось проверить обновление.';}
+   continue;
+  }
+  if(choice==='merge'){result.error='Явно выберите существующую запись.';continue;}
+  if(!row.command||row.error||(row.duplicates.length?choice!=='separate':choice!=='include'&&choice!=='separate')){
+   result.error='Выберите действие для каждой ошибочной или совпадающей строки.';continue;
+  }
+  result.command=row.command;
+ }
+ return resolved;
+}
+export function createAppendPlan(preview:ImportPreview,decisions:Readonly<Record<number,ImportDecision>>):DirectoryAppendPlan{
+ const resolved=resolveImportSelection(preview,decisions),problem=resolved.find(row=>row.error);
+ if(problem)throw new Error(problem.error);
+ const commands=resolved.flatMap(row=>row.command?[row.command]:[]);
+ if(!commands.length)throw new Error('Выберите хотя бы одну строку для добавления или обновления.');
  return {snapshot:preview.snapshot,commands};
 }
 // Quoting alone does not neutralize spreadsheet formulas or leading zeroes.
