@@ -1,6 +1,6 @@
 # Business Helper
 
-Local foundation (A1) and working local orders/directories (A2), not a public release. Russian-language PWA with no required online account.
+Local foundation (A1), working local orders/directories, stock and order-based finance (A2), not a public release. Russian-language PWA with no required online account.
 
 - Node.js 24+
 - `npm ci --ignore-scripts`
@@ -8,7 +8,7 @@ Local foundation (A1) and working local orders/directories (A2), not a public re
 - `npm run build`: type checking and static production bundle.
 - Browser scenario: serve `apps/web/dist` over localhost; run `npm run test:browser` with `APP_URL` set to the local address and a compatible Playwright Chromium installed (or `CHROMIUM` pointing to an available executable).
 
-Native-device acceptance is performed by version. The local order journal records money already received or refunded; it does not initiate payments. Server, external integrations, stock, and wider finance features remain separate stages. No online account or external service is required for the local foundation.
+Native-device acceptance is performed by version. The local order journal records money already received or refunded; it does not initiate payments. Server, external integrations and wider finance features remain separate stages. No online account or external service is required for the local foundation.
 
 ## Локальная резервная копия (A2.6a)
 
@@ -234,3 +234,24 @@ IndexedDB 5 добавляет одну таблицу журналов скла
 Неподтверждённое сохранение проверяется или повторяется с прежним ID.
 Рецепты, комплекты, партии, несколько складов и синхронизация остаются
 отдельными этапами.
+
+## Финансы по заказам (A2)
+
+Раздел **Финансы** читает проверенные сохранённые заказы текущего бизнеса,
+не создавая финансовых проводок. В расчёте за всё время участвуют только
+подтверждённые заказы (черновики исключены). Записанные полученные деньги,
+денежные возвраты и их разность показаны отдельно от задолженности и суммы,
+которую ещё требуется вернуть. Стоимость выполненных количеств и их
+расчётная себестоимость используют исторические значения в заказах, а не
+текущие цены справочника. Если сумма неизвестна, полный итог неизвестен;
+известный подытог включает только заказы с известным значением. Для расчётной
+маржи нужны обе суммы в одном заказе. Это не чистая прибыль бизнеса: расходы,
+налоги, складские списания и физические возвраты не являются проводками этого
+отчёта; даты денежных операций и баланс счёта здесь не моделируются.
+
+Явная кнопка **Скачать CSV** повторно читает актуальные подтверждённые заказы.
+Файл содержит строки заказов, не контакты и заметки, защитное экранирование
+текстовых идентификаторов и названий, точные десятичные суммы в рублях
+(отрицательная маржа допустима, пустое поле — неизвестное значение). Это
+отчёт, а не резервная копия. При сбое чтения, смене бизнеса или устаревшем
+соединении после восстановления отчёт и экспорт не подтверждаются.

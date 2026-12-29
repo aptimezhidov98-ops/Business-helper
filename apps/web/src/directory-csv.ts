@@ -330,7 +330,7 @@ export function createAppendPlan(preview:ImportPreview,decisions:Readonly<Record
  return {snapshot:preview.snapshot,commands};
 }
 // Quoting alone does not neutralize spreadsheet formulas or leading zeroes.
-function safeCell(raw:string,phone=false):string{
+export function safeCell(raw:string,phone=false):string{
  const dangerous=/^[\s\u0000-\u001f]*[=+\-@＝＋－＠]/u.test(raw)||/^[\t\r\n]/u.test(raw);
  const value=raw&&(dangerous||phone)?"'"+raw:raw;
  return '"'+value.replace(/"/g,'""')+'"';

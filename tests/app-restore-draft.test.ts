@@ -18,7 +18,7 @@ async function loadApp(){
  if(App)return;
  const modules=registerHooks({
  resolve(specifier,context,next){
-  if(context.parentURL===appURL.href&&['react','./local-store.ts','./OrdersPanel.tsx','./DirectoryPanel.tsx','./StockPanel.tsx'].includes(specifier))return {url:import.meta.url,shortCircuit:true};
+  if(context.parentURL===appURL.href&&['react','./local-store.ts','./OrdersPanel.tsx','./DirectoryPanel.tsx','./StockPanel.tsx','./FinancePanel.tsx'].includes(specifier))return {url:import.meta.url,shortCircuit:true};
   return next(specifier,context);
  },
  load(url,context,next){return url===appURL.href?{format:'module',source:code,shortCircuit:true}:next(url,context);},
@@ -27,7 +27,7 @@ try{({App}=await import('../apps/web/src/App.tsx'));}finally{modules.deregister(
 }
 export {DraftConflictError};
 export const ORDER_CHANNEL='qa-orders';
-export const OrdersPanel=()=>null,DirectoryPanel=()=>null,StockPanel=()=>null; // Welcome screen never mounts these.
+export const OrdersPanel=()=>null,DirectoryPanel=()=>null,StockPanel=()=>null,FinancePanel=()=>null; // Welcome screen never mounts these.
 let store:LocalStore;
 export const openLocalStore=async()=>store;
 type Slot={value?:unknown;deps?:readonly unknown[];cleanup?:()=>void};
