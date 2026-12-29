@@ -13,7 +13,7 @@ const {readFile}=require('node:fs/promises');
   async function directory(name){
    await page.getByRole('button',{name:'Ещё',exact:true}).click();
    await page.getByRole('navigation',{name:'Все разделы'}).getByRole('button',{name,exact:true}).click();
-   await page.getByRole('button',{name:'Импорт и экспорт CSV',exact:true}).click();
+   await page.getByRole('button',{name:'Импорт и экспорт таблиц (CSV / XLSX)',exact:true}).click();
   }
   async function choose(text){await page.getByLabel('Табличный файл').setInputFiles({name:'fixture.csv',mimeType:'text/csv',buffer:Buffer.from(text)});}
   async function download(button){

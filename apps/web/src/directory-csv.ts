@@ -4,6 +4,7 @@ import type {Unit} from '../../../packages/domain/src/orders.ts';
 import {CATALOG_KIND_LABELS,PRICE_MODE_LABELS,formFromDirectory,toClientInput,toCatalogInput,type DirectoryEntry} from './directory-view.ts';
 import {UNITS} from './order-view.ts';
 import type {DirectoryAppendCommand,DirectoryAppendPlan,DirectoryImportSnapshot,DirectoryKind} from './directory-store.ts';
+import type {XlsxSheetTable,XlsxIssueReason} from './directory-xlsx.ts';
 
 export const CSV_MAX_BYTES=2*1024*1024;
 const MAX_ROWS=1000,MAX_COLUMNS=80,MAX_TEMPLATE_BYTES=8192;
@@ -161,14 +162,45 @@ function duplicateIndex(snapshot:DirectoryImportSnapshot,rows:readonly ImportPre
  for(const row of rows)if(row.entry)add(row.entry,'row:'+row.number,'Строка '+row.number+': '+row.entry.name);
  return index;
 }
-export function previewDirectoryImport(snapshot:DirectoryImportSnapshot,table:readonly (readonly string[])[],rawConfig:ImportConfig):ImportPreview{
- const config=checkConfig(rawConfig,snapshot.kind),offset=config.hasHeader?1:0,width=table[0]?.length??0;
+export type DirectoryImportTable=readonly (readonly string[])[]|XlsxSheetTable;
+function isXlsxTable(table:DirectoryImportTable):table is XlsxSheetTable{return !Array.isArray(table);}
+export function tableRows(table:DirectoryImportTable):readonly (readonly string[])[]{return isXlsxTable(table)?table.rows:table;}
+export function mappingFitsTable(config:ImportConfig,table:DirectoryImportTable):boolean{
+ const width=tableRows(table)[0]?.length??0;
+ return width>0&&Object.values(config.mapping).every(column=>Number.isSafeInteger(column)&&column>=0&&column<width);
+}
+const XLSX_ISSUES:Record<XlsxIssueReason,string>={
+ formula:'формула, включая сохранённый результат',error:'ошибка Excel',number_format:'неоднозначный формат числа',
+ ambiguous_number:'неоднозначное число',unsupported_cell:'неподдерживаемая ячейка',
+};
+function xlsxRowValidator(table:XlsxSheetTable,config:ImportConfig){
+ const issues=new Map(table.issues.map(issue=>[issue.row+':'+issue.column,issue]));
+ const mapped=Object.entries(config.mapping) as [ImportField,number][];
+ return (number:number,row:readonly string[])=>{
+  const kinds=table.kinds[number-1];if(!kinds||kinds.length!==row.length)throw new Error('Не удалось проверить типы ячеек XLSX.');
+  for(const [field,column] of mapped){
+   const kind=kinds[column],issue=issues.get(number+':'+(column+1));
+   const location=issue?.address??xlsxColumn(column+1)+number;
+   const prefix='XLSX '+location+' ('+FIELD_LABELS[field]+'): ';
+   if(issue||kind==='issue')throw new Error(prefix+(issue?XLSX_ISSUES[issue.reason]:'неподтверждённое значение')+'. Исправьте или пропустите строку.');
+   if(kind==='boolean'&&field!=='active')throw new Error(prefix+'логическое значение допустимо только для активности.');
+   if(!['blank','text','number','zero-padded','boolean'].includes(kind)||(kind==='blank'&&row[column]!==''))throw new Error(prefix+'неподтверждённый тип ячейки.');
+  }
+ };
+}
+function xlsxColumn(column:number):string{
+ let label='';while(column){column--;label=String.fromCharCode(65+column%26)+label;column=Math.floor(column/26);}return label;
+}
+export function previewDirectoryImport(snapshot:DirectoryImportSnapshot,source:DirectoryImportTable,rawConfig:ImportConfig):ImportPreview{
+ const table=tableRows(source),config=checkConfig(rawConfig,snapshot.kind),offset=config.hasHeader?1:0,width=table[0]?.length??0;
+ const validateRow=isXlsxTable(source)?xlsxRowValidator(source,config):undefined;
  if(config.mapping.name===undefined)throw new Error('Сопоставьте обязательное поле имени или названия.');
  if(!width||width>MAX_COLUMNS||table.length-offset<1||table.length-offset>MAX_ROWS||Object.values(config.mapping).some(column=>column>=width))throw new Error('Проверьте строки и сопоставление столбцов.');
  const rows:ImportPreviewRow[]=table.slice(offset).map((row,i)=>{
   const number=i+offset+1;
   try{
    if(row.length!==width||row.some(cell=>typeof cell!=='string'))throw new Error('Число столбцов не совпадает. Исключите строку или исправьте файл.');
+   validateRow?.(number,row);
    const {entry,command}=rowValues(snapshot,config,row);
    return {number,entry,command,error:'',duplicates:[]};
   }catch(error){return {number,entry:null,command:null,error:error instanceof Error?error.message:'Некорректная строка.',duplicates:[]};}
