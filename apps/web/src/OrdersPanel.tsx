@@ -1,5 +1,6 @@
 import { useEffect,useLayoutEffect,useRef,useState,type FormEvent } from 'react';
 import { applyOrderCommand,createOrder,orderActionFingerprint,orderSummary,type Order,type OrderAction,type OrderCommand,type Unit } from '../../../packages/domain/src/orders.ts';
+import type {CostingSnapshot} from '../../../packages/domain/src/costing.ts';
 import { formatMoney,parseMoney,parseQuantity } from '../../../packages/domain/src/money.ts';
 import { captureOrderIntent,commandFromIntent,createOrderPreview,displayAmount,filterOrders,formFromOrder,formatQuantity,makeEditConflict,resolveOrderEdit,makeLineForm,makeOrderForm,orderBoard,ORDER_STATUSES,STATUS_LABEL,selectOrderClient,clearOrderClient,selectCatalogLine,detachCatalogLine,orderEditAction,captureOrderCreation,affectedCatalogLineIds,type OrderCreationAttempt,ORDER_CHANNEL,UNITS,type LineForm,type OrderFilter,type OrderForm,type OrderIntent,type OrderEditConflict } from './order-view.ts';
 import type { LocalStore } from './local-store.ts';
@@ -19,10 +20,21 @@ const errorText=(e:unknown)=>e instanceof Error?e.message:'Не удалось �
 const unitEntries=Object.entries(UNITS) as [Unit,string][];
 
 const clientCaption=(value:Pick<OrderForm,'clientId'|'clientSnapshot'>)=>value.clientSnapshot?`${value.clientSnapshot.name} · данные на момент выбора (версия ${value.clientSnapshot.clientRevision})`:value.clientId?`Имя не сохранено (старая ссылка ${value.clientId})`:'Не указан';
+function costingAmount(amount:number|null){return amount===null?'Неизвестно':formatMoney(amount);}
+function savedCostingDetails(snapshot:CostingSnapshot){return <div className="notice"><p>Выход партии: {formatQuantity(snapshot.output.quantityMilli)} {UNITS[snapshot.output.unit]}.</p><p>Себестоимость единицы расчёта: {costingAmount(snapshot.result.unitCost)} · Цена единицы расчёта: {costingAmount(snapshot.result.unitPrice)}.</p><p>Накладные затраты: {costingAmount(snapshot.result.overheadCost)}.</p>{snapshot.lines.map(row=><p key={row.id}><strong>{row.label}</strong> · {formatQuantity(row.consumed.quantityMilli)} {UNITS[row.consumed.unit]} · Затраты: {costingAmount(row.cost)}</p>)}<p className="muted">Это сохранённый состав партии при выборе карточки, не расход по заказу. Цена и себестоимость самого заказа остаются сохранёнными отдельно.</p></div>;}
 function catalogCaption(line:Pick<LineForm,'catalogSnapshot'>){const s=line.catalogSnapshot;return s?`${s.name} · данные на момент выбора (версия ${s.catalogVersion}) · Цена в каталоге при выборе: ${s.unitPrice===null?'Уточняется':formatMoney(s.unitPrice)} · Себестоимость в каталоге при выборе: ${s.unitCost===null?'Неизвестна':formatMoney(s.unitCost)}`:'';}
 
 export function OrdersPanel({store,businessId,businessName,demo,demoEntries,parentBusy,isParentBusy,onChanged,onWorkspaceChanged,onInteractionState}:{store:LocalStore|null;businessId:string;businessName:string;demo:boolean;demoEntries:readonly DirectoryEntry[];parentBusy:boolean;isParentBusy:()=>boolean;onChanged:()=>void;onWorkspaceChanged:()=>void;onInteractionState:(dirty:boolean,busy:boolean)=>void}){
- const [orders,setOrders]=useState<Order[]>([]);
+ // Use a new identity on every context transition, even A → B → A.
+ // Matching business/order IDs and revisions alone do not prove which store
+ // supplied the order list or its asynchronously read detail snapshot.
+ const scopeRef=useRef({store,businessId,demo});
+ if(scopeRef.current.store!==store||scopeRef.current.businessId!==businessId||scopeRef.current.demo!==demo)scopeRef.current={store,businessId,demo};
+ const scope=scopeRef.current,activeScope=useRef(scope);
+ const [orderList,setOrderList]=useState<{scope:typeof scope;orders:Order[]}|null>(demo?{scope,orders:[]}:null);
+ const listCurrent=orderList?.scope===scope,orders=listCurrent?orderList.orders:[];
+ const scopeCurrent=()=>scopeRef.current===scope;
+
  const [loading,setLoading]=useState(!demo);
  const [loadError,setLoadError]=useState('');
  const [error,setError]=useState('');
@@ -34,6 +46,8 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
  const [editing,setEditing]=useState<Editing|null>(null);
  const [actionForm,setActionForm]=useState<ActionForm|null>(null);
  const [returnForm,setReturnForm]=useState<{intent:PhysicalReturnIntent;value:string}|null>(null),[failedReturn,setFailedReturn]=useState<StockReturnCommand|null>(null);
+ const [expandedCosting,setExpandedCosting]=useState<string|null>(null);
+ const snapshotStore=useRef<LocalStore|null>(null);
  const returnPending=useRef<StockReturnCommand|null>(null),stockRef=useRef<OrderStockSnapshot|null>(null),stockSeq=useRef(0);
  const [stockSnapshot,setStockSnapshot]=useState<OrderStockSnapshot|null>(null),[stockLoading,setStockLoading]=useState(false),[stockError,setStockError]=useState(''),[stockEpoch,setStockEpoch]=useState(0);
  const [failedCommand,setFailedCommand]=useState<OrderCommand|null>(null);
@@ -49,22 +63,28 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
  useEffect(()=>{if(actionForm||returnForm){const section=actionRef.current;section?.scrollIntoView({block:'start'});(section?.querySelector('input')??section?.querySelector('h2'))?.focus();}},[actionForm?.kind,actionForm?.lineId,returnForm?.intent.command.lineId]);
 
  function upsert(order:Order){
-  setOrders(current=>current.some(o=>o.id===order.id)?current.map(o=>o.id===order.id&&o.revision<=order.revision?order:o):[...current,order]);
+  if(!scopeCurrent()||order.businessId!==businessId)return;
+  setOrderList(current=>current?.scope===scope?{scope,orders:current.orders.some(o=>o.id===order.id)?current.orders.map(o=>o.id===order.id&&o.revision<=order.revision?order:o):[...current.orders,order]}:current);
  }
- function invalidateStock(){stockSeq.current++;stockRef.current=null;setStockSnapshot(null);}
+ function invalidateStock(){stockSeq.current++;stockRef.current=null;snapshotStore.current=null;setStockSnapshot(null);}
  async function refresh(){
-  if(demo)return;
+  if(!scopeCurrent()||demo)return;
   if(!store){setLoadError('Локальное хранилище недоступно.');setLoading(false);return;}
   if(busyRef.current){pendingRefresh.current=true;return;}
   const seq=++loadSeq.current;invalidateStock();
-  pendingRefresh.current=false;
+  pendingRefresh.current=false;if(!listCurrent)setLoading(true);
   try{
    const next=await store.listLocalOrders();
-   if(seq===loadSeq.current){setOrders(next);setLoadError('');setStockEpoch(n=>n+1);}
-  }catch(e){if(seq===loadSeq.current){setLoadError(errorText(e));setStockLoading(false);setStockError('Актуальные остатки не подтверждены.');}}
-  finally{if(seq===loadSeq.current)setLoading(false);}
+   if(next.some(o=>o.businessId!==businessId))throw new Error('Заказы относятся к другому бизнесу.');
+   if(scopeCurrent()&&seq===loadSeq.current){setOrderList({scope,orders:next});setLoadError('');setStockEpoch(n=>n+1);}
+  }catch(e){if(scopeCurrent()&&seq===loadSeq.current){setLoadError(errorText(e));setStockLoading(false);setStockError('Актуальные остатки не подтверждены.');}}
+  finally{if(scopeCurrent()&&seq===loadSeq.current)setLoading(false);}
  }
  useEffect(()=>{
+  if(activeScope.current!==scope){
+   activeScope.current=scope;invalidateStock();busyRef.current=false;pendingRefresh.current=false;returnPending.current=null;
+   setOrderList(demo?{scope,orders:[]}:null);setSelectedId(null);setEditing(null);setActionForm(null);setReturnForm(null);setFailedReturn(null);setFailedCommand(null);setFailedCreate(null);setSourceConflict(null);setSourceConflictLines([]);setEditConflict(null);setExpandedCosting(null);setBusy(false);setError('');setSuccess('');setLoadError('');setLoading(!demo);
+  }
   if(demo){setLoading(false);return;}
   if('BroadcastChannel'in window){
    const bc=new BroadcastChannel(ORDER_CHANNEL);channel.current=bc;
@@ -73,14 +93,14 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   void refresh();
   const focus=()=>void refresh();window.addEventListener('focus',focus);
   return ()=>{loadSeq.current++;channel.current?.close();channel.current=null;window.removeEventListener('focus',focus);};
- },[store,businessId,demo]);
+ },[scope]);
  async function refreshSources(){
-  if(demo)return;
+  if(!scopeCurrent()||demo)return;
   const seq=++choiceSeq.current;
   setChoices(prev=>({...prev,loading:true}));
   if(!store){setChoices({clients:null,catalog:null,clientError:'Справочник клиентов недоступен.',catalogError:'Каталог недоступен.',loading:false});return;}
   const [clients,catalog]=await Promise.allSettled([store.listLocalClients(),store.listLocalCatalogItems()]);
-  if(seq!==choiceSeq.current)return;
+  if(!scopeCurrent()||seq!==choiceSeq.current)return;
   setChoices({clients:clients.status==='fulfilled'?clients.value:null,catalog:catalog.status==='fulfilled'?catalog.value:null,
    clientError:clients.status==='rejected'?errorText(clients.reason):'',catalogError:catalog.status==='rejected'?errorText(catalog.reason):'',loading:false});
  }
@@ -101,11 +121,12 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   if(!demo){try{channel.current?.postMessage({businessId,stockChanged});}catch{}onChanged();}
  }
  function begin(){
-  if(isParentBusy()||busyRef.current)return false;
+  if(!scopeCurrent()||!listCurrent||isParentBusy()||busyRef.current)return false;
   busyRef.current=true;onInteractionState(true,true);setBusy(true);setError('');setSuccess('');loadSeq.current++;invalidateStock();
   return true;
  }
  function end(){
+  if(!scopeCurrent())return;
   busyRef.current=false;setBusy(false);
   if(pendingRefresh.current)void refresh();else setStockEpoch(n=>n+1);
  }
@@ -125,8 +146,9 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
     if(!store)throw new Error('Локальные данные недоступны.');
     next=await store.applyLocalOrder(command);
    }
+   if(!scopeCurrent())return false;
    upsert(next);setSourceConflict(null);setSourceConflictLines([]);setFailedCommand(null);setActionForm(null);if(command.action.type==='replace_draft'||command.action.type==='set_details'){setEditing(null);setEditConflict(null);}setSuccess('Изменение сохранено'+(demo?' в демо.':' на устройстве.'));notify(['confirm','fulfill_line','cancel_line','cancel_all'].includes(command.action.type));return true;
-  }catch(e){if(e instanceof OrderSourceConflictError)reportSourceConflict(e);else{setError(errorText(e));if(!demo)setFailedCommand(command);}pendingRefresh.current=true;return false;}
+  }catch(e){if(!scopeCurrent())return false;if(e instanceof OrderSourceConflictError)reportSourceConflict(e);else{setError(errorText(e));if(!demo)setFailedCommand(command);}pendingRefresh.current=true;return false;}
   finally{end();}
  }
  function commandFor(o:Order,action:OrderAction,opId:string=crypto.randomUUID()):OrderCommand{
@@ -137,10 +159,11 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   if(!begin())return;
   try{
    const actual=await store.readLocalOrder(failedCommand.orderId);
+   if(!scopeCurrent())return;
    if(!actual)throw new Error('Заказ не найден.');
    upsert(actual);
    if(['confirm','fulfill_line','cancel_line','cancel_all'].includes(failedCommand.action.type)){
-    const stock=await store.readLocalOrderStockSnapshot(actual.id);if(!stock||stock.orderRevision!==actual.revision)throw new Error('Складские движения и актуальная версия заказа не подтверждены.');
+    const stock=await store.readLocalOrderStockSnapshot(actual.id);if(!scopeCurrent())return;if(!stock||stock.orderRevision!==actual.revision)throw new Error('Складские движения и актуальная версия заказа не подтверждены.');
    }
    const op=actual.operations.find(x=>x.id===failedCommand.opId);
    if(op&&op.fingerprint!==orderActionFingerprint(failedCommand.action))throw new Error('Найдена другая операция с тем же идентификатором.');
@@ -156,10 +179,10 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
     setActionForm(prev=>prev?{...prev,intent:captureOrderIntent(actual)}:prev);
    }
    setFailedCommand(null);
-  }catch(e){setError(errorText(e));}
+  }catch(e){if(scopeCurrent())setError(errorText(e));}
   finally{end();}
  }
- function formEditable(){return !isParentBusy()&&!busyRef.current&&!returnPending.current&&!failedCommand&&!failedCreate;}
+ function formEditable(){return scopeCurrent()&&listCurrent&&!isParentBusy()&&!busyRef.current&&!returnPending.current&&!failedCommand&&!failedCreate;}
  function startEditing(edit:Editing){
   if(!formEditable()||returnForm)return;
   setEditing(edit);setSourceConflict(null);setSourceConflictLines([]);setSourceSearch('');setCatalogSearch({});setError('');setSuccess('');
@@ -212,8 +235,9 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   try{
    if(!demo&&!store)throw new Error('Локальные данные недоступны.');
    const next=demo?createOrder(attempt.input):await store!.createLocalOrder(attempt.input,attempt.opId);
+   if(!scopeCurrent())return;
    upsert(next);setFailedCreate(null);setSourceConflict(null);setSourceConflictLines([]);setEditing(null);setSelectedId(next.id);setSuccess(demo?'Черновик создан в демо.':'Черновик сохранён на устройстве.');notify();
-  }catch(e){if(e instanceof OrderSourceConflictError)reportSourceConflict(e);else{setError(errorText(e));if(!demo)setFailedCreate(attempt);}pendingRefresh.current=true;}
+  }catch(e){if(!scopeCurrent())return;if(e instanceof OrderSourceConflictError)reportSourceConflict(e);else{setError(errorText(e));if(!demo)setFailedCreate(attempt);}pendingRefresh.current=true;}
   finally{end();}
  }
  async function saveForm(event:FormEvent){
@@ -223,30 +247,32 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
    if(existing){
     const command=commandFor(existing,orderEditAction(form,businessId,detailsOnly),form.opId);
     applyOrderCommand(existing,command); // Validate before persistence.
-    if(await runCommand(command))setEditing(null);
+    if(await runCommand(command)&&scopeCurrent())setEditing(null);
    }else await executeCreate(captureOrderCreation(form,businessId));
   }catch(e){setError(errorText(e));}
  }
  const selected=orders.find(o=>o.id===selectedId)??null;
  useEffect(()=>{
   invalidateStock();setStockError('');
-  if(!selected||editingSources||demo||!store){setStockLoading(false);return;}
+  if(!listCurrent||!selected||editingSources||demo||!store){setStockLoading(false);return;}
   const id=selected.id,revision=selected.revision;
   async function loadStock(){
+   if(!scopeCurrent())return;
    if(busyRef.current){pendingRefresh.current=true;return;}
    invalidateStock();const seq=stockSeq.current;setStockLoading(true);setStockError('');
    try{
-    const data=await store!.readLocalOrderStockSnapshot(id);if(seq!==stockSeq.current)return;
+    const data=await store!.readLocalOrderStockSnapshot(id);if(!scopeCurrent()||seq!==stockSeq.current)return;
     if(!data||data.businessId!==businessId||data.orderId!==id||data.orderRevision!==revision)throw new Error('Заказ изменился. Обновите заказ и склад.');
-    stockRef.current=data;setStockSnapshot(data);
-   }catch(e){if(seq===stockSeq.current)setStockError(errorText(e));}
-   finally{if(seq===stockSeq.current)setStockLoading(false);}
+    stockRef.current=data;snapshotStore.current=store;setStockSnapshot(data);
+   }catch(e){if(scopeCurrent()&&seq===stockSeq.current)setStockError(errorText(e));}
+   finally{if(scopeCurrent()&&seq===stockSeq.current)setStockLoading(false);}
   }
   const bc=!selected.confirmed&&'BroadcastChannel'in window?new BroadcastChannel(DIRECTORY_CHANNEL):null;
   if(bc)bc.onmessage=e=>{if(e.data?.businessId===businessId&&e.data.kind==='catalog')void loadStock();};
   void loadStock();return()=>{stockSeq.current++;stockRef.current=null;bc?.close();};
- },[selectedId,selected?.revision,editingSources,store,businessId,demo,stockEpoch]);
- const stock=selected&&stockSnapshot?.orderId===selected.id&&stockSnapshot.orderRevision===selected.revision?stockSnapshot:null;
+ },[scope,listCurrent,selectedId,selected?.revision,editingSources,stockEpoch]);
+ const stock=!demo&&store&&snapshotStore.current===store&&selected&&stockSnapshot?.businessId===businessId&&stockSnapshot.orderId===selected.id&&stockSnapshot.orderRevision===selected.revision?stockSnapshot:null;
+ const costingByLine=new Map(stock?.costingSources.map(row=>[row.lineId,row.snapshot]));
  function openPhysicalReturn(lineId:string){
   if(!selected||!formEditable()||actionForm||returnForm||!stockRef.current)return;
   try{const intent=capturePhysicalReturn(selected,stockRef.current,lineId,crypto.randomUUID());setReturnForm({intent,value:formatQuantity(intent.maxMilli)});setError('');setSuccess('');}catch(e){setError(errorText(e));}
@@ -257,17 +283,17 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   returnPending.current=command;setFailedReturn(command);
   try{
    if(!store||demo)throw new Error('Локальные данные склада недоступны.');
-   await store.applyLocalStockReturn(command);clearPhysicalReturn();setSuccess('Физический возврат сохранён. Денежные записи не изменены.');notify(true);
-  }catch(e){setError(errorText(e));}
-  finally{pendingRefresh.current=true;end();}
+   await store.applyLocalStockReturn(command);if(!scopeCurrent())return;clearPhysicalReturn();setSuccess('Физический возврат сохранён. Денежные записи не изменены.');notify(true);
+  }catch(e){if(scopeCurrent())setError(errorText(e));}
+  finally{if(scopeCurrent()){pendingRefresh.current=true;end();}}
  }
  async function reviewPhysicalReturn(){
   const command=returnPending.current;if(!command||!store||!begin())return;
   try{
-   const ledger=await store.readLocalStock(command.catalogId),status=stockReceiptStatus(ledger,stockReturnReceiptCommand(command));clearPhysicalReturn();
+   const ledger=await store.readLocalStock(command.catalogId),status=stockReceiptStatus(ledger,stockReturnReceiptCommand(command));if(!scopeCurrent())return;clearPhysicalReturn();
    if(status==='committed'){setSuccess('Физический возврат уже был сохранён. Повтор не нужен.');notify(true);}else if(status==='absent')setSuccess('Возврат не записан. Проверьте актуальные данные и откройте действие заново.');else setError('Этот идентификатор занят другой операцией. Проверьте склад.');
-  }catch(e){setError(errorText(e));}
-  finally{pendingRefresh.current=true;end();}
+  }catch(e){if(scopeCurrent())setError(errorText(e));}
+  finally{if(scopeCurrent()){pendingRefresh.current=true;end();}}
  }
  function submitPhysicalReturn(event:FormEvent){
   event.preventDefault();if(!returnForm||!selected||!formEditable())return;
@@ -300,6 +326,7 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   const summary=orderSummary(o);
   return <article className="card order-card" key={o.id}><div className="order-top"><div><h2>{o.title}</h2><p className="muted">{o.dueDate?'Срок: '+o.dueDate:'Срок не установлен'}</p>{o.clientId!==null&&<p className="muted">Клиент: {clientCaption(o)}</p>}</div><span className="status">{STATUS_LABEL[o.status]}</span></div><strong>{displayAmount(summary.total)}</strong><p className="muted">Получено: {formatMoney(summary.received)}{summary.refunded>0?' · Возвращено '+formatMoney(summary.refunded):''}</p><button className="btn secondary" onClick={()=>openOrder(o)} aria-label={'Открыть заказ: '+o.title}>Подробнее</button></article>;
  }
+ if(!listCurrent)return <><div className="heading"><h1>Заказы</h1></div>{activeScope.current===scope&&!loading&&loadError?<div className="notice error" role="alert">{loadError}<button className="btn secondary" onClick={()=>void refresh()}>Повторить загрузку</button></div>:<p role="status">Загружаем заказы…</p>}</>;
  const affectedPositions=editing?.form.lines.flatMap((line,index)=>sourceConflictLines.includes(line.id)?[`${index+1}: ${line.catalogSnapshot?.name??line.label}`]:[])??[];
  const sourceConflictCaption=sourceConflict?.sourceKind==='client'?`Клиент: ${editing?.form.clientSnapshot?.name??'выбранная запись'}`:affectedPositions.length?`Позиции: ${affectedPositions.join(', ')}`:'';
  const alerts=<>{error&&<div className="notice error" role="alert">{error}</div>}{success&&<div className="notice" role="status">{success}</div>}{sourceConflict&&<div className="notice"><strong>Источник требует проверки</strong>{sourceConflictCaption&&<p>{sourceConflictCaption}</p>}<p>Обновление списка не меняет выбранный снимок и согласованную цену. Выберите источник заново или явно отвяжите его.</p><button type="button" className="btn secondary" disabled={parentBusy||busy||choices.loading} onClick={()=>void refreshSources()}>Обновить справочники</button></div>}{failedCommand&&<section className="card"><h2>Проверьте сохранение</h2><p className="muted">Не отправляйте новую операцию, пока не проверена предыдущая.</p><div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void runCommand(failedCommand)}>Повторить ту же операцию</button>{!demo&&<button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void reviewFailed()}>Сверить с базой</button>}</div></section>}{failedCreate&&<section className="card"><h2>Проверьте создание заказа</h2><p className="muted">Результат не подтверждён. Повтор с теми же данными не создаст второй заказ.</p><button type="button" className="btn secondary" disabled={parentBusy||busy} onClick={()=>void executeCreate(failedCreate)}>Повторить ту же операцию</button></section>}{failedReturn&&busy&&<p role="status">Проверяем или сохраняем физический возврат…</p>}{failedReturn&&!busy&&<section className="card"><h2>Проверьте физический возврат</h2><p>Результат записи склада не подтверждён. Не создавайте другой возврат до проверки.</p><div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void runPhysicalReturn(failedReturn)}>Повторить тот же физический возврат</button><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void reviewPhysicalReturn()}>Сверить возврат с базой</button></div></section>}</>;
@@ -368,13 +395,15 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   <OrderDocuments key={selected.id} order={selected} context={{businessId,businessName,demo}} store={store} disabled={locked||!!actionForm||!!returnForm||!!loadError||loading} isParentBusy={isParentBusy} onObserved={upsert} onWorkspaceChanged={onWorkspaceChanged}/>
   {selected.notes&&<section className="card"><h2>Комментарий</h2><p>{selected.notes}</p></section>}
   <section className="card"><h2>Позиции заказа</h2>
-   {demo?<p className="muted">Складской учёт в демо не применяется.</p>:stockLoading?<p role="status">Проверяем склад…</p>:!stock?<div className="notice" role="status">Складские данные не подтверждены. {stockError}<button className="btn secondary" disabled={locked} onClick={()=>void refresh()}>Обновить заказ и склад</button></div>:stock.view.state==='legacy'?<p className="muted">Историческое подтверждение: складская связь неизвестна. Резерв не рассчитан.</p>:stock.view.state==='draft'?<><p className="muted">Предварительный расчёт склада; фактический резерв определяется при подтверждении.</p>{stock.preview.some(l=>(l.shortMilli??0)>0)&&<p className="notice">Есть нехватка. Подтверждение возможно; недостающее количество останется нехваткой.</p>}</>:null}
+   {demo?<p className="muted">Складской учёт в демо не применяется.</p>:stockLoading?<p role="status">Проверяем склад и сохранённые источники расчётов…</p>:!stock?<div className="notice" role="status">Складские данные не подтверждены. Источники расчётов также не проверены. {stockError}<button className="btn secondary" disabled={locked} onClick={()=>void refresh()}>Обновить заказ и склад</button></div>:stock.view.state==='legacy'?<p className="muted">Историческое подтверждение: складская связь неизвестна. Резерв не рассчитан.</p>:stock.view.state==='draft'?<><p className="muted">Предварительный расчёт склада; фактический резерв определяется при подтверждении.</p>{stock.preview.some(l=>(l.shortMilli??0)>0)&&<p className="notice">Есть нехватка. Подтверждение возможно; недостающее количество останется нехваткой.</p>}</>:null}
    {selected.lines.map(l=>{
    const remaining=l.quantityMilli-l.fulfilledMilli-l.cancelledMilli;
    const preview=stock?.view.state==='draft'?stock.preview.find(row=>row.lineId===l.id):undefined;
    const actual=stock?.view.state==='confirmed'?stock.view.lines.find(row=>row.binding.lineId===l.id):undefined,reservation=actual?.reservation;
    const canReturn=actual?.binding.mode==='tracked'&&!!reservation&&reservation.fulfilledMilli>reservation.returnedMilli;
-   return <div key={l.id} className="order-line-view"><strong>{l.label}</strong><p className="muted">{formatQuantity(l.quantityMilli)} {UNITS[l.unit]} · Цена в заказе: {displayAmount(l.unitPrice)} за единицу</p><p className="muted">Себестоимость в заказе за единицу: {l.unitCost===null?'Неизвестна':formatMoney(l.unitCost)}</p>{l.catalogSnapshot&&<p className="muted">Каталог при выборе: {catalogCaption(l)}</p>}<p className="muted">Выполнено {formatQuantity(l.fulfilledMilli)} · Отменено {formatQuantity(l.cancelledMilli)} · Осталось {formatQuantity(remaining)}</p>{preview&&<p className={preview.error?'notice error':'muted'}>{preview.mode==='tracked'&&preview.reservedMilli!==null&&preview.shortMilli!==null?<>Предварительный резерв: {stockQty(preview.reservedMilli,l.unit)} · Нехватка: {stockQty(preview.shortMilli,l.unit)}</>:<>{preview.mode==='tracked'?'Складские данные не подтверждены.':stockModeLabel[preview.mode]}{preview.error?' · '+preview.error:''}</>}</p>}{actual&&<p className="muted">{actual.binding.mode==='tracked'&&reservation?<>В резерве: {stockQty(reservation.reservedMilli,l.unit)} · Нехватка: {stockQty(reservation.shortMilli,l.unit)} · Физически возвращено: {stockQty(reservation.returnedMilli,l.unit)}</>:actual.binding.mode==='tracked'?'Складские данные не подтверждены.':stockModeLabel[actual.binding.mode]}</p>}
+   const costing=costingByLine.get(l.id),costingKey=costing?selected.id+'@'+selected.revision+'@'+l.id+'@'+costing.id+'@'+costing.revision:null;
+   const compositionOpen=costingKey!==null&&expandedCosting===costingKey;
+   return <div key={l.id} className="order-line-view"><strong>{l.label}</strong><p className="muted">{formatQuantity(l.quantityMilli)} {UNITS[l.unit]} · Цена в заказе: {displayAmount(l.unitPrice)} за единицу</p><p className="muted">Себестоимость в заказе за единицу: {l.unitCost===null?'Неизвестна':formatMoney(l.unitCost)}</p>{l.catalogSnapshot&&<p className="muted">Каталог при выборе: {catalogCaption(l)}</p>}{costing&&<><p className="muted">Расчёт при выборе: {costing.kind==='recipe'?'Рецепт':'Комплект'} «{costing.name}» · версия {costing.revision}</p><button className="btn secondary" aria-expanded={compositionOpen} onClick={()=>{if(scopeCurrent())setExpandedCosting(compositionOpen?null:costingKey);}}>{compositionOpen?'Скрыть':'Показать'} состав расчёта</button>{compositionOpen&&savedCostingDetails(costing)}</>}<p className="muted">Выполнено {formatQuantity(l.fulfilledMilli)} · Отменено {formatQuantity(l.cancelledMilli)} · Осталось {formatQuantity(remaining)}</p>{preview&&<p className={preview.error?'notice error':'muted'}>{preview.mode==='tracked'&&preview.reservedMilli!==null&&preview.shortMilli!==null?<>Предварительный резерв: {stockQty(preview.reservedMilli,l.unit)} · Нехватка: {stockQty(preview.shortMilli,l.unit)}</>:<>{preview.mode==='tracked'?'Складские данные не подтверждены.':stockModeLabel[preview.mode]}{preview.error?' · '+preview.error:''}</>}</p>}{actual&&<p className="muted">{actual.binding.mode==='tracked'&&reservation?<>В резерве: {stockQty(reservation.reservedMilli,l.unit)} · Нехватка: {stockQty(reservation.shortMilli,l.unit)} · Физически возвращено: {stockQty(reservation.returnedMilli,l.unit)}</>:actual.binding.mode==='tracked'?'Складские данные не подтверждены.':stockModeLabel[actual.binding.mode]}</p>}
     <div className="actions">{selected.confirmed&&remaining>0&&<><button className="btn secondary" disabled={locked||!!actionForm||!!returnForm||!!reservation&&reservation.reservedMilli===0} onClick={()=>openAction('fulfill_line',formatQuantity(reservation?Math.min(remaining,reservation.reservedMilli):remaining),l.id)}>Отметить выполнение</button><button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>openAction('cancel_line',formatQuantity(remaining),l.id)}>Отменить часть</button></>}
     {canReturn&&<button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>openPhysicalReturn(l.id)}>Физический возврат</button>}
     {selected.confirmed&&(l.unitPrice===null||l.fulfilledMilli===0)&&l.cancelledMilli<l.quantityMilli&&<button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>openAction('set_price',l.unitPrice===null?'':formatMoney(l.unitPrice).replace(' ₽',''),l.id)}>Уточнить цену</button>}</div>

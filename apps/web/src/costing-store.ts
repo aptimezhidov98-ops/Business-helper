@@ -83,11 +83,14 @@ export function assertAppliedCost(item:CatalogItem,snapshot:CostingSnapshot|unde
  (previous&&(!previous.active||previous.kind!==item.kind||previous.unit!==item.unit||previous.name!==item.name)))throw invalid();
 }
 type AppliedHistory=readonly {entry:CatalogItem;ref:CostingRef|null;opId:string}[];
-export function effectiveCostRef(history:AppliedHistory,revision:number):CostingRef|null{
+export function* effectiveCostRefs(history:AppliedHistory):Generator<{revision:number;ref:CostingRef|null}>{
  let ref:CostingRef|null=null,previous:CatalogItem|null=null;
  for(const row of history){if(row.ref)ref=row.ref;else if(!previous||!sameCostFields(row.entry,previous))ref=null;
-  if(row.entry.revision===revision)return ref;previous=row.entry;
+  yield {revision:row.entry.revision,ref};previous=row.entry;
  }
+}
+export function effectiveCostRef(history:AppliedHistory,revision:number):CostingRef|null{
+ for(const row of effectiveCostRefs(history))if(row.revision===revision)return row.ref;
  return null;
 }
 export function planCostingApplication(command:CostingApplication,businessId:string|null,versions:readonly CostingVersion[],catalog:ReadonlyMap<string,CatalogItem>,history:AppliedHistory,allocated:boolean):CostingApplicationView & {replayed:boolean}{

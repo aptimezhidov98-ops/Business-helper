@@ -117,3 +117,49 @@ test('order UI cannot report successful confirmation from only an order receipt 
   assert.equal(has('Операция уже была сохранена'),false);assert.equal(has('В резерве:'),false);assert.equal(interaction.busy,true);
  }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
 });
+test('actual order owner UI shows only the historical applied recipe version and opens its saved composition without changing any record',async()=>{
+ const OrdersPanel=await loadOrdersPanel(),real=await openLocalStore(new IDBFactory(),'order-costing-panel');await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));
+ const output={businessId:'biz',id:'cake',name:'QA карточка',kind:'recipe',unit:'piece',active:true,unitCost:5000,priceRule:{kind:'manual',unitPrice:10000}} as const;
+ await real.createLocalCatalogItem(output,'new-item');const q={quantityMilli:1000,unit:'piece'} as const;
+ const recipe={businessId:'biz',id:'recipe',name:'QA рецепт старый',revision:0,kind:'recipe',output:q,lines:[{id:'one',label:'QA старый состав',category:'material',consumed:q,rate:{kind:'manual',amount:2000,basis:q}}],overhead:{kind:'fixed',amount:0},priceRule:{kind:'markup',basisPoints:5000}} as const;
+ await real.saveLocalCosting(recipe,null,'r0');
+ const first=await real.applyLocalCostingToCatalog({businessId:'biz',generation:0,costingId:'recipe',costingRevision:0,catalogId:'cake',expectedRevision:0,opId:'apply'});
+ await real.createLocalOrder({businessId:'biz',id:'order',title:'QA старый заказ',lines:[{id:'line',label:first.name,unit:'piece',quantityMilli:1000,unitPrice:3100,unitCost:2100,catalogSnapshot:snapshotCatalogItem(first,'biz')},{id:'manual',label:first.name,unit:'piece',quantityMilli:1000,unitPrice:3100,unitCost:2100}]},'draft');
+ await real.saveLocalCosting({...recipe,revision:1,name:'QA рецепт новый',lines:[{...recipe.lines[0],label:'QA новый состав'}]},0,'r1');
+ await real.applyLocalCostingToCatalog({businessId:'biz',generation:0,costingId:'recipe',costingRevision:1,catalogId:'cake',expectedRevision:1,opId:'apply1'});
+ const before=await real.exportBackup(4);store=real;component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ try{
+  await until(()=>has('QA старый заказ'));click(button('Подробнее'));await until(()=>has('QA рецепт старый')&&has('версия 0'));assert.equal(has('QA рецепт новый'),false);assert.equal(visible.filter(node=>node.type==='button'&&text(node.props.children).includes('Показать состав расчёта')).length,1);assert.equal(has('QA старый состав'),false);
+  click(button('Показать состав расчёта'));render();assert.ok(has('QA старый состав'));assert.equal(has('QA новый состав'),false);assert.ok(has('31,00 ₽'));assert.ok(has('21,00 ₽'));assert.ok(has('20,00 ₽'));assert.ok(has('30,00 ₽'));
+  click(button('Скрыть состав расчёта'));render();assert.equal(has('QA старый состав'),false);assert.deepEqual(await real.exportBackup(4),before);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
+test('same business/order/revision in different stores never mixes order details, source snapshots or delayed list results during A→B→A',async()=>{
+ const OrdersPanel=await loadOrdersPanel();
+ async function seed(name:string,kind:'recipe'|'kit',amount:number){
+  const real=await openLocalStore(new IDBFactory(),'context-'+name);await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));
+  const q={quantityMilli:1000,unit:'piece'} as const;await real.saveLocalCosting({businessId:'biz',id:'calc',revision:0,name:'Recipe '+name,kind,output:q,lines:[{id:'one',label:'Composition '+name,category:'material',consumed:q,rate:{kind:'manual',amount,basis:q}}],overhead:{kind:'fixed',amount:0},priceRule:{kind:'markup',basisPoints:5000}},null,'recipe');
+  const item=await real.applyLocalCostingToCatalog({businessId:'biz',generation:0,costingId:'calc',costingRevision:0,catalogId:'item',expectedRevision:null,newName:'Line '+name,opId:'apply'});
+  await real.createLocalOrder({businessId:'biz',id:'same-order',title:'Order '+name,lines:[{id:'same-line',label:item.name,unit:'piece',quantityMilli:1000,unitPrice:amount+11,unitCost:amount,catalogSnapshot:snapshotCatalogItem(item,'biz')}]},'draft');
+  let listGate:Promise<void>|null=null,stockGate:Promise<void>|null=null,listReads=0,stockReads=0,listFinished=0,stockFinished=0;
+  const proxy:LocalStore={...real,listLocalOrders:async()=>{listReads++;const gate=listGate,rows=await real.listLocalOrders();if(gate)await gate;listFinished++;return rows;},readLocalOrderStockSnapshot:async id=>{stockReads++;const gate=stockGate,row=await real.readLocalOrderStockSnapshot(id);if(gate)await gate;stockFinished++;return row;}};
+  return {real,proxy,listReads:()=>listReads,stockReads:()=>stockReads,listFinished:()=>listFinished,stockFinished:()=>stockFinished,holdList(){let release!:()=>void;listGate=new Promise<void>(ok=>release=ok);return ()=>{listGate=null;release();};},holdStock(){let release!:()=>void;stockGate=new Promise<void>(ok=>release=ok);return ()=>{stockGate=null;release();};}};
+ }
+ const a=await seed('ALPHA','recipe',2000),b=await seed('BETA','kit',5000),beforeA=await a.real.exportBackup(4),beforeB=await b.real.exportBackup(4);
+ store=a.proxy;component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ async function select(name:string){await until(()=>has('Order '+name));if(!has('Позиции заказа')){click(button('Подробнее'));render();}}
+ try{
+  await select('ALPHA');await until(()=>has('Recipe ALPHA')&&has('20,11 ₽'));click(button('Показать состав расчёта'));render();assert.ok(has('Composition ALPHA'));
+  const releaseB=b.holdList();store=b.proxy;render();await until(()=>b.listReads()===1);
+  // A full tick lets a fast B detail request resolve if one was wrongly started
+  // with the stale A selection (all IDs/versions deliberately match).
+  for(let i=0;i<5;i++)await tick();render();if(b.stockReads())await until(()=>has('Recipe BETA'));assert.equal(has('Order ALPHA')&&has('Recipe BETA'),false,'mixed old order with new scope recipe');assert.equal(b.stockReads(),0,'new detail read started before current list');assert.equal(has('Order ALPHA'),false);assert.equal(has('Recipe ALPHA'),false);assert.equal(has('Recipe BETA'),false);
+  const releaseBStock=b.holdStock();releaseB();await select('BETA');await until(()=>b.stockReads()===1);assert.equal(has('Recipe ALPHA'),false);
+  const aBefore=a.stockReads(),releaseA=a.holdList();store=a.proxy;render();await until(()=>a.listReads()===2);releaseBStock();await until(()=>b.stockFinished()===1);await tick();render();assert.equal(a.stockReads(),aBefore);assert.equal(has('Order BETA'),false);assert.equal(has('Recipe BETA'),false);assert.equal(has('Recipe ALPHA'),false);
+  releaseA();await select('ALPHA');await until(()=>has('Recipe ALPHA')&&has('20,11 ₽'));assert.equal(has('Recipe BETA'),false);
+  const releaseLateB=b.holdList();store=b.proxy;render();await until(()=>b.listReads()===2);store=a.proxy;render();await select('ALPHA');await until(()=>has('Recipe ALPHA'));releaseLateB();await until(()=>b.listFinished()===2);await tick();render();assert.ok(has('Recipe ALPHA'));assert.equal(has('Order BETA'),false);assert.equal(has('Recipe BETA'),false);
+  assert.deepEqual(await a.real.exportBackup(4),beforeA);assert.deepEqual(await b.real.exportBackup(4),beforeB);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');a.real.close();b.real.close();}
+});

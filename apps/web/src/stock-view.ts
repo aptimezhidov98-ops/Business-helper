@@ -1,4 +1,5 @@
 import {applyStockCommand,createStockLedger,stockActionFingerprint,stockSummary,type StockAction,type StockCommand,type StockEvent,type StockLedger,type StockSummary,type StockUnit} from '../../../packages/domain/src/stock.ts';
+import type {CostingSnapshot} from '../../../packages/domain/src/costing.ts';
 import type {CatalogItem} from '../../../packages/domain/src/catalog.ts';
 import type {Order,Unit} from '../../../packages/domain/src/orders.ts';
 import {parseQuantity,sumIntegers} from '../../../packages/domain/src/money.ts';
@@ -9,7 +10,9 @@ import {formatQuantity,UNITS} from './order-view.ts';
 export type StockDirectoryRow={readonly item:CatalogItem;readonly ledger:StockLedger|null;readonly summary:StockSummary|null};
 export type StockDirectorySnapshot={readonly businessId:string;readonly rows:readonly StockDirectoryRow[]};
 export type DraftStockLine={readonly lineId:string;readonly mode:StockLineBinding['mode']|'unavailable';readonly reservedMilli:number|null;readonly shortMilli:number|null;readonly error?:string};
-export type OrderStockSnapshot={readonly businessId:string;readonly orderId:string;readonly orderRevision:number;readonly view:OrderStockView;readonly preview:readonly DraftStockLine[];readonly ledgerRevisions:readonly {readonly catalogId:string;readonly revision:number}[]};
+export type OrderCostingSource={readonly lineId:string;readonly snapshot:CostingSnapshot};
+// The order detail view obtains these read-only sources in the same validated snapshot as stock.
+export type OrderStockSnapshot={readonly businessId:string;readonly orderId:string;readonly orderRevision:number;readonly view:OrderStockView;readonly costingSources:readonly OrderCostingSource[];readonly preview:readonly DraftStockLine[];readonly ledgerRevisions:readonly {readonly catalogId:string;readonly revision:number}[]};
 const physical=(unit:Unit):unit is StockUnit=>unit==='piece'||unit==='kg'||unit==='g'||unit==='liter'||unit==='meter';
 const compare=(a:string,b:string)=>a<b?-1:a>b?1:0;
 export const stockQty=(n:number,unit:Unit)=>`${formatQuantity(n)} ${UNITS[unit]}`;

@@ -4,7 +4,7 @@ import {IDBFactory} from 'fake-indexeddb';
 import {openLocalStore,validateBackup} from '../apps/web/src/local-store.ts';
 import {createWorkspace,initialState} from '../packages/domain/src/workspace.ts';
 import type {CostingInput} from '../packages/domain/src/costing.ts';
-import type {CatalogInput,CatalogItem} from '../packages/domain/src/catalog.ts';
+import {snapshotCatalogItem,type CatalogInput,type CatalogItem} from '../packages/domain/src/catalog.ts';
 const base={businessId:'biz',id:'cake',name:'Торт',kind:'recipe',unit:'piece',active:true,unitCost:500,priceRule:{kind:'manual',unitPrice:900}} as const;
 const q={quantityMilli:1000,unit:'piece'} as const;
 const recipe=(revision=0,patch:Partial<CostingInput>={}):CostingInput=>({businessId:'biz',id:'r',revision,name:'Расчёт',kind:'recipe',output:q,lines:[{id:'one',label:'Коробка',category:'packaging',consumed:q,rate:{kind:'manual',amount:200,basis:q}}],overhead:{kind:'fixed',amount:0},priceRule:{kind:'markup',basisPoints:5000},...patch});
@@ -72,7 +72,7 @@ test('bound catalogue application over full archive byte cap is rejected before 
 test('removing the only saved calculation from raw data never enables the legacy stockless order fallback',async()=>{
  const {s,f}=await setup();await s.applyLocalCostingToCatalog(command);const order=await s.createLocalOrder({businessId:'biz',id:'legacy',title:'Старый заказ',lines:[{id:'one',label:'QA',unit:'piece',quantityMilli:1000,unitPrice:500,unitCost:null}]},'draft');
  const raw=await new Promise<IDBDatabase>((ok,no)=>{const r=f.open('apply');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});const tx=raw.transaction('costing_versions','readwrite');tx.objectStore('costing_versions').clear();await new Promise<void>((ok,no)=>{tx.oncomplete=()=>ok();tx.onabort=()=>no(tx.error);});
- await assert.rejects(s.applyLocalOrder({businessId:'biz',orderId:'legacy',opId:'confirm',expectedRevision:order.revision,action:{type:'confirm'}}));assert.deepEqual(await s.readLocalOrder('legacy'),order);raw.close();s.close();
+ await assert.rejects(s.readLocalOrderStockSnapshot(order.id));await assert.rejects(s.applyLocalOrder({businessId:'biz',orderId:'legacy',opId:'confirm',expectedRevision:order.revision,action:{type:'confirm'}}));assert.deepEqual(await s.readLocalOrder('legacy'),order);raw.close();s.close();
 });
 test('a later explicit application on one card cannot rewind the same saved calculation even across detachment, another recipe and arbitrary receipt order',async()=>{
  const {s}=await setup();let item=await s.applyLocalCostingToCatalog({...command,opId:'z-first'});
@@ -106,4 +106,32 @@ test('historical valid independent cards need not share the highest recipe revis
  await restored.restoreBackup(backup,await restored.previewBackup(backup));
  assert.deepEqual(await restored.readLocalCatalogCosting('other',0),{costingId:'r',costingRevision:0});assert.deepEqual(await restored.readLocalCatalogCosting('cake',3),{costingId:'r',costingRevision:1});
  restored.close();s.close();
+});
+
+test('order reads its exact applied recipe through immutable catalogue revision, never latest; historical rename/detach/reselect and restored copies preserve provenance',async()=>{
+ const {s,calc}=await setup();
+ const line=(item:CatalogItem,id='linked')=>({id,label:item.name,unit:item.unit,quantityMilli:1000,unitPrice:999,unitCost:444,catalogSnapshot:snapshotCatalogItem(item,'biz')});
+ const create=async(id:string,item:CatalogItem)=>s.createLocalOrder({businessId:'biz',id,title:id,lines:[line(item),{id:'manual',label:item.name,unit:'piece',quantityMilli:1000,unitPrice:999,unitCost:444}]},'create-'+id);
+ const old=await create('before',(await s.readLocalCatalogItem('cake'))!);
+ let item=await s.applyLocalCostingToCatalog(command);
+ const draft=await create('draft',item),fixed=await create('confirmed',item);
+ await s.applyLocalOrder({businessId:'biz',orderId:fixed.id,opId:'confirm',expectedRevision:0,action:{type:'confirm'}});
+ const fixedOrder=await s.readLocalOrder(fixed.id),newCalc=await s.saveLocalCosting(recipe(1,{name:'Новая версия',overhead:{kind:'fixed',amount:100}}),0,'r1');
+ item=await s.updateLocalCatalogItem(edit(item,{name:'Новое имя карточки'}),1,'rename');
+ const renamed=await create('renamed',item);
+ item=await s.updateLocalCatalogItem(edit(item,{priceRule:{kind:'manual',unitPrice:300}}),2,'detach');
+ item=await s.updateLocalCatalogItem(edit(item,{priceRule:{kind:'markup',basisPoints:5000}}),3,'revert');
+ const detached=await create('detached',item);
+ item=await s.applyLocalCostingToCatalog({...command,costingRevision:1,expectedRevision:4,opId:'apply-v1'});
+ const live=await create('latest',item);
+ const before=await s.exportBackup(4);
+ const read=async(id:string,source:typeof s=s)=>(await source.readLocalOrderStockSnapshot(id))!.costingSources;
+ assert.deepEqual(await read(old.id),[]);assert.deepEqual(await read(draft.id),[{lineId:'linked',snapshot:calc}]);assert.deepEqual(await read(fixed.id),[{lineId:'linked',snapshot:calc}]);assert.deepEqual(await read(renamed.id),[{lineId:'linked',snapshot:calc}]);assert.deepEqual(await read(detached.id),[]);assert.deepEqual(await read(live.id),[{lineId:'linked',snapshot:newCalc}]);
+ assert.deepEqual(await s.exportBackup(4),before);assert.deepEqual(await s.readLocalOrder(fixed.id),fixedOrder);assert.equal(fixedOrder?.lines[0].unitPrice,999);assert.equal(fixedOrder?.lines[0].unitCost,444);
+ const action={type:'replace_draft' as const,title:draft.title,notes:draft.notes,dueDate:draft.dueDate,clientId:draft.clientId,lines:[line(item)]};
+ await s.applyLocalOrder({businessId:'biz',orderId:draft.id,opId:'select-new',expectedRevision:0,action});
+ assert.deepEqual(await read(draft.id),[{lineId:'linked',snapshot:newCalc}]);await s.applyLocalOrder({businessId:'biz',orderId:draft.id,opId:'detach-line',expectedRevision:1,action:{...action,lines:[{...action.lines[0],catalogSnapshot:null}]}});
+ assert.deepEqual(await read(draft.id),[]);assert.deepEqual(await read(fixed.id),[{lineId:'linked',snapshot:calc}]);
+ const backup=await s.exportBackup(4),copy=await openLocalStore(new IDBFactory(),'copy');await copy.restoreBackup(backup,await copy.previewBackup(backup));assert.deepEqual(await read(fixed.id,copy),[{lineId:'linked',snapshot:calc}]);assert.deepEqual(await read(renamed.id,copy),[{lineId:'linked',snapshot:calc}]);assert.deepEqual(await read(live.id,copy),[{lineId:'linked',snapshot:newCalc}]);assert.deepEqual(await read(detached.id,copy),[]);
+ assert.deepEqual(await copy.readLocalOrder(fixed.id),fixedOrder);assert.deepEqual((await copy.exportBackup(4)).stockLedgers,before.stockLedgers);copy.close();s.close();
 });
