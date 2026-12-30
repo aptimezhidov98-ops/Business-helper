@@ -352,3 +352,104 @@ test('delayed repeat directory read from store A cannot overwrite a repeat previ
   submit(current);await until(()=>has('Черновик сохранён на устройстве.'));assert.deepEqual(await a.real.exportBackup(3),beforeA);const after=await b.real.exportBackup(3);assert.equal(after.orders.length,2);assert.equal(after.orderOperations.length,beforeB.orderOperations.length+1);assert.deepEqual(after.stockLedgers,beforeB.stockLedgers);
  }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');a.real.close();b.real.close();}
 });
+
+test('actual quick sale requires explicit cash choice; partial amount, cancel, full and zero payments produce only verified completed orders',async()=>{
+ const OrdersPanel=await loadOrdersPanel(),real=await openLocalStore(new IDBFactory(),'quick-sale-panel');await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));
+ const item=await real.createLocalCatalogItem({businessId:'biz',id:'sku',name:'QA товар',kind:'product',unit:'piece',active:true,unitCost:500,priceRule:{kind:'manual',unitPrice:1000}},'sku');
+ await real.applyLocalStock({businessId:'biz',catalogId:item.id,unit:'piece',opId:'open',expectedRevision:0,action:{type:'opening',quantityMilli:5000}});
+ let calls=0;store={...real,completeLocalQuickSale:async(...a)=>{calls++;return real.completeLocalQuickSale(...a);}};
+ component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ async function open(){
+  await until(()=>has('Быстрая продажа'));click(button('Быстрая продажа'));await until(()=>has('Быстрая продажа')&&visible.some(n=>n.type==='select'&&n.props['aria-label']==='Выбрать из каталога: позиция 1'&&!n.props.disabled));
+  change(find('select',p=>p['aria-label']==='Выбрать из каталога: позиция 1'),'sku');render();assert.ok(has('Итого: 10,00 ₽'));assert.equal(button('Подтвердить продажу').props.disabled,true);
+  assert.ok(!visible.some(n=>n.type==='legend'&&text(n.props.children)==='Клиент (необязательно)'));
+ }
+ const payment=(choice:string)=>{change(find('select',p=>p['aria-label']==='Полученная оплата'),choice);render();};
+ const amount=(value:string)=>{change(find('input',p=>p['aria-label']==='Фактически получено, ₽'),value);render();};
+ try{
+  const before=await real.exportBackup(3);
+  await open();const noChoice=find('form');submit(noChoice);assert.equal(calls,0);
+  payment('partial');amount('11,00');assert.equal(button('Подтвердить продажу').props.disabled,true);submit(find('form'));assert.equal(calls,0);
+  amount('4,00');assert.equal(button('Подтвердить продажу').props.disabled,false);assert.ok(has('Осталось получить: 6,00 ₽'));
+  const retired=find('form');click(button('Назад'));submit(retired);assert.equal(calls,0);assert.deepEqual(await real.exportBackup(3),before);
+  await open();submit(retired);assert.equal(calls,0);
+  payment('partial');amount('4,00');submit(find('form'));submit(find('form'));await until(()=>has('Продажа сохранена')&&has('Позиции заказа'));assert.equal(calls,1);
+  click(button('К списку'));await open();payment('full');assert.ok(has('Получено: 10,00 ₽'));submit(find('form'));await until(()=>has('Продажа сохранена')&&has('Позиции заказа'));
+  click(button('К списку'));await open();payment('none');assert.ok(has('Осталось получить: 10,00 ₽'));submit(find('form'));await until(()=>has('Продажа сохранена')&&has('Позиции заказа'));
+  const orders=await real.listLocalOrders();assert.equal(calls,3);assert.equal(orders.length,3);assert.ok(orders.every(o=>o.clientId===null&&o.status==='completed'&&o.lines[0].fulfilledMilli===1000));assert.deepEqual(orders.map(o=>o.payments.reduce((sum,p)=>sum+p.amount,0)).sort((a,b)=>a-b),[0,400,1000]);assert.equal(stockSummary(v1Ledger((await real.readLocalStock('sku'))!)).physicalMilli,2000);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
+
+test('quick sale UI shortage is editable, changing quantity clears cash choice; lost acknowledgement retries the exact sale with no duplicate',async()=>{
+ const OrdersPanel=await loadOrdersPanel(),real=await openLocalStore(new IDBFactory(),'quick-sale-retry');await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));
+ await real.createLocalCatalogItem({businessId:'biz',id:'sku',name:'QA товар',kind:'product',unit:'piece',active:true,unitCost:500,priceRule:{kind:'manual',unitPrice:1000}},'sku');
+ await real.applyLocalStock({businessId:'biz',catalogId:'sku',unit:'piece',opId:'open',expectedRevision:0,action:{type:'opening',quantityMilli:1000}});
+ let calls:unknown[][]=[],lost=false;store={...real,completeLocalQuickSale:async(...a)=>{calls.push(structuredClone(a));const result=await real.completeLocalQuickSale(...a);if(!lost){lost=true;throw Error('QA lost acknowledgment');}return result;}};
+ component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ try{
+  await until(()=>has('Быстрая продажа'));click(button('Быстрая продажа'));await until(()=>visible.some(n=>n.type==='select'&&n.props['aria-label']==='Выбрать из каталога: позиция 1'&&!n.props.disabled));
+  change(find('select',p=>p['aria-label']==='Выбрать из каталога: позиция 1'),'sku');render();
+  change(find('input',p=>p.inputMode==='decimal'&&p.value==='1'),'2');render();change(find('select',p=>p['aria-label']==='Полученная оплата'),'full');render();
+  const before=await real.exportBackup(3);submit(find('form'));await until(()=>has('Недостаточно физического резерва')&&!button('Подтвердить продажу').props.disabled);assert.equal(calls.length,1);assert.deepEqual(await real.exportBackup(3),before);
+  change(find('input',p=>p.inputMode==='decimal'&&p.value==='2'),'1');render();assert.equal(find('select',p=>p['aria-label']==='Полученная оплата').props.value,'');assert.equal(button('Подтвердить продажу').props.disabled,true);
+  change(find('select',p=>p['aria-label']==='Полученная оплата'),'full');render();
+  const form=find('form');submit(form);submit(form);await until(()=>has('Проверьте сохранение быстрой продажи')&&has('Повторить ту же операцию'));assert.equal(calls.length,2);assert.equal(interaction.busy,true);
+  const saved=await real.exportBackup(3);assert.equal(saved.orders.length,1);assert.equal(stockSummary(v1Ledger((await real.readLocalStock('sku'))!)).physicalMilli,0);
+  click(button('Повторить ту же операцию'));await until(()=>has('Продажа сохранена')&&has('Позиции заказа'));
+  assert.equal(calls.length,3);assert.deepEqual(calls[1],calls[2]);assert.deepEqual(await real.exportBackup(3),saved);assert.equal(interaction.busy,false);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
+
+test('quick sale callback from an old store cannot sell in either business after same-ID context switch',async()=>{
+ const OrdersPanel=await loadOrdersPanel();
+ async function prepare(price:number){
+  const real=await openLocalStore(new IDBFactory(),'quick-sale-context');await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));
+  await real.createLocalCatalogItem({businessId:'biz',id:'sku',name:'QA товар',kind:'product',unit:'piece',active:true,unitCost:500,priceRule:{kind:'manual',unitPrice:price}},'sku');
+  let calls=0;return {real,wrapped:{...real,completeLocalQuickSale:async(...a:Parameters<LocalStore['completeLocalQuickSale']>)=>{calls++;return real.completeLocalQuickSale(...a);}},calls:()=>calls};
+ }
+ const a=await prepare(1000),b=await prepare(2500);store=a.wrapped;
+ component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ async function open(){await until(()=>has('Быстрая продажа'));click(button('Быстрая продажа'));await until(()=>visible.some(n=>n.type==='select'&&n.props['aria-label']==='Выбрать из каталога: позиция 1'&&!n.props.disabled));change(find('select',p=>p['aria-label']==='Выбрать из каталога: позиция 1'),'sku');render();change(find('select',p=>p['aria-label']==='Полученная оплата'),'none');render();}
+ try{
+  const old=await a.real.exportBackup(3);await open();const retired=find('form');store=b.wrapped;await until(()=>has('Заказов ещё нет')&&has('Быстрая продажа'));await open();
+  assert.ok(has('Итого: 25,00 ₽'));submit(retired);assert.equal(a.calls(),0);assert.equal(b.calls(),0);submit(find('form'));await until(()=>has('Продажа сохранена')&&has('Позиции заказа'));
+  assert.equal(b.calls(),1);assert.deepEqual(await a.real.exportBackup(3),old);const [sold]=await b.real.listLocalOrders();assert.equal(sold.lines[0].unitPrice,2500);assert.equal(sold.status,'completed');
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');a.real.close();b.real.close();}
+});
+
+test('retired quick sale retry cannot complete an explicitly rejected and cancelled sale after stock replenishment',async()=>{
+ const OrdersPanel=await loadOrdersPanel(),real=await openLocalStore(new IDBFactory(),'quick-sale-retired-retry');await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));
+ await real.createLocalCatalogItem({businessId:'biz',id:'sku',name:'QA товар',kind:'product',unit:'piece',active:true,unitCost:500,priceRule:{kind:'manual',unitPrice:1000}},'sku');
+ await real.applyLocalStock({businessId:'biz',catalogId:'sku',unit:'piece',opId:'open',expectedRevision:0,action:{type:'opening',quantityMilli:1000}});
+ let calls:Parameters<LocalStore['completeLocalQuickSale']>[]=[],latest:Promise<unknown>=Promise.resolve(),loseFirst=true,loseAcknowledgment=false;
+ store={...real,completeLocalQuickSale:(...a)=>{
+  calls.push(structuredClone(a));const result=(async()=>{
+   if(loseFirst){loseFirst=false;throw Error('QA unknown pretransaction failure');}
+   const saved=await real.completeLocalQuickSale(...a);
+   if(loseAcknowledgment){loseAcknowledgment=false;throw Error('QA lost acknowledgment');}return saved;
+  })();latest=result;return result;
+ }};
+ component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ async function open(qty:string){
+  await until(()=>has('Быстрая продажа'));click(button('Быстрая продажа'));await until(()=>visible.some(n=>n.type==='select'&&n.props['aria-label']==='Выбрать из каталога: позиция 1'&&!n.props.disabled));
+  change(find('select',p=>p['aria-label']==='Выбрать из каталога: позиция 1'),'sku');render();change(find('input',p=>p.inputMode==='decimal'&&p.value==='1'),qty);render();change(find('select',p=>p['aria-label']==='Полученная оплата'),'full');render();
+ }
+ try{
+  await open('2');const before=await real.exportBackup(3);
+  submit(find('form'));await until(()=>has('Проверьте сохранение быстрой продажи')&&!button('Повторить ту же операцию').props.disabled);assert.equal(calls.length,1);assert.deepEqual(await real.exportBackup(3),before);
+  const retired=button('Повторить ту же операцию');click(retired);await until(()=>has('Недостаточно физического резерва')&&!button('Подтвердить продажу').props.disabled);assert.equal(calls.length,2);assert.deepEqual(calls[0],calls[1]);assert.deepEqual(await real.exportBackup(3),before);
+  click(button('Назад'));await until(()=>has('Заказов ещё нет')&&has('Быстрая продажа'));await real.applyLocalStock({businessId:'biz',catalogId:'sku',unit:'piece',expectedRevision:1,opId:'intake',action:{type:'intake',quantityMilli:1000}});
+  const replenished=await real.exportBackup(3);assert.equal(stockSummary(v1Ledger((await real.readLocalStock('sku'))!)).physicalMilli,2000);
+  click(retired);await latest.catch(()=>{});await tick();render();
+  assert.deepEqual(await real.exportBackup(3),replenished,'Отменённая продажа не должна появиться после старого retry-callback и прихода склада.');assert.equal(calls.length,2);assert.equal(await real.readLocalOrder(calls[0][0].id),null);
+  await open('1');click(retired);assert.equal(calls.length,2);
+  loseAcknowledgment=true;submit(find('form'));await until(()=>has('Проверьте сохранение быстрой продажи')&&!button('Повторить ту же операцию').props.disabled);assert.equal(calls.length,3);
+  const current=button('Повторить ту же операцию');click(retired);assert.equal(calls.length,3);click(current);await until(()=>has('Продажа сохранена')&&has('Позиции заказа'));assert.equal(calls.length,4);assert.deepEqual(calls[2],calls[3]);
+  const sold=await real.exportBackup(3);assert.equal(sold.orders.length,1);assert.equal(stockSummary(v1Ledger((await real.readLocalStock('sku'))!)).physicalMilli,1000);assert.equal(sold.orderOperations.length,replenished.orderOperations.length+4);
+  click(current);await latest.catch(()=>{});await tick();assert.equal(calls.length,4);assert.deepEqual(await real.exportBackup(3),sold);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});

@@ -6,7 +6,7 @@ import {approveMaterialPlan,materialProductionNorm,prepareMaterialMovement} from
 import {unmade,ready} from '../../../packages/domain/src/order-material.ts';
 import { formatMoney,parseMoney,parseQuantity } from '../../../packages/domain/src/money.ts';
 import { captureOrderIntent,commandFromIntent,createOrderPreview,displayAmount,filterOrders,formFromOrder,repeatOrderForm,formatQuantity,makeEditConflict,resolveOrderEdit,makeLineForm,makeOrderForm,orderBoard,ORDER_STATUSES,STATUS_LABEL,selectOrderClient,clearOrderClient,selectCatalogLine,detachCatalogLine,orderEditAction,captureOrderCreation,affectedCatalogLineIds,type OrderCreationAttempt,ORDER_CHANNEL,UNITS,type LineForm,type OrderFilter,type OrderForm,type OrderIntent,type OrderEditConflict } from './order-view.ts';
-import type { LocalStore } from './local-store.ts';
+import {QuickSaleRejectedError,type LocalStore} from './local-store.ts';
 import { OrderDocuments } from './OrderDocuments.tsx';
 
 import type { Client } from '../../../packages/domain/src/clients.ts';
@@ -19,7 +19,16 @@ import type {StockReturnCommand} from './stock-store.ts';
 export {ORDER_CHANNEL};
 type ActionForm={kind:'receive'|'refund'|'fulfill_line'|'cancel_line'|'cancel_all'|'set_price'|'manufacture_line'|'confirm_materials';lineId?:string;value:string;intent:OrderIntent;materialSnapshot?:OrderStockSnapshot;entries?:Readonly<Record<string,string>>};
 type RepeatReview=Omit<ReturnType<typeof repeatOrderForm>,'form'>;
-type Editing={form:OrderForm;existing:Order|null;detailsOnly:boolean;repeat?:RepeatReview};
+type PaymentChoice=''|'full'|'partial'|'none';
+type QuickPayment={choice:PaymentChoice;amount:string};
+const emptyPayment=():QuickPayment=>({choice:'',amount:''});
+function quickReceived(payment:QuickPayment,total:number|null):number|null{
+ if(total===null||payment.choice==='')return null;
+ if(payment.choice==='none')return 0;if(payment.choice==='full')return total;if(payment.choice!=='partial')return null;
+ try{const value=parseMoney(payment.amount);return value>0&&value<total?value:null;}catch{return null;}
+}
+type CreateAttempt=OrderCreationAttempt&{readonly received?:number};
+type Editing={form:OrderForm;existing:Order|null;detailsOnly:boolean;repeat?:RepeatReview;quick?:QuickPayment};
 const repeatLineLabels={manual:'Ручная позиция: прежняя цена не перенесена.',missing:'Карточка больше недоступна.',inactive:'Карточка неактивна.',unit_changed:'Единица измерения карточки изменилась. Проверьте количество.'};
 function repeatReviewNeeded(edit:Editing):boolean{return !!edit.repeat&&(edit.repeat.clientIssue!==null||Object.keys(edit.repeat.lineIssues).length>0);}
 const errorText=(e:unknown)=>e instanceof Error?e.message:'Не удалось сохранить заказ.';
@@ -90,7 +99,11 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
  const returnPending=useRef<StockReturnCommand|null>(null),stockRef=useRef<OrderStockSnapshot|null>(null),stockSeq=useRef(0);
  const [stockSnapshot,setStockSnapshot]=useState<OrderStockSnapshot|null>(null),[stockLoading,setStockLoading]=useState(false),[stockError,setStockError]=useState(''),[stockEpoch,setStockEpoch]=useState(0);
  const [failedCommand,setFailedCommand]=useState<OrderCommand|null>(null);
- const [failedCreate,setFailedCreate]=useState<OrderCreationAttempt|null>(null);
+ const [failedCreate,setFailedCreateState]=useState<CreateAttempt|null>(null);
+ // A retry is authorized only while its exact unresolved attempt is current.
+ // Retire it synchronously on rejection, confirmed success or scope change.
+ const failedCreateRef=useRef<CreateAttempt|null>(null);
+ function setFailedCreate(next:CreateAttempt|null){failedCreateRef.current=next;setFailedCreateState(next);}
  const [sourceConflict,setSourceConflict]=useState<OrderSourceConflictError|null>(null);
  const [sourceConflictLines,setSourceConflictLines]=useState<string[]>([]);
  const [sourceSearch,setSourceSearch]=useState('');
@@ -131,7 +144,7 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   }
   void refresh();
   const focus=()=>void refresh();window.addEventListener('focus',focus);
-  return ()=>{loadSeq.current++;channel.current?.close();channel.current=null;window.removeEventListener('focus',focus);};
+  return ()=>{loadSeq.current++;failedCreateRef.current=null;channel.current?.close();channel.current=null;window.removeEventListener('focus',focus);};
  },[scope]);
  async function refreshSources(){
   if(!scopeCurrent()||demo)return;
@@ -221,7 +234,7 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   }catch(e){if(scopeCurrent())setError(errorText(e));}
   finally{end();}
  }
- function formEditable(){return scopeCurrent()&&listCurrent&&!isParentBusy()&&!busyRef.current&&!returnPending.current&&!failedCommand&&!failedCreate;}
+ function formEditable(){return scopeCurrent()&&listCurrent&&!isParentBusy()&&!busyRef.current&&!returnPending.current&&!failedCommand&&!failedCreateRef.current;}
  function actionEditable(form:ActionForm){return actionFormRef.current===form&&formEditable();}
  function cancelAction(form:ActionForm){if(actionEditable(form))setActionForm(null);}
  function changeActionValue(form:ActionForm,value:string,resetEntries=false){if(actionEditable(form))setActionForm({...form,value,...(resetEntries?{entries:{}}:{})});}
@@ -235,6 +248,7 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   showEditing(edit);
  }
  function openNew(){startEditing({form:makeOrderForm(),existing:null,detailsOnly:false});}
+ function openQuickSale(){if(!demo)startEditing({form:makeOrderForm(),existing:null,detailsOnly:false,quick:emptyPayment()});}
  function openEdit(order:Order,detailsOnly:boolean){startEditing({form:formFromOrder(order),existing:order,detailsOnly});}
  async function openRepeat(order:Order){
   if(!formEditable()||returnForm||actionFormRef.current||editingRef.current||selectedIdRef.current!==order.id||!begin())return;
@@ -252,11 +266,11 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
  function discardEdit(){if(editing&&editEditable(editing)&&window.confirm('Уйти без сохранения введённых данных?')){setEditing(null);setSourceConflict(null);setSourceConflictLines([]);setEditConflict(null);setError('');}}
  function changeField<K extends keyof OrderForm>(key:K,value:OrderForm[K]){
   if(!editing||!editEditable(editing))return;
-  setEditing(prev=>prev?{...prev,form:{...prev.form,[key]:value}}:null);
+  setEditing(prev=>prev?{...prev,form:{...prev.form,[key]:value},...(prev.quick&&key==='lines'?{quick:emptyPayment()}:{})}:null);
  }
  function changeLine(id:string,patch:Partial<LineForm>){
   if(!editing||!editEditable(editing))return;
-  setEditing(prev=>prev?{...prev,form:{...prev.form,lines:prev.form.lines.map(l=>l.id===id?{...l,...patch}:l)}}:null);
+  setEditing(prev=>prev?{...prev,form:{...prev.form,lines:prev.form.lines.map(l=>l.id===id?{...l,...patch}:l)},...(prev.quick&&['quantity','unit','price'].some(key=>Object.hasOwn(patch,key))?{quick:emptyPayment()}:{})}:null);
  }
  function selectedSourceForm(form:OrderForm,resolvesConflict:boolean,lineId?:string){
   if(!editing||!editEditable(editing))return;
@@ -264,7 +278,7 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   const resolved=resolvesConflict&&(sourceConflict?.sourceKind!=='catalog'||remaining.length===0);
   let repeat=editing.repeat;
   if(repeat){const lineIssues={...repeat.lineIssues};if(lineId)delete lineIssues[lineId];repeat={...repeat,lineIssues,clientIssue:lineId?repeat.clientIssue:null};}
-  setEditing({...editing,form:resolved?{...form,opId:crypto.randomUUID()}:form,...(repeat?{repeat}:{})});
+  setEditing({...editing,form:resolved?{...form,opId:crypto.randomUUID()}:form,...(repeat?{repeat}:{}),...(editing.quick?{quick:emptyPayment()}:{})});
   if(resolvesConflict)setSourceConflictLines(remaining);
   if(resolved){setSourceConflict(null);setError('');setSuccess('Источник выбран явно. Проверьте поля и сохраните заказ.');}
  }
@@ -290,14 +304,18 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   const line=editing.form.lines.find(row=>row.id===lineId);
   selectedSourceForm({...editing.form,lines:editing.form.lines.filter(row=>row.id!==lineId)},!!line&&resolvesCatalogLine(line),lineId);
  }
- async function executeCreate(attempt:OrderCreationAttempt){
-  if(returnPending.current||returnForm||!begin())return;
+ function changeQuickPayment(patch:Partial<QuickPayment>){
+  if(editing?.quick&&editEditable(editing))setEditing({...editing,quick:{...editing.quick,...patch}});
+ }
+ async function executeCreate(attempt:CreateAttempt,retry=false){
+  if((retry?failedCreateRef.current!==attempt:failedCreateRef.current!==null)||returnPending.current||returnForm||!begin())return;
   try{
    if(!demo&&!store)throw new Error('Локальные данные недоступны.');
-   const next=demo?createOrder(attempt.input):await store!.createLocalOrder(attempt.input,attempt.opId);
+   const quick=attempt.received!==undefined;if(quick&&demo)throw new Error('Быстрая продажа доступна в локальном бизнесе.');
+   const next=demo?createOrder(attempt.input):quick?await store!.completeLocalQuickSale(attempt.input,attempt.opId,attempt.received!):await store!.createLocalOrder(attempt.input,attempt.opId);
    if(!scopeCurrent())return;
-   upsert(next);setFailedCreate(null);setSourceConflict(null);setSourceConflictLines([]);setEditing(null);setSelectedId(next.id);setSuccess(demo?'Черновик создан в демо.':'Черновик сохранён на устройстве.');notify();
-  }catch(e){if(!scopeCurrent())return;if(e instanceof OrderSourceConflictError)reportSourceConflict(e);else{setError(errorText(e));if(!demo)setFailedCreate(attempt);}pendingRefresh.current=true;}
+   upsert(next);setFailedCreate(null);setSourceConflict(null);setSourceConflictLines([]);setEditing(null);setSelectedId(next.id);setSuccess(quick?'Продажа сохранена на устройстве.':demo?'Черновик создан в демо.':'Черновик сохранён на устройстве.');notify(quick);
+  }catch(e){if(!scopeCurrent())return;if(e instanceof OrderSourceConflictError)reportSourceConflict(e);else if(e instanceof QuickSaleRejectedError){setError(e.message+' Продажа не сохранена. Проверьте данные.');setFailedCreate(null);}else{setError(errorText(e));if(!demo)setFailedCreate(attempt);}pendingRefresh.current=true;}
   finally{end();}
  }
  async function saveForm(event:FormEvent){
@@ -308,6 +326,10 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
     const command=commandFor(existing,orderEditAction(form,businessId,detailsOnly),form.opId);
     applyOrderCommand(existing,command); // Validate before persistence.
     if(await runCommand(command)&&scopeCurrent())setEditing(null);
+   }else if(editing.quick){
+    const attempt=captureOrderCreation(form,businessId),received=quickReceived(editing.quick,orderSummary(createOrder(attempt.input)).total);
+    if(received===null){setError('Укажите подтверждённый способ и сумму полученной оплаты.');return;}
+    await executeCreate({...attempt,received});
    }else await executeCreate(captureOrderCreation(form,businessId));
   }catch(e){setError(errorText(e));}
  }
@@ -339,7 +361,7 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
  }
  function clearPhysicalReturn(){returnPending.current=null;setFailedReturn(null);setReturnForm(null);}
  async function runPhysicalReturn(command:StockReturnCommand){
-  if(failedCommand||failedCreate||returnPending.current&&returnPending.current!==command||!begin())return;
+  if(failedCommand||failedCreateRef.current||returnPending.current&&returnPending.current!==command||!begin())return;
   returnPending.current=command;setFailedReturn(command);
   try{
    if(!store||demo)throw new Error('Локальные данные склада недоступны.');
@@ -429,7 +451,7 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
  if(!listCurrent)return <><div className="heading"><h1>Заказы</h1></div>{activeScope.current===scope&&!loading&&loadError?<div className="notice error" role="alert">{loadError}<button className="btn secondary" onClick={()=>void refresh()}>Повторить загрузку</button></div>:<p role="status">Загружаем заказы…</p>}</>;
  const affectedPositions=editing?.form.lines.flatMap((line,index)=>sourceConflictLines.includes(line.id)?[`${index+1}: ${line.catalogSnapshot?.name??line.label}`]:[])??[];
  const sourceConflictCaption=sourceConflict?.sourceKind==='client'?`Клиент: ${editing?.form.clientSnapshot?.name??'выбранная запись'}`:affectedPositions.length?`Позиции: ${affectedPositions.join(', ')}`:'';
- const alerts=<>{error&&<div className="notice error" role="alert">{error}</div>}{success&&<div className="notice" role="status">{success}</div>}{sourceConflict&&<div className="notice"><strong>Источник требует проверки</strong>{sourceConflictCaption&&<p>{sourceConflictCaption}</p>}<p>Обновление списка не меняет выбранный снимок и согласованную цену. Выберите источник заново или явно отвяжите его.</p><button type="button" className="btn secondary" disabled={parentBusy||busy||choices.loading} onClick={()=>void refreshSources()}>Обновить справочники</button></div>}{failedCommand&&<section className="card"><h2>Проверьте сохранение</h2><p className="muted">Не отправляйте новую операцию, пока не проверена предыдущая.</p><div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void runCommand(failedCommand)}>Повторить ту же операцию</button>{!demo&&<button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void reviewFailed()}>Сверить с базой</button>}</div></section>}{failedCreate&&<section className="card"><h2>Проверьте создание заказа</h2><p className="muted">Результат не подтверждён. Повтор с теми же данными не создаст второй заказ.</p><button type="button" className="btn secondary" disabled={parentBusy||busy} onClick={()=>void executeCreate(failedCreate)}>Повторить ту же операцию</button></section>}{failedReturn&&busy&&<p role="status">Проверяем или сохраняем физический возврат…</p>}{failedReturn&&!busy&&<section className="card"><h2>Проверьте физический возврат</h2><p>Результат записи склада не подтверждён. Не создавайте другой возврат до проверки.</p><div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void runPhysicalReturn(failedReturn)}>Повторить тот же физический возврат</button><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void reviewPhysicalReturn()}>Сверить возврат с базой</button></div></section>}</>;
+ const alerts=<>{error&&<div className="notice error" role="alert">{error}</div>}{success&&<div className="notice" role="status">{success}</div>}{sourceConflict&&<div className="notice"><strong>Источник требует проверки</strong>{sourceConflictCaption&&<p>{sourceConflictCaption}</p>}<p>Обновление списка не меняет выбранный снимок и согласованную цену. Выберите источник заново или явно отвяжите его.</p><button type="button" className="btn secondary" disabled={parentBusy||busy||choices.loading} onClick={()=>void refreshSources()}>Обновить справочники</button></div>}{failedCommand&&<section className="card"><h2>Проверьте сохранение</h2><p className="muted">Не отправляйте новую операцию, пока не проверена предыдущая.</p><div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void runCommand(failedCommand)}>Повторить ту же операцию</button>{!demo&&<button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void reviewFailed()}>Сверить с базой</button>}</div></section>}{failedCreate&&<section className="card"><h2>{failedCreate.received!==undefined?'Проверьте сохранение быстрой продажи':'Проверьте создание заказа'}</h2><p className="muted">Результат не подтверждён. Повтор с теми же данными не создаст второй заказ.</p><button type="button" className="btn secondary" disabled={parentBusy||busy} onClick={()=>void executeCreate(failedCreate,true)}>Повторить ту же операцию</button></section>}{failedReturn&&busy&&<p role="status">Проверяем или сохраняем физический возврат…</p>}{failedReturn&&!busy&&<section className="card"><h2>Проверьте физический возврат</h2><p>Результат записи склада не подтверждён. Не создавайте другой возврат до проверки.</p><div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void runPhysicalReturn(failedReturn)}>Повторить тот же физический возврат</button><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void reviewPhysicalReturn()}>Сверить возврат с базой</button></div></section>}</>;
  const locked=parentBusy||busy||!!failedCommand||!!failedCreate||!!failedReturn;
 
  if(editConflict){
@@ -441,25 +463,25 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   return <><div className="heading"><div><h1>Заказ изменился в другом окне</h1><p className="muted">Ничего не перезаписано. Сравните версии перед решением.</p></div></div>{alerts}<div className="grid card-grid">{show('При открытии',editConflict.original)}{show('Сейчас в базе',editConflict.current)}{show('Ваш вариант',editConflict.proposed)}</div>{editConflict.actual.confirmed&&<div className="notice">Заказ уже подтверждён: состав и количество останутся как в базе, даже если вы сохраните свои детали.</div>}<div className="actions"><button className="btn secondary" disabled={locked} onClick={()=>choose('current')}>Загрузить актуальные данные</button><button className="btn" disabled={locked} onClick={()=>choose('proposed')}>{editConflict.actual.confirmed?'Оставить мои название, срок, комментарий и клиента':'Оставить мой вариант для проверки'}</button></div></>;
  }
  if(editing){
-  const form=editing.form,preview=createOrderPreview(form,businessId);
+  const form=editing.form,preview=createOrderPreview(form,businessId),quick=editing.quick,received=quick?quickReceived(quick,preview?.total??null):null;
   const knownClients=demo?demoEntries.filter((entry):entry is Client=>'phone'in entry):choices.clients;
   const knownCatalog=demo?demoEntries.filter((entry):entry is CatalogItem=>'priceRule'in entry):choices.catalog;
   const clientOptions=knownClients?searchClients(knownClients.filter(row=>row.businessId===businessId),sourceSearch):[];
-  const activeCatalog=knownCatalog?filterCatalog(knownCatalog.filter(row=>row.businessId===businessId),'active',''):[];
+  const activeCatalog=knownCatalog?filterCatalog(knownCatalog.filter(row=>row.businessId===businessId&&(!quick||row.kind==='product'||row.kind==='service')),'active',''):[];
   const unresolvedLegacyClient=form.clientId!==null&&form.clientSnapshot===null;
-  return <><div className="heading"><div><h1>{editing.repeat?'Повтор заказа: новый черновик':editing.existing?'Изменить заказ':'Новый заказ'}</h1><p className="muted">{editing.detailsOnly?'Редактируются название, срок, комментарий и клиент.':'Можно оформить вручную без клиента и каталога.'}</p></div><button className="btn secondary" disabled={locked} onClick={discardEdit}>Назад</button></div>{alerts}
+  return <><div className="heading"><div><h1>{quick?'Быстрая продажа':editing.repeat?'Повтор заказа: новый черновик':editing.existing?'Изменить заказ':'Новый заказ'}</h1><p className="muted">{quick?'Для уже переданных товаров и оказанных услуг, без клиента. Рецепты и наборы оформляйте обычным заказом.':editing.detailsOnly?'Редактируются название, срок, комментарий и клиент.':'Можно оформить вручную без клиента и каталога.'}</p></div><button className="btn secondary" disabled={locked} onClick={discardEdit}>Назад</button></div>{alerts}
   {editing.repeat&&<div className="notice">Это новый заказ с актуальными ценами. Проверьте количество и цены. Прежний срок, комментарий, оплата, исполнение и резерв не переносятся.</div>}
   <section className="card"><form className="form" onSubmit={saveForm}>
    <label>Название заказа (необязательно)<input value={form.title} maxLength={200} disabled={locked} onChange={e=>changeField('title',e.target.value)}/></label>
-   <label>Срок выполнения (необязательно)<input type="date" value={form.dueDate} disabled={locked} onChange={e=>changeField('dueDate',e.target.value)}/></label>
+   {!quick&&<label>Срок выполнения (необязательно)<input type="date" value={form.dueDate} disabled={locked} onChange={e=>changeField('dueDate',e.target.value)}/></label>}
    <label>Комментарий<textarea value={form.notes} maxLength={2000} disabled={locked} onChange={e=>changeField('notes',e.target.value)}/></label>
-   <fieldset className="order-line-form"><legend>Клиент (необязательно)</legend><p><strong>{clientCaption(form)}</strong></p>{sourceConflict?.sourceKind==='client'&&<p className="notice error">Требуется заново выбрать или отвязать клиента: {form.clientSnapshot?.name??'выбранная запись'}.</p>}{unresolvedLegacyClient&&<p className="notice">Старая ссылка не подтверждена. Выберите клиента или очистите связь.</p>}
+   {!quick&&<fieldset className="order-line-form"><legend>Клиент (необязательно)</legend><p><strong>{clientCaption(form)}</strong></p>{sourceConflict?.sourceKind==='client'&&<p className="notice error">Требуется заново выбрать или отвязать клиента: {form.clientSnapshot?.name??'выбранная запись'}.</p>}{unresolvedLegacyClient&&<p className="notice">Старая ссылка не подтверждена. Выберите клиента или очистите связь.</p>}
     {editing.repeat?.clientIssue&&<div className="notice"><p>Прежний клиент недоступен или его старая ссылка не подтверждена. Выберите клиента из справочника либо продолжите без него.</p><button type="button" className="btn secondary" disabled={locked} onClick={()=>chooseClient(null)}>Продолжить без клиента</button></div>}
     <label>Поиск клиента<input type="search" value={sourceSearch} disabled={locked} placeholder="Имя или телефон" onChange={e=>setSourceSearch(e.target.value)}/></label>
     <label>Выбрать клиента<select value="" disabled={locked||choices.loading||!clientOptions.length} onChange={e=>{const selected=clientOptions.find(row=>row.id===e.target.value);if(selected)chooseClient(selected);}}><option value="">Выбрать из справочника</option>{clientOptions.map(row=><option key={row.id} value={row.id}>{row.name}{row.phone?' · '+row.phone:''}</option>)}</select></label>
     {choices.loading&&!demo?<p role="status">Загружаем справочники…</p>:knownClients===null?<div className="notice error">Справочник клиентов недоступен. Можно продолжить без новой связи. {choices.clientError}<button type="button" className="btn secondary" disabled={locked} onClick={()=>void refreshSources()}>Повторить загрузку</button></div>:knownClients.length===0?<p className="muted">В справочнике пока нет клиентов.</p>:!clientOptions.length?<p className="muted">Нет клиентов по поиску.</p>:null}
     {form.clientId!==null&&<button type="button" className="btn secondary" disabled={locked} onClick={()=>chooseClient(null)}>Убрать связь с клиентом</button>}
-   </fieldset>
+   </fieldset>}
    {!editing.detailsOnly&&<><h2>Позиции</h2>
    {knownCatalog===null&&!choices.loading&&<div className="notice error">Каталог недоступен. Можно вводить позиции вручную. {choices.catalogError}<button type="button" className="btn secondary" disabled={locked} onClick={()=>void refreshSources()}>Повторить загрузку</button></div>}
    {form.lines.map((l,i)=>{const catalogOptions=filterCatalog(activeCatalog,'all',catalogSearch[l.id]??'');return <fieldset className="order-line-form" key={l.id}><legend>Позиция {i+1}</legend>
@@ -476,7 +498,14 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
    </fieldset>;})}
    <button className="btn secondary" type="button" disabled={locked} onClick={()=>changeField('lines',[...form.lines,makeLineForm()])}>+ Добавить позицию</button>
    <div className="notice"><strong>Итого: {preview?displayAmount(preview.total):'Проверьте позиции'}</strong></div></>}
-   <button type="submit" className="btn" disabled={locked||!!sourceConflict||unresolvedLegacyClient||repeatReviewNeeded(editing)}>{busy?'Сохраняем…':editing.existing?'Сохранить изменения':'Сохранить заказ как черновик'}</button>
+   {quick&&<fieldset className="order-line-form"><legend>Фактическая оплата</legend>
+    <p className="muted">Укажите только уже полученные деньги. Приложение не проводит банковский платёж. Продажа завершит выдачу и спишет учтённые товары; при нехватке ничего не запишется.</p>
+    <label>Полученная оплата<select aria-label="Полученная оплата" value={quick.choice} disabled={locked} onChange={e=>changeQuickPayment({choice:e.target.value as PaymentChoice,amount:''})}><option value="">Выберите вариант</option><option value="full">Получена полностью</option><option value="partial">Получена частично</option><option value="none">Не получена</option></select></label>
+    {quick.choice==='partial'&&<label>Фактически получено, ₽<input aria-label="Фактически получено, ₽" value={quick.amount} inputMode="decimal" disabled={locked} onChange={e=>changeQuickPayment({amount:e.target.value})}/></label>}
+    {received!==null&&preview?.total!==null&&preview&&<p><strong>Получено: {formatMoney(received)}</strong> · Осталось получить: {formatMoney(preview.total-received)}</p>}
+    {quick.choice==='partial'&&received===null&&<p className="muted">Введите фактическую сумму больше нуля и меньше итога продажи.</p>}
+   </fieldset>}
+   <button type="submit" className="btn" disabled={locked||!!sourceConflict||unresolvedLegacyClient||repeatReviewNeeded(editing)||!!quick&&received===null}>{busy?'Сохраняем…':quick?'Подтвердить продажу':editing.existing?'Сохранить изменения':'Сохранить заказ как черновик'}</button>
   </form></section></>;
  }
  if(selected){
@@ -530,7 +559,7 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   {selected.payments.length>0&&<section className="card"><h2>История оплат</h2>{selected.payments.map(p=><p key={p.operationId}>{p.kind==='received'?'Получено':'Возвращено'}: <strong>{formatMoney(p.amount)}</strong></p>)}</section>}
   </>;
  }
- return <><div className="heading"><div><h1>Заказы</h1><p className="muted">{demo?'Демо-заказы не затрагивают реальный бизнес.':'Локальный журнал заказов и оплат'}</p></div>{orders.length>0&&<button className="btn" disabled={parentBusy||loading||!!loadError||busy} onClick={openNew}>+ Новый заказ</button>}</div>{alerts}
+ return <><div className="heading"><div><h1>Заказы</h1><p className="muted">{demo?'Демо-заказы не затрагивают реальный бизнес.':'Локальный журнал заказов и оплат'}</p></div><div className="actions">{orders.length>0&&<button className="btn" disabled={parentBusy||loading||!!loadError||busy} onClick={openNew}>+ Новый заказ</button>}{!demo&&<button className="btn secondary" disabled={parentBusy||loading||!!loadError||busy} onClick={openQuickSale}>+ Быстрая продажа</button>}</div></div>{alerts}
  {loadError&&<div className="notice error" role="alert">{loadError}<button className="btn secondary" onClick={()=>void refresh()}>Повторить загрузку</button></div>}
  {loading&&<p role="status">Загружаем заказы…</p>}
  {!loading&&!loadError&&<><section className="card order-filter"><div className="actions"><button className="btn secondary" aria-pressed={mode==='list'} onClick={()=>setMode('list')}>Список</button><button className="btn secondary" aria-pressed={mode==='board'} onClick={()=>setMode('board')}>Доска</button></div><label>Поиск<input type="search" value={search} onChange={e=>setSearch(e.target.value)} placeholder="Название или позиция"/></label><label>Статус<select value={filter} onChange={e=>setFilter(e.target.value as OrderFilter)}><option value="all">Все заказы</option>{ORDER_STATUSES.map(s=><option key={s.id} value={s.id}>{s.label}</option>)}</select></label></section>

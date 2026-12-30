@@ -32,6 +32,13 @@ function creationFingerprint(initial:OrderInput):string{
  if(!initial.clientSnapshot&&!initial.lines.some(line=>line.catalogSnapshot))return JSON.stringify(legacy);
  return JSON.stringify([...legacy,{clientSnapshot:initial.clientSnapshot??null,lineCatalogSnapshots:initial.lines.map(line=>line.catalogSnapshot??null)}]);
 }
+/** Canonical creation envelope shared by drafts and atomic completed sales. */
+export function prepareOrderCreation(input:OrderInput,opId:string){
+ const order=createOrder(input),initial=normalizedInitial(order),businessId=order.businessId;
+ const receipt:Receipt={businessId,opId:id(opId),orderId:order.id,kind:'create',fingerprint:creationFingerprint(initial),revision:0};
+ const record:RecordEnvelope={businessId,orderId:order.id,creationOpId:receipt.opId,operationKeys:[opKey(businessId,receipt.opId)],initial,events:[]};
+ return {order,record,receipt};
+}
 function integrityError():Error{return new Error('История заказа и журнал подтверждений не совпадают. Данные не изменены.');}
 function verifyReceipt(actual:unknown,expected:Receipt,checkRevision:boolean):boolean{
  if(actual===undefined)return false;
@@ -242,8 +249,7 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
  return {
   createLocalOrder:(input,opId)=>run<Order>(true,(ctx,finish)=>{
    if(input.businessId!==ctx.businessId)throw new Error('Заказ относится к другому бизнесу.');
-   const order=createOrder(input),initial=normalizedInitial(order);
-   const receipt:Receipt={businessId:ctx.businessId,opId:id(opId),orderId:order.id,kind:'create',fingerprint:creationFingerprint(initial),revision:0};
+   const {order,record,receipt}=prepareOrderCreation(input,opId);
    ctx.read(ctx.operations.get([ctx.businessId,receipt.opId]),rawReceipt=>{
     const repeated=matches(rawReceipt,receipt);
     checkAllocation(ctx,receipt.opId,repeated,()=>readEnvelope(ctx,order.id,existing=>{
@@ -253,7 +259,7 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
      }
      if(existing!==null)throw new Error('Заказ с таким идентификатором уже существует.');
      attestNewSources(ctx,null,order,()=>{
-      ctx.orders.add({businessId:ctx.businessId,orderId:order.id,creationOpId:receipt.opId,operationKeys:[opKey(ctx.businessId,receipt.opId)],initial,events:[]} satisfies RecordEnvelope);
+      ctx.orders.add(record);
       ctx.operations.add(receipt);
       finish(order);
      });

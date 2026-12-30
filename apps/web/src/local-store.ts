@@ -5,7 +5,7 @@ import { createDirectoryStores,makeDirectoryStore,type LocalDirectoryStore } fro
 import {createStockStore,type LocalStockStore} from './stock-store.ts';
 import {createCostingStore,type LocalCostingStore} from './costing-store.ts';
 import {makeFullBackupStore,validateBackup,hasStockOrderMetadata,readRestoreGeneration,RESTORE_GENERATION_KEY,RestoreGenerationError,type TransactionGuard,type TransactionRead,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type FullBackupV4,type SettingsBackup,type BackupPreview} from './local-backup.ts';
-export {validateBackup,RestoreGenerationError,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type FullBackupV4,type SettingsBackup,type BackupPreview} from './local-backup.ts';
+export {validateBackup,RestoreGenerationError,QuickSaleRejectedError,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type FullBackupV4,type SettingsBackup,type BackupPreview} from './local-backup.ts';
 
 export type StateRecord = { readonly revision: number; readonly state: WorkspaceState };
 export type SetupDraft = { readonly name: string; readonly profile: ProfileId };
@@ -60,6 +60,7 @@ function validateDraft(value: unknown): SetupDraft {
   return { name:value.name,profile:value.profile as ProfileId };
 }
 export interface LocalStore extends LocalOrderStore,LocalDirectoryStore,LocalStockStore,LocalCostingStore {
+  completeLocalQuickSale(input:import('../../../packages/domain/src/orders.ts').OrderInput,opId:string,received:number):Promise<import('../../../packages/domain/src/orders.ts').Order>;
   saveSetupDraft(draft: Partial<SetupDraft>): Promise<void>;
   readSetupDraft(): Promise<SetupDraft | null>;
   readJournal(): Promise<JournalEntry[]>;
@@ -261,7 +262,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
     return {formatVersion:1,state:(await run(false)).state};
   }
   return {
-    ...orderStore,...directoryStore,
+    ...orderStore,...directoryStore,completeLocalQuickSale:fullBackup.completeLocalQuickSale,
     previewLocalCostingApplication:fullBackup.previewLocalCostingApplication,applyLocalCostingToCatalog:fullBackup.applyLocalCostingToCatalog,readLocalCatalogCosting:fullBackup.readLocalCatalogCosting,
     saveLocalCosting:fullBackup.saveLocalCosting,readLocalCosting:fullBackup.readLocalCosting,readLocalCostingVersions:fullBackup.readLocalCostingVersions,listLocalCostings:fullBackup.listLocalCostings,
     readLocalStock:fullBackup.readLocalStock,readLocalStockDirectory:fullBackup.readLocalStockDirectory,readLocalOrderStock:fullBackup.readLocalOrderStock,readLocalOrderStockSnapshot:fullBackup.readLocalOrderStockSnapshot,applyLocalStock:fullBackup.applyLocalStock,applyLocalStockReturn:fullBackup.applyLocalStockReturn,
