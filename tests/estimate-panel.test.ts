@@ -8,6 +8,7 @@ import {transformWithOxc} from 'vite';
 import {isValidElement} from 'react';
 import {IDBFactory} from 'fake-indexeddb';
 import {openLocalStore,type LocalStore} from '../apps/web/src/local-store.ts';
+import {openDirectoryXlsx} from '../apps/web/src/directory-xlsx.ts';
 import {estimateReceiptStatus,type EstimateAttempt} from '../apps/web/src/estimate-view.ts';
 import {createWorkspace} from '../packages/domain/src/workspace.ts';
 
@@ -38,7 +39,7 @@ test('actual estimate UI creates and reviews material packaging/labor in zones, 
  await real.updateState(s=>createWorkspace(s,'biz','QA','repair'));const before=await real.exportBackup(3);
  let calls=0,lost=true,dirty=false,busy=false;
  const proxy:LocalStore={...real,saveLocalEstimate:async(input,expected,op)=>{calls++;const result=await real.saveLocalEstimate(input,expected,op);if(lost)throw Error('QA lost acknowledgment');return result;}};
- component=()=>Panel({store:proxy,businessId:'biz',demo:false,parentBusy:false,isParentBusy:()=>false,onInteractionState:(d,b)=>{dirty=d;busy=b;}});
+ component=()=>Panel({store:proxy,businessId:'biz',businessName:'QA',demo:false,parentBusy:false,isParentBusy:()=>false,onInteractionState:(d,b)=>{dirty=d;busy=b;}});
  Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];
  try{
   await until(()=>!!button('Новая смета')&&!button('Новая смета')!.props.disabled);
@@ -66,7 +67,7 @@ test('actual estimate UI refreshes a replaced historical version even when the l
  const replacement=await other.saveLocalEstimate({...initial,name:'QA Замена истории'},null,'e0');await other.saveLocalEstimate({...initial,revision:1,name:'QA Последняя'},replacement,'e1');
  const archive=await other.exportBackup(4);other.close();
  let focus=()=>{};Object.assign(globalThis,{window:{addEventListener(type:string,handler:()=>void){if(type==='focus')focus=handler;},removeEventListener(){},confirm(){return true;}}});slots=[];
- component=()=>Panel({store:real,businessId:'biz',demo:false,parentBusy:false,isParentBusy:()=>false,onInteractionState(){}});
+ component=()=>Panel({store:real,businessId:'biz',businessName:'QA',demo:false,parentBusy:false,isParentBusy:()=>false,onInteractionState(){}});
  try{
   await until(()=>has('QA Последняя')&&!!button('Открыть'));click('Открыть');await until(()=>!!button('Новая версия из последней')&&!button('Новая версия из последней')!.props.disabled);
   change('Версия сметы','0','select');assert.ok(has('QA Старая')&&has('Историческая версия'));
@@ -83,7 +84,7 @@ test('actual lost acknowledgement cannot be proved by same final estimate and op
  const line={id:'w',kind:'labor',zone:'QA',label:'Работа',unit:'hour',quantityMilli:1000,rate:{amount:1000,basisQuantityMilli:1000}} as const;
  const initial={businessId:'biz',id:'estimate',revision:0,name:'QA История A',lines:[line]},first=await real.saveLocalEstimate(initial,null,'e0');const captured:{attempt?:EstimateAttempt}={};let calls=0;
  const proxy:LocalStore={...real,saveLocalEstimate:async(input,expected,opId)=>{calls++;const snapshot=await real.saveLocalEstimate(input,expected,opId);captured.attempt={input,expected,opId,snapshot};throw Error('QA lost acknowledgment');}};
- component=()=>Panel({store:proxy,businessId:'biz',demo:false,parentBusy:false,isParentBusy:()=>false,onInteractionState(){}});
+ component=()=>Panel({store:proxy,businessId:'biz',businessName:'QA',demo:false,parentBusy:false,isParentBusy:()=>false,onInteractionState(){}});
  Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];
  try{
   await until(()=>has('QA История A')&&!!button('Открыть'));click('Открыть');await until(()=>!!button('Новая версия из последней')&&!button('Новая версия из последней')!.props.disabled);
@@ -106,4 +107,37 @@ test('actual lost acknowledgement cannot be proved by same final estimate and op
   await until(()=>has('Новая версия сметы')&&button('Сохранить версию')?.props.disabled===true&&has('Версия сметы изменилась'));
   assert.equal(field('Название сметы').props.value,a.snapshot.name);submit();assert.equal(calls,1);assert.deepEqual(await real.exportBackup(4),restored);
  }finally{for(const s of slots)s.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
+
+test('actual estimate export downloads the selected historical XLSX once; retired version callback and restore with same identity produce no file',async()=>{
+ const Panel=await loadPanel(),factory=new IDBFactory(),real=await openLocalStore(factory,'estimate-export');
+ await real.updateState(s=>createWorkspace(s,'biz','QA','repair'));
+ const line={id:'w',kind:'labor',zone:'QA',label:'=Работа',unit:'hour',quantityMilli:1000,rate:{amount:1200,basisQuantityMilli:1000}} as const;
+ const initial={businessId:'biz',id:'estimate',revision:0,name:'QA Старая / смета',lines:[line]},first=await real.saveLocalEstimate(initial,null,'e0');await real.saveLocalEstimate({...initial,revision:1,name:'QA Последняя',lines:[{...line,rate:{...line.rate,amount:null}}]},first,'e1');
+ const other=await openLocalStore(new IDBFactory(),'estimate-export-other');await other.updateState(s=>createWorkspace(s,'biz','QA','repair'));
+ const alternate=await other.saveLocalEstimate({...initial,name:'QA Подмена',lines:[{...line,label:'QA Чужие данные'}]},null,'e0');await other.saveLocalEstimate({...initial,revision:1,name:'QA Последняя',lines:[{...line,rate:{...line.rate,amount:null}}]},alternate,'e1');const replacement=await other.exportBackup(4);other.close();
+ const baseline=await real.exportBackup(4);let reads=0,release:()=>void=()=>{},gate=Promise.resolve(),hold=false,businessName='QA';
+ const proxy:LocalStore={...real,readLocalEstimateDocumentSnapshot:async(id,revision)=>{reads++;if(hold)await gate;return real.readLocalEstimateDocumentSnapshot(id,revision);}};
+ component=()=>Panel({store:proxy,businessId:'biz',businessName,demo:false,parentBusy:false,isParentBusy:()=>false,onInteractionState(){}});
+ const blobs:Blob[]=[],downloads:{name:string;href:string}[]=[],oldCreate=URL.createObjectURL,oldRevoke=URL.revokeObjectURL;
+ URL.createObjectURL=(blob:Blob)=>{blobs.push(blob);return 'blob:qa-'+blobs.length;};URL.revokeObjectURL=()=>{};
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}},document:{body:{append(){}},createElement(tag:string){assert.equal(tag,'a');return {href:'',download:'',click(){downloads.push({name:this.download,href:this.href});},remove(){}};}}});slots=[];
+ try{
+  await until(()=>has('QA Последняя')&&!!button('Открыть'));click('Открыть');await until(()=>!!button('Скачать XLSX')&&!button('Скачать XLSX')!.props.disabled);
+  change('Версия сметы','0','select');const stale=button('Скачать XLSX')!;
+  change('Версия сметы','1','select');(stale.props.onClick as ()=>void)();await tick();assert.equal(reads,0);assert.equal(downloads.length,0);
+  change('Версия сметы','0','select');hold=true;gate=new Promise<void>(ok=>{release=ok;});const current=button('Скачать XLSX')!;const trigger=current.props.onClick as ()=>void;
+  trigger();trigger();await until(()=>reads===1);assert.equal(downloads.length,0);release();
+  await until(()=>has('XLSX сформирован')&&downloads.length===1);assert.equal(reads,1);assert.match(downloads[0].name,/версия 0\.xlsx$/);assert.equal(blobs[0].type,'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  const book=await openDirectoryXlsx(new Uint8Array(await blobs[0].arrayBuffer()));assert.equal(book.readSheet('Итоги').rows[0][1],first.name);assert.equal(book.readSheet('Итоги').rows[3][1],'0');assert.equal(book.readSheet('Позиции').rows[1][2],line.label);assert.equal(book.readSheet('Позиции').rows[1][13],'12');
+  assert.deepEqual(await real.exportBackup(4),baseline);
+  hold=true;gate=new Promise<void>(ok=>{release=ok;});click('Скачать XLSX');await until(()=>reads===2);await real.restoreBackup(replacement,await real.previewBackup(replacement));const restored=await real.exportBackup(4);release();
+  await until(()=>has('Актуальность сметы не подтверждена')&&has('QA Подмена'));assert.equal(downloads.length,1);assert.deepEqual(await real.exportBackup(4),restored);
+  gate=new Promise<void>(ok=>{release=ok;});click('Скачать XLSX');await until(()=>reads===3);
+  await real.updateState(s=>({...s,workspace:{...s.workspace!,name:'QA Новое имя бизнеса'}}));businessName='QA Новое имя бизнеса';render();const renamed=await real.exportBackup(4);release();
+  await until(()=>has('Скачивание отменено')&&!button('Скачать XLSX')?.props.disabled);assert.equal(downloads.length,1);
+  hold=false;click('Скачать XLSX');await until(()=>downloads.length===2&&has('XLSX сформирован'));
+  const currentBook=await openDirectoryXlsx(new Uint8Array(await blobs[1].arrayBuffer()));assert.equal(currentBook.readSheet('Итоги').rows[0][1],'QA Подмена');assert.equal(currentBook.readSheet('Итоги').rows[1][1],businessName);
+  assert.deepEqual(await real.exportBackup(4),renamed);
+ }finally{URL.createObjectURL=oldCreate;URL.revokeObjectURL=oldRevoke;for(const s of slots)s.cleanup?.();Reflect.deleteProperty(globalThis,'window');Reflect.deleteProperty(globalThis,'document');real.close();}
 });

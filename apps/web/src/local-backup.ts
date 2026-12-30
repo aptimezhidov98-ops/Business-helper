@@ -4,7 +4,7 @@ import {snapshotClient} from '../../../packages/domain/src/clients.ts';
 import {snapshotCatalogItem,type CatalogItem} from '../../../packages/domain/src/catalog.ts';
 import {createStockLedger,applyStockCommandV2,stockSummaryV2,type StockCommand,type StockLedger,type StockLedgerV2,type StockReservation,type MaterialReservation} from '../../../packages/domain/src/stock.ts';
 import {STOCK_STORE,assertManualStockAction,validateStockArchive,type StockReturnCommand} from './stock-store.ts';
-import {COSTING_STORE,costingId,planCostingVersion,planEstimateVersion,isCostingVersion,isEstimateVersion,validateCostingArchive,planCostingApplication,assertAppliedCost,effectiveCostRef,effectiveCostRefs,type CalculationVersion,type CostingApplication,type CostingRef,type CostingApplicationView} from './costing-store.ts';
+import {COSTING_STORE,costingId,planCostingVersion,planEstimateVersion,isCostingVersion,isEstimateVersion,validateCostingArchive,planCostingApplication,assertAppliedCost,effectiveCostRef,effectiveCostRefs,type CalculationVersion,type EstimateDocumentSnapshot,type CostingApplication,type CostingRef,type CostingApplicationView} from './costing-store.ts';
 import type {EstimateInput,EstimateSnapshot} from '../../../packages/domain/src/estimate.ts';
 import type {CostingInput,CostingSnapshot} from '../../../packages/domain/src/costing.ts';
 import {nonNegativeInteger} from '../../../packages/domain/src/money.ts';
@@ -519,6 +519,11 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
   }),
   listLocalEstimates:()=>run<readonly EstimateSnapshot[]>(false,(_tx,current,finish)=>{
    if(!current.value.state.workspace)throw new Error('Сначала создайте бизнес.');const latest=new Map<string,EstimateSnapshot>();for(const {snapshot} of costingVersions(current.value).filter(isEstimateVersion))latest.set(snapshot.id,snapshot);finish(Object.freeze([...latest.values()]));
+  }),
+  readLocalEstimateDocumentSnapshot:(id:string,revision:number)=>run<EstimateDocumentSnapshot>(false,(_tx,current,finish)=>{
+   costingId(id);nonNegativeInteger(revision,'Версия сметы');const workspace=current.value.state.workspace;if(!workspace)throw new Error('Сначала создайте бизнес.');
+   const estimate=costingVersions(current.value).filter(isEstimateVersion).find(row=>row.snapshot.id===id&&row.snapshot.revision===revision)?.snapshot??null;
+   finish({businessId:workspace.id,businessName:workspace.name,estimate});
   }),
   readLocalStock:(catalogId:string)=>run<StockLedgerV2|null>(false,(_tx,current,finish)=>{
    if(typeof catalogId!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(catalogId))throw new Error('Некорректный идентификатор склада.');

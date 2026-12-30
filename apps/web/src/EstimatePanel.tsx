@@ -7,7 +7,7 @@ import {formatQuantity} from './order-view.ts';
 import {COSTING_CHANNEL} from './costing-view.ts';
 import {ESTIMATE_UNITS,makeEstimateForm,makeEstimateRow,previewEstimate,captureEstimate,estimateFormCurrent,estimateReceiptStatus,sameEstimate,type EstimateForm,type EstimateRowForm,type EstimateAttempt} from './estimate-view.ts';
 
-type Props={store:LocalStore|null;businessId:string;demo:boolean;parentBusy:boolean;isParentBusy:()=>boolean;onInteractionState:(dirty:boolean,busy:boolean)=>void};
+type Props={store:LocalStore|null;businessId:string;businessName:string;demo:boolean;parentBusy:boolean;isParentBusy:()=>boolean;onInteractionState:(dirty:boolean,busy:boolean)=>void};
 const err=(e:unknown)=>e instanceof Error?e.message:'Не удалось получить смету.';
 const money=(n:number|null)=>n===null?'Неизвестно':formatMoney(n);
 const qty=(n:number,u:EstimateUnit)=>formatQuantity(n)+' '+ESTIMATE_UNITS[u];
@@ -18,10 +18,10 @@ function totals(s:EstimateSnapshot){return <><div className="order-metrics">{amo
 function lineResult(row:EstimateLine){return row.kind==='material'?<div className="notice"><p>Чистый расход: {qty(row.quantityMilli,row.unit)} · С запасом: {row.requiredQuantity.replace('.',',')} {ESTIMATE_UNITS[row.unit]}.</p><p>К закупке: <strong>{qty(row.purchaseQuantityMilli,row.unit)}</strong>{row.packages!==null?' · '+row.packages+' упак.':''}.</p><p>По расходу с запасом: {money(row.consumptionCost)} · Закупка: {money(row.purchaseCost)}.</p></div>:<p>Работы: {qty(row.quantityMilli,row.unit)} · {money(row.purchaseCost)}.</p>;}
 function verifiedHistory(rows:readonly EstimateSnapshot[],id:string,businessId:string){if(!rows.length||rows.some((s,i)=>s.businessId!==businessId||s.id!==id||s.formatVersion!==2||s.revision!==i))throw new Error('История сметы не подтверждена.');return rows;}
 
-export function EstimatePanel({store,businessId,demo,parentBusy,isParentBusy,onInteractionState}:Props){
+export function EstimatePanel({store,businessId,businessName,demo,parentBusy,isParentBusy,onInteractionState}:Props){
  const [list,setList]=useState<readonly EstimateSnapshot[]|null>(null),[history,setHistory]=useState<readonly EstimateSnapshot[]|null>(null),[selected,setSelected]=useState<string|null>(null),[revision,setRevision]=useState<number|null>(null);
  const [form,setForm]=useState<EstimateForm|null>(null),[pending,setPending]=useState<EstimateAttempt|null>(null),[busy,setBusy]=useState(false),[loading,setLoading]=useState(!demo),[error,setError]=useState(''),[notice,setNotice]=useState('');
- const ctx=useRef({store,businessId,demo});ctx.current={store,businessId,demo};
+ const ctx=useRef({store,businessId,businessName,demo});ctx.current={store,businessId,businessName,demo};
  const active=useRef<typeof ctx.current|null>(null),seq=useRef(0),queued=useRef(false),busyRef=useRef(false),channel=useRef<BroadcastChannel|null>(null);
  const listRef=useRef<readonly EstimateSnapshot[]|null>(null),historyRef=useRef<readonly EstimateSnapshot[]|null>(null),selectedRef=useRef<string|null>(null),revisionRef=useRef<number|null>(null),formRef=useRef<EstimateForm|null>(null),pendingRef=useRef<EstimateAttempt|null>(null);
  function current(){const a=active.current,c=ctx.current;return !!a&&!demo&&!c.demo&&a.store===store&&a.businessId===businessId&&c.store===store&&c.businessId===businessId;}
@@ -50,7 +50,7 @@ export function EstimatePanel({store,businessId,demo,parentBusy,isParentBusy,onI
   finally{if(current()&&request===seq.current)setLoading(false);}
  }
  useEffect(()=>{
-  active.current={store,businessId,demo};seq.current++;queued.current=false;busyRef.current=false;setBusy(false);attempt(null);edit(null);select(null);acceptList(null);setError('');setNotice('');
+  active.current={store,businessId,businessName,demo};seq.current++;queued.current=false;busyRef.current=false;setBusy(false);attempt(null);edit(null);select(null);acceptList(null);setError('');setNotice('');
   if(demo){setLoading(false);return()=>{active.current=null;seq.current++;};}
   const own='BroadcastChannel'in window?new BroadcastChannel(COSTING_CHANNEL):null,workspace='BroadcastChannel'in window?new BroadcastChannel('business-helper-local'):null;channel.current=own;
   if(own)own.onmessage=e=>{if(e.data?.businessId===businessId)void refresh();};if(workspace)workspace.onmessage=()=>void refresh();
@@ -83,6 +83,31 @@ export function EstimatePanel({store,businessId,demo,parentBusy,isParentBusy,onI
   try{if(!store)throw new Error('Локальные данные недоступны.');const result=estimateReceiptStatus(await store.exportBackup('full'),a);if(!running(request))return;checked=true;if(result==='committed')saved(a,'Версия уже была сохранена. Повтор не нужен.');else{attempt(null);if(result==='absent')setNotice('Операция не записана. Проверьте актуальные поля.');else setNotice('Сохранение не подтверждено: найдена другая запись или история с этим идентификатором. Проверьте актуальную смету.');}}
   catch(e){if(running(request))setError(err(e));}finally{end(request,checked);}
  }
+ function exportSelection(s:EstimateSnapshot){
+  return current()&&ctx.current.businessName===businessName&&selectedRef.current===s.id&&revisionRef.current===s.revision&&!formRef.current&&!!listRef.current&&historyRef.current?.find(v=>v.revision===s.revision)===s;
+ }
+ async function exportXlsx(s:EstimateSnapshot){
+  if(!idle()||!exportSelection(s))return;const request=begin();if(request===null)return;let reload=false;
+  try{
+   if(!store)throw new Error('Локальные данные недоступны.');
+   const {exportEstimateXlsx}=await import('./directory-xlsx.ts');
+   if(!running(request))return;
+   if(!exportSelection(s)||isParentBusy()){setNotice('Скачивание отменено: выбранная версия или название бизнеса изменились.');return;}
+   // Observe the exact saved version and current seller together, once,
+   // after loading the writer. No await between proof and local download.
+   const observed=await store.readLocalEstimateDocumentSnapshot(s.id,s.revision);
+   if(!running(request))return;
+   if(!exportSelection(s)||isParentBusy()){setNotice('Скачивание отменено: выбранная версия или название бизнеса изменились.');return;}
+   if(observed.businessId!==businessId||observed.businessName!==businessName||!sameEstimate(observed.estimate,s)){
+    reload=true;setNotice('Актуальность сметы не подтверждена. Откройте актуальную версию перед скачиванием.');return;
+   }
+   const bytes=exportEstimateXlsx(s,observed.businessName),name=s.name.replace(/[\\/:*?"<>|\u0000-\u001f]/g,'_').trim().slice(0,80)||'Смета';
+   const url=URL.createObjectURL(new Blob([new Uint8Array(bytes).buffer],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
+   try{const link=document.createElement('a');link.href=url;link.download=name+' — версия '+s.revision+'.xlsx';document.body.append(link);try{link.click();}finally{link.remove();}}
+   finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}
+   setNotice('XLSX сформирован: версия '+s.revision+'. Проверьте загрузки браузера.');
+  }catch(e){if(running(request))setError(err(e));}finally{end(request,reload);}
+ }
  function submit(e:FormEvent,f:EstimateForm){e.preventDefault();if(!idle()||formRef.current!==f)return;try{void execute(captureEstimate(f,listRef.current,businessId,crypto.randomUUID()));}catch(e){setError(err(e));}}
  if(demo)return <><div className="heading"><h1>Документы</h1></div><section className="card">Сметы сохраняются в локальном бизнесе. Демо не читает и не записывает реальные данные.</section></>;
  if(!current())return <><h1>Документы</h1><p role="status">Загружаем сметы…</p></>;
@@ -109,7 +134,7 @@ export function EstimatePanel({store,businessId,demo,parentBusy,isParentBusy,onI
    </form></section></>;
  }
  if(selected)return <><div className="heading"><div><h1>{shown?.name??'Смета'}</h1>{shown&&<p className="muted">Версия {shown.revision} · Смета материалов и работ</p>}</div><button className="btn secondary" disabled={locked} onClick={()=>back(selected)}>К списку</button></div>{alerts}
-  {list&&shown&&latest&&<><section className="card"><label>Версия сметы<select disabled={locked} value={String(shown.revision)} onChange={e=>{if(idle()&&selectedRef.current===selected&&historyRef.current?.some(s=>s.revision===Number(e.target.value))){revisionRef.current=Number(e.target.value);setRevision(revisionRef.current);}}}>{history?.map(s=><option key={s.revision} value={s.revision}>{s.revision}{s.revision===latest.revision?' — последняя':''}</option>)}</select></label><p>{shown.revision===latest.revision?'Сохранённая версия неизменна. Изменения создают новую версию.':'Историческая версия · только просмотр.'}</p><button className="btn" disabled={locked||loading||shown.revision!==latest.revision} onClick={()=>newVersion(shown)}>Новая версия из последней</button></section>
+  {list&&shown&&latest&&<><section className="card"><label>Версия сметы<select disabled={locked} value={String(shown.revision)} onChange={e=>{if(idle()&&selectedRef.current===selected&&historyRef.current?.some(s=>s.revision===Number(e.target.value))){revisionRef.current=Number(e.target.value);setRevision(revisionRef.current);setNotice('');setError('');}}}>{history?.map(s=><option key={s.revision} value={s.revision}>{s.revision}{s.revision===latest.revision?' — последняя':''}</option>)}</select></label><p>{shown.revision===latest.revision?'Сохранённая версия неизменна. Изменения создают новую версию.':'Историческая версия · только просмотр.'}</p><button className="btn" disabled={locked||loading||shown.revision!==latest.revision} onClick={()=>newVersion(shown)}>Новая версия из последней</button><button className="btn secondary" disabled={locked||loading} onClick={()=>void exportXlsx(shown)}>Скачать XLSX</button></section>
   <section className="card"><h2>Итог сметы</h2>{totals(shown)}</section><section className="card"><h2>Материалы и работы</h2>{shown.lines.map(row=><div key={row.id} className="order-line-view"><strong>{row.zone} · {row.label}</strong>{lineResult(row)}<p className="muted">Ставка: {money(row.rate.amount)} за {qty(row.rate.basisQuantityMilli,row.unit)}.</p></div>)}</section></>}
  </>;
  return <><div className="heading"><div><h1>Документы</h1><p className="muted">Сметы материалов и работ</p></div><div className="actions"><button className="btn secondary" disabled={locked||loading} onClick={()=>void refresh()}>Обновить</button><button className="btn" disabled={locked||loading||!list} onClick={newForm}>Новая смета</button></div></div>{alerts}

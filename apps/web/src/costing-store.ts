@@ -7,6 +7,7 @@ import {nonNegativeInteger} from '../../../packages/domain/src/money.ts';
 // One immutable row is both the version and its operation identity. No duplicate head or receipt.
 export const COSTING_STORE='costing_versions';
 export type CostingVersion={readonly opId:string;readonly snapshot:CostingSnapshot};
+export type EstimateDocumentSnapshot={readonly businessId:string;readonly businessName:string;readonly estimate:EstimateSnapshot|null};
 export type EstimateVersion={readonly opId:string;readonly snapshot:EstimateSnapshot};
 export type CalculationSnapshot=CostingSnapshot|EstimateSnapshot;
 export type CalculationVersion={readonly opId:string;readonly snapshot:CalculationSnapshot};
@@ -27,6 +28,7 @@ export interface LocalCostingStore{
  saveLocalEstimate(input:EstimateInput,expected:EstimateSnapshot|null,opId:string):Promise<EstimateSnapshot>;
  readLocalEstimateVersions(id:string):Promise<readonly EstimateSnapshot[]>;
  listLocalEstimates():Promise<readonly EstimateSnapshot[]>;
+ readLocalEstimateDocumentSnapshot(id:string,revision:number):Promise<EstimateDocumentSnapshot>;
 }
 export function createCostingStore(db:IDBDatabase):void{
  if(db.objectStoreNames.contains(COSTING_STORE))return;

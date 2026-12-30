@@ -1,5 +1,7 @@
 /** Pure XLSX conversion. No persistence, network, formula evaluation or UI decisions. */
 import * as XLSX from 'xlsx';
+import type {EstimateSnapshot,EstimateTotals} from '../../../packages/domain/src/estimate.ts';
+import {ESTIMATE_UNITS} from './estimate-view.ts';
 import {createClient} from '../../../packages/domain/src/clients.ts';
 import {createCatalogItem} from '../../../packages/domain/src/catalog.ts';
 import {nonNegativeInteger,parseMoney} from '../../../packages/domain/src/money.ts';
@@ -147,4 +149,35 @@ export function exportDirectoryXlsx(kind:DirectoryKind,entries:readonly Director
  const result=new Uint8Array(XLSX.write(book,{type:'array',bookType:'xlsx',compression:true,bookSST:false}));
  checkGeneratedXlsxZip(result);
  return result;
+}
+
+// Use the same literal string/decimal export path and generated ZIP check as
+// directory files. This is a genuine spreadsheet, not CSV renamed to .xlsx.
+function decimalCell(raw:string,format='0.#######'):ExportCell{
+ const exact=exactDecimal(raw),value=Number(raw);
+ return exact!==null&&exactDecimal(String(value))===exact?{t:'n',v:value,z:format}:stringCell(raw);
+}
+function quantityCell(value:number):ExportCell{
+ const milli=BigInt(nonNegativeInteger(value,'Количество'));
+ return decimalCell((milli/1000n).toString()+'.'+(milli%1000n).toString().padStart(3,'0'));
+}
+const estimateMoney=(value:number|null):ExportCell=>value===null?stringCell('Неизвестно'):amountCell(value);
+const totalsRow=(name:string,value:EstimateTotals):ExportCell[]=>[stringCell(name),estimateMoney(value.consumption.amount),amountCell(value.consumption.knownSubtotal),estimateMoney(value.purchase.amount),amountCell(value.purchase.knownSubtotal),decimalCell(String(value.purchase.unknownCount),'0')];
+/** Export a validated, saved estimate snapshot. Unknown amounts are explicit,
+ * labor has no packaging, and the final total is procurement plus labor. */
+export function exportEstimateXlsx(s:EstimateSnapshot,businessName:string):Uint8Array{
+ if(s.formatVersion!==2||s.kind!=='estimate'||!businessName.trim()||s.lines.length>=XLSX_MAX_ROWS)throw new Error('Смета недоступна для экспорта.');
+ const rows:ExportCell[][]=[['Зона','Вид','Позиция','Ед.','Чистый расход','Запас, %','Расход с запасом','Размер упаковки','Упаковок','К закупке / объём работ','Ставка, ₽','Количество в ставке','По расходу, ₽','К закупке / работы, ₽'].map(stringCell)];
+ for(const line of s.lines)rows.push([stringCell(line.zone),stringCell(line.kind==='material'?'Материал':'Работа'),stringCell(line.label),stringCell(ESTIMATE_UNITS[line.unit]),quantityCell(line.quantityMilli),line.kind==='material'?amountCell(line.reserveBasisPoints):null,decimalCell(line.requiredQuantity),line.kind==='material'&&line.packageQuantityMilli!==null?quantityCell(line.packageQuantityMilli):null,line.packages===null?null:decimalCell(String(line.packages),'0'),quantityCell(line.purchaseQuantityMilli),estimateMoney(line.rate.amount),quantityCell(line.rate.basisQuantityMilli),estimateMoney(line.consumptionCost),estimateMoney(line.purchaseCost)]);
+ const sections=['Раздел / зона','По расходу с запасом и работам, ₽','Известный подытог расхода, ₽','К закупке и работам, ₽','Известный подытог закупки, ₽','Неизвестных ставок'].map(stringCell);
+ const summary:ExportCell[][]=[['Смета материалов и работ',s.name].map(stringCell),['Исполнитель',businessName].map(stringCell),['Идентификатор сметы',s.id].map(stringCell),[stringCell('Версия'),decimalCell(String(s.revision),'0')],
+  [stringCell('Ориентировочная смета, не официальная проектно-сметная документация. Закупка округляется отдельно по каждой строке; суммы и история не изменяются.')],[],sections,totalsRow('Материалы',s.result.materials),totalsRow('Работы',s.result.labor),totalsRow('Итог сметы (закупка + работы)',s.result)];
+ const zoneRows=[sections,...s.result.zones.map(zone=>totalsRow(zone.zone,zone))];
+ const book=XLSX.utils.book_new();
+ const positions=XLSX.utils.aoa_to_sheet(rows),totals=XLSX.utils.aoa_to_sheet(summary),zones=XLSX.utils.aoa_to_sheet(zoneRows);
+ positions['!cols']=[18,13,30,9,16,12,16,17,12,22,14,18,17,20].map(wch=>({wch}));
+ totals['!cols']=[42,34,27,24,28,20].map(wch=>({wch}));zones['!cols']=totals['!cols'];
+ XLSX.utils.book_append_sheet(book,positions,'Позиции');XLSX.utils.book_append_sheet(book,totals,'Итоги');XLSX.utils.book_append_sheet(book,zones,'Зоны');
+ const bytes=new Uint8Array(XLSX.write(book,{type:'array',bookType:'xlsx',compression:true,bookSST:false}));
+ checkGeneratedXlsxZip(bytes);return bytes;
 }
