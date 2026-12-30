@@ -68,3 +68,38 @@ test('repeat order prepares new identities and current prices, never historical 
  assert.deepEqual([unknownPrice.form.lines[0].price,unknownPrice.form.lines[0].cost,unknownPrice.form.lines[0].catalogSnapshot?.catalogVersion,unknownPrice.lineIssues[unknownPrice.form.lines[0].id]],['','',2,undefined]);
  const missingClient=repeatOrderForm(old,'biz',[],[fresh]);assert.equal(missingClient.form.clientId,null);assert.equal(missingClient.clientIssue,'missing');assert.throws(()=>repeatOrderForm(old,'other',[],[]));
 });
+
+test('recent catalog suggestions are at most five unique current active exact links from dated saved orders',async()=>{
+ const {recentCatalogItems}=await import('../apps/web/src/order-view.ts');
+ const {createCatalogItem,updateCatalogItem,snapshotCatalogItem}=await import('../packages/domain/src/catalog.ts');
+ const item=(id:string)=>createCatalogItem({businessId:'biz',id,name:'Old '+id,kind:'product',unit:'piece',unitCost:100,priceRule:{kind:'manual',unitPrice:200}});
+ const [a,b,c,d,e,f,off,missing,legacy,stale]=['a','b','c','d','e','f','off','missing','legacy','stale'].map(item);
+ const newer=updateCatalogItem(a,0,{name:'Current A',unit:'kg',unitCost:null,priceRule:{kind:'manual',unitPrice:654}}),older=stale;
+ const row=(id:string,source?:ReturnType<typeof item>)=>({id,label:source?.name??missing.name,unit:'piece' as const,quantityMilli:1000,unitPrice:123,unitCost:45,...(source?{catalogSnapshot:snapshotCatalogItem(source,'biz')}:{})});
+ const order=(id:string,createdAt:string|null,lines:ReturnType<typeof row>[])=>createOrder({businessId:'biz',id,createdAt,lines});
+ const dated=order('A','2026-12-30T00:00:00.000Z',[row('one',a),row('two',a),row('off',off),row('missing',missing),row('manual'),row('stale',updateCatalogItem(stale,0,{name:'Later'})),row('b',b)]);
+ const sameDate=order('a','2026-12-30T00:00:00.000Z',[row('c',c),row('a',a)]);
+ const previous=order('old','2026-12-29T00:00:00.000Z',[row('d',d),row('e',e),row('f',f)]);
+ const undated=order('undated',null,[row('legacy',legacy)]);
+ const active=[f,legacy,older,e,d,c,b,newer,updateCatalogItem(off,0,{active:false})];
+ const saved=[undated,previous,sameDate,dated],before=structuredClone(saved);
+ const suggestions=recentCatalogItems(saved,active,'biz');
+ assert.deepEqual(suggestions,[newer,b,c,d,e]);
+ assert.equal(suggestions[0].unit,'kg');assert.equal(suggestions[0].unitPrice,654);assert.equal(suggestions[0].unitCost,null);
+ assert.deepEqual(recentCatalogItems([...saved].reverse(),[...active].reverse(),'biz'),suggestions);
+ assert.deepEqual(recentCatalogItems([],active,'biz'),[]);
+ assert.deepEqual(recentCatalogItems([undated],active,'biz'),[]);
+ assert.deepEqual(recentCatalogItems([dated],[], 'biz'),[]);
+ assert.deepEqual(recentCatalogItems(saved,active,'other'),[]);
+ assert.deepEqual(saved,before);
+});
+
+test('recent catalog uses chronology for every valid ISO creation timestamp, including extended years',async()=>{
+ const {recentCatalogItems}=await import('../apps/web/src/order-view.ts');
+ const {createCatalogItem,snapshotCatalogItem}=await import('../packages/domain/src/catalog.ts');
+ const item=(id:string)=>createCatalogItem({businessId:'biz',id,name:id,kind:'product',unit:'piece',unitCost:null,priceRule:{kind:'manual',unitPrice:200}});
+ const [old,normal,future,futureTie]=['old','normal','future','futureTie'].map(item);
+ const saved=(id:string,createdAt:string,source:ReturnType<typeof item>)=>createOrder({businessId:'biz',id,createdAt,lines:[{id:'one',label:source.name,unit:'piece',quantityMilli:1000,unitPrice:200,unitCost:null,catalogSnapshot:snapshotCatalogItem(source,'biz')}]});
+ const orders=[saved('old','-000001-01-01T00:00:00.000Z',old),saved('normal','2026-12-30T00:00:00.000Z',normal),saved('a','+010000-01-01T00:00:00.000Z',futureTie),saved('A','+010000-01-01T00:00:00.000Z',future)];
+ assert.deepEqual(recentCatalogItems(orders,[old,normal,future,futureTie],'biz'),[future,futureTie,normal,old]);
+});

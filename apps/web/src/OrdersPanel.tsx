@@ -7,7 +7,7 @@ import {demandQuantityDisplay,type DemandAmount,type DemandSource,type Unresolve
 import {approveMaterialPlan,materialProductionNorm,prepareMaterialMovement} from './material-order.ts';
 import {unmade,ready} from '../../../packages/domain/src/order-material.ts';
 import { formatMoney,parseMoney,parseQuantity } from '../../../packages/domain/src/money.ts';
-import { captureOrderIntent,commandFromIntent,createOrderPreview,displayAmount,filterOrders,formFromOrder,repeatOrderForm,formatQuantity,makeEditConflict,resolveOrderEdit,makeLineForm,makeOrderForm,orderBoard,workflowBoard,workStageCaption,ORDER_STATUSES,STATUS_LABEL,selectOrderClient,clearOrderClient,selectCatalogLine,detachCatalogLine,orderEditAction,captureOrderCreation,affectedCatalogLineIds,type OrderCreationAttempt,ORDER_CHANNEL,UNITS,type LineForm,type OrderFilter,type OrderForm,type OrderIntent,type OrderEditConflict } from './order-view.ts';
+import { captureOrderIntent,commandFromIntent,createOrderPreview,displayAmount,filterOrders,formFromOrder,repeatOrderForm,recentCatalogItems,formatQuantity,makeEditConflict,resolveOrderEdit,makeLineForm,makeOrderForm,orderBoard,workflowBoard,workStageCaption,ORDER_STATUSES,STATUS_LABEL,selectOrderClient,clearOrderClient,selectCatalogLine,detachCatalogLine,orderEditAction,captureOrderCreation,affectedCatalogLineIds,type OrderCreationAttempt,ORDER_CHANNEL,UNITS,type LineForm,type OrderFilter,type OrderForm,type OrderIntent,type OrderEditConflict } from './order-view.ts';
 import {QuickSaleRejectedError,type LocalStore} from './local-store.ts';
 import { OrderDocuments } from './OrderDocuments.tsx';
 
@@ -78,7 +78,7 @@ export function OrdersPanel({store,businessId,businessName,workflow=orderWorkflo
  const scopeRef=useRef({store,businessId,demo});
  if(scopeRef.current.store!==store||scopeRef.current.businessId!==businessId||scopeRef.current.demo!==demo)scopeRef.current={store,businessId,demo};
  const scope=scopeRef.current,activeScope=useRef(scope);
- const [orderList,setOrderList]=useState<{scope:typeof scope;orders:Order[]}|null>(demo?{scope,orders:[]}:null);
+ const [orderList,setOrderList]=useState<{scope:typeof scope;orders:Order[];refreshing?:true}|null>(demo?{scope,orders:[]}:null);
  const listCurrent=orderList?.scope===scope,orders=listCurrent?orderList.orders:[];
  const scopeCurrent=()=>scopeRef.current===scope;
 
@@ -128,7 +128,7 @@ export function OrdersPanel({store,businessId,businessName,workflow=orderWorkflo
  const [sourceConflictLines,setSourceConflictLines]=useState<string[]>([]);
  const [sourceSearch,setSourceSearch]=useState('');
  const [catalogSearch,setCatalogSearch]=useState<Record<string,string>>({});
- const [choices,setChoices]=useState<{clients:Client[]|null;catalog:CatalogItem[]|null;clientError:string;catalogError:string;loading:boolean}>({clients:null,catalog:null,clientError:'',catalogError:'',loading:false});
+ const [choices,setChoices]=useState<{clients:Client[]|null;catalog:CatalogItem[]|null;clientError:string;catalogError:string;loading:boolean;sequence:number}>({clients:null,catalog:null,clientError:'',catalogError:'',loading:false,sequence:0});
  const choiceSeq=useRef(0);
  const [editConflict,setEditConflict]=useState<OrderEditConflict|null>(null);
  const actionRef=useRef<HTMLElement|null>(null);
@@ -136,7 +136,7 @@ export function OrdersPanel({store,businessId,businessName,workflow=orderWorkflo
 
  function upsert(order:Order){
   if(!scopeCurrent()||order.businessId!==businessId)return;
-  setOrderList(current=>current?.scope===scope?{scope,orders:current.orders.some(o=>o.id===order.id)?current.orders.map(o=>o.id===order.id&&o.revision<=order.revision?order:o):[...current.orders,order]}:current);
+  setOrderList(current=>current?.scope===scope?{...current,orders:current.orders.some(o=>o.id===order.id)?current.orders.map(o=>o.id===order.id&&o.revision<=order.revision?order:o):[...current.orders,order]}:current);
  }
  function invalidateStock(){stockSeq.current++;stockRef.current=null;snapshotStore.current=null;setStockSnapshot(null);}
  async function refresh(){
@@ -144,6 +144,7 @@ export function OrdersPanel({store,businessId,businessName,workflow=orderWorkflo
   if(!store){setLoadError('Локальное хранилище недоступно.');setLoading(false);return;}
   if(busyRef.current){pendingRefresh.current=true;return;}
   const seq=++loadSeq.current;invalidateStock();
+  setOrderList(current=>current?.scope===scope?{...current,refreshing:true}:current);
   pendingRefresh.current=false;if(!listCurrent)setLoading(true);
   try{
    const next=await store.listLocalOrders();
@@ -158,23 +159,25 @@ export function OrdersPanel({store,businessId,businessName,workflow=orderWorkflo
    setOrderList(demo?{scope,orders:[]}:null);setWorkflowEditor(null);setSelectedId(null);setEditing(null);setActionForm(null);setReturnForm(null);setFailedReturn(null);setFailedCommand(null);setFailedCreate(null);setSourceConflict(null);setSourceConflictLines([]);setEditConflict(null);setExpandedCosting(null);setExpandedDemand(null);setBusy(false);setError('');setSuccess('');setLoadError('');setLoading(!demo);
   }
   if(demo){setLoading(false);return;}
+  const workspace='BroadcastChannel'in window?new BroadcastChannel('business-helper-local'):null;
+  if(workspace)workspace.onmessage=()=>{void refresh();if(editingRef.current)void refreshSources();};
   if('BroadcastChannel'in window){
    const bc=new BroadcastChannel(ORDER_CHANNEL);channel.current=bc;
    bc.onmessage=e=>{if(e.data?.businessId===businessId)void refresh();};
   }
   void refresh();
   const focus=()=>void refresh();window.addEventListener('focus',focus);
-  return ()=>{loadSeq.current++;workflowEditorRef.current=null;failedCreateRef.current=null;failedCommandRef.current=null;channel.current?.close();channel.current=null;window.removeEventListener('focus',focus);};
+  return ()=>{loadSeq.current++;workflowEditorRef.current=null;failedCreateRef.current=null;failedCommandRef.current=null;workspace?.close();channel.current?.close();channel.current=null;window.removeEventListener('focus',focus);};
  },[scope]);
  async function refreshSources(){
   if(!scopeCurrent()||demo)return;
   const seq=++choiceSeq.current;
   setChoices(prev=>({...prev,loading:true}));
-  if(!store){setChoices({clients:null,catalog:null,clientError:'Справочник клиентов недоступен.',catalogError:'Каталог недоступен.',loading:false});return;}
+  if(!store){setChoices({clients:null,catalog:null,clientError:'Справочник клиентов недоступен.',catalogError:'Каталог недоступен.',loading:false,sequence:seq});return;}
   const [clients,catalog]=await Promise.allSettled([store.listLocalClients(),store.listLocalCatalogItems()]);
   if(!scopeCurrent()||seq!==choiceSeq.current)return;
   setChoices({clients:clients.status==='fulfilled'?clients.value:null,catalog:catalog.status==='fulfilled'?catalog.value:null,
-   clientError:clients.status==='rejected'?errorText(clients.reason):'',catalogError:catalog.status==='rejected'?errorText(catalog.reason):'',loading:false});
+   clientError:clients.status==='rejected'?errorText(clients.reason):'',catalogError:catalog.status==='rejected'?errorText(catalog.reason):'',loading:false,sequence:seq});
  }
  const editingSources=!!editing;
  useEffect(()=>{
@@ -281,7 +284,7 @@ export function OrdersPanel({store,businessId,businessName,workflow=orderWorkflo
  function editEditable(edit:Editing){return editingRef.current===edit&&formEditable();}
  function showEditing(edit:Editing,loaded?:{clients:Client[];catalog:CatalogItem[]}){
   choiceSeq.current++;setEditing(edit);setSourceConflict(null);setSourceConflictLines([]);setSourceSearch('');setCatalogSearch({});setError('');setSuccess('');
-  if(!demo)setChoices(loaded?{...loaded,clientError:'',catalogError:'',loading:false}:{clients:null,catalog:null,clientError:'',catalogError:'',loading:true});
+  if(!demo)setChoices(loaded?{...loaded,clientError:'',catalogError:'',loading:false,sequence:choiceSeq.current}:{clients:null,catalog:null,clientError:'',catalogError:'',loading:true,sequence:choiceSeq.current});
  }
  function startEditing(edit:Editing){
   if(!formEditable()||returnForm||actionFormRef.current||editingRef.current)return;
@@ -545,6 +548,10 @@ export function OrdersPanel({store,businessId,businessName,workflow=orderWorkflo
   const knownCatalog=demo?demoEntries.filter((entry):entry is CatalogItem=>'priceRule'in entry):choices.catalog;
   const clientOptions=knownClients?searchClients(knownClients.filter(row=>row.businessId===businessId),sourceSearch):[];
   const activeCatalog=knownCatalog?filterCatalog(knownCatalog.filter(row=>row.businessId===businessId&&(!quick||row.kind==='product'||row.kind==='service')),'active',''):[];
+  const ordersEpoch=loadSeq.current;
+  const recent=!demo&&!editing.detailsOnly&&listCurrent&&!orderList?.refreshing&&!loading&&!loadError&&!choices.loading&&choices.sequence===choiceSeq.current
+   ?recentCatalogItems(orders,activeCatalog,businessId):[];
+  const catalogOption=(item:CatalogItem)=><option key={item.id} value={item.id}>{item.name} · {UNITS[item.unit]} · {displayAmount(item.unitPrice)}</option>;
   const unresolvedLegacyClient=form.clientId!==null&&form.clientSnapshot===null;
   return <><div className="heading"><div><h1>{quick?'Быстрая продажа':editing.repeat?'Повтор заказа: новый черновик':editing.existing?'Изменить заказ':'Новый заказ'}</h1><p className="muted">{quick?'Для уже переданных товаров и оказанных услуг, без клиента. Рецепты и наборы оформляйте обычным заказом.':editing.detailsOnly?'Редактируются название, срок, комментарий и клиент.':'Можно оформить вручную без клиента и каталога.'}</p></div><button className="btn secondary" disabled={locked} onClick={discardEdit}>Назад</button></div>{alerts}
   {editing.repeat&&<div className="notice">Это новый заказ с актуальными ценами. Проверьте количество и цены. Прежний срок, комментарий, оплата, исполнение и резерв не переносятся.</div>}
@@ -564,12 +571,12 @@ export function OrdersPanel({store,businessId,businessName,workflow=orderWorkflo
    </fieldset>}
    {!editing.detailsOnly&&<><h2>Позиции</h2>
    {knownCatalog===null&&!choices.loading&&<div className="notice error">Каталог недоступен. Можно вводить позиции вручную. {choices.catalogError}<button type="button" className="btn secondary" disabled={locked} onClick={()=>void refreshSources()}>Повторить загрузку</button></div>}
-   {form.lines.map((l,i)=>{const catalogOptions=filterCatalog(activeCatalog,'all',catalogSearch[l.id]??'');return <fieldset className="order-line-form" key={l.id}><legend>Позиция {i+1}</legend>
+   {form.lines.map((l,i)=>{const term=catalogSearch[l.id]??'',catalogOptions=filterCatalog(activeCatalog,'all',term),suggestions=term.trim()?[]:recent,recentIds=new Set(suggestions.map(item=>item.id));return <fieldset className="order-line-form" key={l.id}><legend>Позиция {i+1}</legend>
     {sourceConflict?.sourceKind==='catalog'&&sourceConflictLines.includes(l.id)&&<p className="notice error">Позиция {i+1}: {l.catalogSnapshot?.name??l.label}. Требуется заново выбрать или отвязать источник.</p>}
     {editing.repeat?.lineIssues[l.id]&&<div className="notice"><p>{repeatLineLabels[editing.repeat.lineIssues[l.id]]} Выберите актуальную карточку или подтвердите ручную строку. Уточните цену и себестоимость.</p><button type="button" className="btn secondary" disabled={locked} onClick={()=>chooseCatalog(l.id,null)}>Оставить ручной строкой</button></div>}
     {l.catalogSnapshot&&<><p className="muted">Каталог при выборе: {catalogCaption(l)}</p><button type="button" className="btn secondary" disabled={locked} onClick={()=>chooseCatalog(l.id,null)}>Отвязать каталог (сохранить введённые значения)</button></>}
     <label>Поиск в каталоге<input type="search" aria-label={'Поиск в каталоге: позиция '+(i+1)} value={catalogSearch[l.id]??''} disabled={locked||choices.loading||knownCatalog===null} placeholder="Название позиции" onChange={e=>{const value=e.target.value;setCatalogSearch(prev=>({...prev,[l.id]:value}));}}/></label>
-    <label>Из каталога (необязательно)<select aria-label={'Выбрать из каталога: позиция '+(i+1)} value="" disabled={locked||choices.loading||!catalogOptions.length} onChange={e=>{const item=catalogOptions.find(row=>row.id===e.target.value);if(item)chooseCatalog(l.id,item);}}><option value="">Выбрать активную позицию</option>{catalogOptions.map(item=><option key={item.id} value={item.id}>{item.name} · {UNITS[item.unit]} · {displayAmount(item.unitPrice)}</option>)}</select></label>
+    <label>Из каталога (необязательно)<select aria-label={'Выбрать из каталога: позиция '+(i+1)} value="" disabled={locked||choices.loading||!catalogOptions.length} onChange={e=>{const item=catalogOptions.find(row=>row.id===e.target.value);if(!demo&&(choices.loading||choiceSeq.current!==choices.sequence||item&&recentIds.has(item.id)&&loadSeq.current!==ordersEpoch))return;if(item)chooseCatalog(l.id,item);}}><option value="">Выбрать активную позицию</option>{suggestions.length>0?<><optgroup label="Недавние позиции (по дате заказа)">{suggestions.map(catalogOption)}</optgroup>{catalogOptions.some(item=>!recentIds.has(item.id))&&<optgroup label="Другие позиции">{catalogOptions.filter(item=>!recentIds.has(item.id)).map(catalogOption)}</optgroup>}</>:catalogOptions.map(catalogOption)}</select></label>
     {knownCatalog!==null&&!choices.loading&&(activeCatalog.length===0?<p className="muted">Нет активных позиций. Можно заполнить вручную.</p>:catalogOptions.length===0?<p className="muted">Нет позиций по поиску.</p>:null)}
     <label>Название<input value={l.label} maxLength={200} required disabled={locked} onChange={e=>changeLine(l.id,{label:e.target.value})}/></label>
     <div className="order-field-grid"><label>Количество<input inputMode="decimal" value={l.quantity} required disabled={locked} onChange={e=>changeLine(l.id,{quantity:e.target.value})}/></label><label>Единица<select value={l.unit} disabled={locked||!!l.catalogSnapshot} onChange={e=>changeLine(l.id,{unit:e.target.value as Unit})}>{unitEntries.map(([id,caption])=><option key={id} value={id}>{caption}</option>)}</select></label></div>

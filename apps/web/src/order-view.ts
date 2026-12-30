@@ -102,6 +102,22 @@ export function filterOrders(orders:readonly Order[],filter:OrderFilter,search:s
  return orders.filter(o=>(filter==='archive'?o.archived===true:!o.archived&&(filter==='all'||o.status===filter))&&(!term||[o.title,o.notes,o.id,...o.lines.map(l=>l.label)].some(v=>v.toLocaleLowerCase('ru-RU').includes(term))))
   .sort((a,b)=>(b.createdAt??'').localeCompare(a.createdAt??'')||a.id.localeCompare(b.id));
 }
+/** Suggestions, not a second catalog: only exact links in dated saved orders
+ * contribute. Use the current active card, never copy historical amounts.
+ * There is no last-use timestamp; ordering is by creation of the saved order. */
+export function recentCatalogItems(orders:readonly Order[],catalog:readonly CatalogItem[],businessId:string):CatalogItem[]{
+ const current=new Map(catalog.filter(item=>item.businessId===businessId&&item.active).map(item=>[item.id,item]));
+ const dated=orders.filter(order=>order.businessId===businessId&&order.createdAt!==null)
+  .map(order=>({order,time:Date.parse(order.createdAt!)}))
+  .sort((a,b)=>b.time-a.time||(a.order.id<b.order.id?-1:a.order.id>b.order.id?1:0));
+ const seen=new Set<string>(),result:CatalogItem[]=[];
+ for(const {order} of dated)for(const line of order.lines){
+  const source=line.catalogSnapshot;if(!source||source.businessId!==businessId||seen.has(source.catalogId))continue;
+  const item=current.get(source.catalogId);if(!item||item.revision<source.catalogVersion)continue;
+  seen.add(item.id);result.push(item);if(result.length===5)return result;
+ }
+ return result;
+}
 export function orderBoard(orders:readonly Order[],filter:OrderFilter,search:string){
  const visible=filterOrders(orders,filter,search);
  return ORDER_STATUSES.filter(s=>filter==='archive'?['completed','partially_completed','cancelled'].includes(s.id):filter==='all'||s.id===filter).map(s=>({...s,orders:visible.filter(o=>o.status===s.id)}));

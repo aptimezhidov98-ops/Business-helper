@@ -654,3 +654,68 @@ test('actual order confirmation reviews saved prepayment, cancellation retires t
   assert.equal(calls,1);assert.deepEqual(await real.readLocalOrder(draft.id),actual);assert.equal(has('2030-01-02'),true);
  }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
 });
+
+test('recent catalog options are optional, use the current card and ordinary draft save without altering historical records',async()=>{
+ const OrdersPanel=await loadOrdersPanel(),real=await openLocalStore(new IDBFactory(),'order-recent-catalog');
+ await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));
+ const base={businessId:'biz',id:'sku',name:'QA старое имя',kind:'product' as const,unit:'piece' as const,active:true,unitCost:500,priceRule:{kind:'manual' as const,unitPrice:1000}};
+ const sku=await real.createLocalCatalogItem(base,'sku');
+ const other=await real.createLocalCatalogItem({...base,id:'other',name:'QA иной товар'},'other');
+ const original=await real.createLocalOrder({businessId:'biz',id:'old',createdAt:'2026-12-30T00:00:00.000Z',title:'QA старый заказ',lines:[{id:'one',label:sku.name,unit:sku.unit,quantityMilli:2000,unitPrice:1000,unitCost:500,catalogSnapshot:snapshotCatalogItem(sku,'biz')}]},'old');
+ const current=await real.updateLocalCatalogItem({...base,name:'QA актуальный товар',unit:'kg',unitCost:800,priceRule:{kind:'manual',unitPrice:2400}},0,'new-price');
+ let reads=0;store={...real,listLocalOrders:async()=>{reads++;return real.listLocalOrders();}};
+ component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ const select=()=>find('select',p=>p['aria-label']==='Выбрать из каталога: позиция 1');
+ const group=()=>find('optgroup',p=>String(p.label).startsWith('Недавние позиции'));
+ const optionIds=(n:Node)=>nodes(n.props.children).filter(row=>row.type==='option').map(row=>row.props.value);
+ try{
+  const before=await real.exportBackup(3);
+  await until(()=>has('QA старый заказ'));click(button('+ Новый заказ'));
+  await until(()=>visible.some(n=>n.type==='select'&&n.props['aria-label']==='Выбрать из каталога: позиция 1'&&!n.props.disabled));
+  assert.deepEqual(optionIds(group()),['sku']);assert.match(text(group().props.children),/QA актуальный товар.*кг.*24,00 ₽/);
+  assert.deepEqual(optionIds(select()),['','sku','other'],'Каталог остается доступен без дубликатов.');
+  assert.ok(!visible.some(n=>n.type==='input'&&n.props.value==='24,00'),'Предложение не выбирается автоматически.');
+  const search=find('input',p=>p['aria-label']==='Поиск в каталоге: позиция 1');change(search,'иной');render();
+  assert.equal(visible.some(n=>n.type==='optgroup'&&String(n.props.label).startsWith('Недавние позиции')),false);
+  assert.deepEqual(optionIds(select()),['','other']);change(find('input',p=>p['aria-label']==='Поиск в каталоге: позиция 1'),'');render();
+  assert.deepEqual(optionIds(group()),['sku']);assert.equal(reads,1);
+  change(select(),'sku');render();assert.ok(visible.some(n=>n.type==='input'&&n.props.value==='24,00'));assert.ok(has('Итого: 24,00 ₽'));assert.deepEqual(await real.exportBackup(3),before);
+  submit(find('form'));await until(()=>has('Черновик сохранён на устройстве.')&&has('Позиции заказа'));
+  const all=await real.listLocalOrders(),created=all.find(o=>o.id!=='old')!;
+  assert.equal(all.length,2);assert.equal(created.lines[0].unit,'kg');assert.equal(created.lines[0].unitPrice,2400);assert.equal(created.lines[0].unitCost,800);assert.equal(created.lines[0].quantityMilli,1000);assert.deepEqual(created.lines[0].catalogSnapshot,snapshotCatalogItem(current,'biz'));assert.deepEqual(created.payments,[]);
+  assert.deepEqual(await real.readLocalOrder('old'),original);
+  const after=await real.exportBackup(3);assert.deepEqual(after.stockLedgers,before.stockLedgers);assert.deepEqual(after.directoryRecords,before.directoryRecords);assert.deepEqual(after.directoryOperations,before.directoryOperations);assert.equal(after.orderOperations.length,before.orderOperations.length+1);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
+
+test('recent catalog selection retires stale callbacks immediately on workspace restore and shows only restored current choices',async()=>{
+ const OrdersPanel=await loadOrdersPanel();
+ const real=await openLocalStore(new IDBFactory(),'recent-restore-a'),replacement=await openLocalStore(new IDBFactory(),'recent-restore-b');
+ async function seed(db:LocalStore,name:string,price:number,id:string){
+  await db.updateState(s=>createWorkspace(s,'biz','QA','universal'));
+  const item=await db.createLocalCatalogItem({businessId:'biz',id,name,kind:'product',unit:'piece',unitCost:null,priceRule:{kind:'manual',unitPrice:price}},'item');
+  await db.createLocalOrder({businessId:'biz',id:'old',title:'QA предыдущий заказ',createdAt:'2026-12-30T00:00:00.000Z',lines:[{id:'line',label:item.name,unit:item.unit,quantityMilli:1000,unitPrice:item.unitPrice,unitCost:null,catalogSnapshot:snapshotCatalogItem(item,'biz')}]},'old');
+ }
+ await seed(real,'QA прежний источник',1100,'sku-a');await seed(replacement,'QA восстановленный источник',2200,'sku-b');
+ let hold=false,release:()=>void=()=>{},reads=0,sourceReads=0;const gate=new Promise<void>(ok=>{release=ok;});
+ store={...real,listLocalOrders:async()=>{reads++;if(hold)await gate;return real.listLocalOrders();},listLocalCatalogItems:async()=>{sourceReads++;if(hold)await gate;return real.listLocalCatalogItems();}};
+ component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ const workspaceChannel=new BroadcastChannel('business-helper-local');
+ Object.assign(globalThis,{window:{BroadcastChannel,addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ const select=()=>find('select',p=>p['aria-label']==='Выбрать из каталога: позиция 1');
+ const recent=()=>visible.find(n=>n.type==='optgroup'&&String(n.props.label).startsWith('Недавние позиции'));
+ try{
+  await until(()=>has('QA предыдущий заказ'));click(button('+ Новый заказ'));await until(()=>visible.some(n=>n.type==='select'&&n.props['aria-label']==='Выбрать из каталога: позиция 1'&&!n.props.disabled));
+  assert.ok(recent());assert.match(text(recent()!.props.children),/QA прежний источник/);const retired=select();
+  const backup=await replacement.exportBackup(3);await real.restoreBackup(backup,await real.previewBackup(backup));const restored=await real.exportBackup(3);
+  hold=true;workspaceChannel.postMessage({revision: (await real.readState()).revision});
+  await until(()=>reads>=2&&sourceReads>=2);
+  // A stale event from the previous options may arrive before the reads finish.
+  change(retired,'sku-a');render();assert.ok(!recent());assert.ok(!visible.some(n=>n.type==='input'&&n.props.value==='11,00'));assert.deepEqual(await real.exportBackup(3),restored);
+  release();hold=false;await until(()=>!!recent()&&text(recent()!.props.children).includes('QA восстановленный источник'));
+  assert.ok(!text(select().props.children).includes('QA прежний источник'));change(retired,'sku-a');render();assert.ok(!visible.some(n=>n.type==='input'&&n.props.value==='11,00'));
+  change(select(),'sku-b');render();assert.ok(has('Итого: 22,00 ₽'));assert.deepEqual(await real.exportBackup(3),restored);
+  click(button('Назад'));render();assert.deepEqual(await real.exportBackup(3),restored);
+ }finally{release();workspaceChannel.close();for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();replacement.close();}
+});
