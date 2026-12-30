@@ -9,7 +9,7 @@ import {transformWithOxc} from 'vite';
 import {isValidElement} from 'react';
 import {IDBFactory} from 'fake-indexeddb';
 import {openLocalStore,type LocalStore} from '../apps/web/src/local-store.ts';
-import {createWorkspace} from '../packages/domain/src/workspace.ts';
+import {createWorkspace,orderWorkflow,setOrderWorkflow,type OrderWorkflow} from '../packages/domain/src/workspace.ts';
 import {stockSummary} from '../packages/domain/src/stock.ts';
 import {snapshotCatalogItem} from '../packages/domain/src/catalog.ts';
 
@@ -533,4 +533,101 @@ test('archive UI warns exact debt and refund, refuses stale warned amount after 
   assert.ok(warnings.at(-1)?.includes('не определена')&&!warnings.at(-1)?.includes('₽'));assert.deepEqual(calls.at(-1)?.action,{type:'set_archived',archived:true,acknowledgedObligations:{remainingDue:null,refundDue:null}});
   assert.equal((await real.readLocalOrder(unknown.id))?.archived,true);assert.deepEqual((await real.exportBackup(3)).stockLedgers,before.stockLedgers);
  }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
+
+test('actual order stages UI renames, reorders, adds and assigns a working stage without changing system status or stock',async()=>{
+ const OrdersPanel=await loadOrdersPanel(),real=await openLocalStore(new IDBFactory(),'order-stages-ui');await real.updateState(s=>createWorkspace(s,'biz','QA','confectionery'));
+ const item=await real.createLocalCatalogItem({businessId:'biz',id:'sku',name:'QA товар',kind:'product',unit:'piece',active:true,unitCost:500,priceRule:{kind:'manual',unitPrice:1000}},'sku');
+ await real.applyLocalStock({businessId:'biz',catalogId:'sku',unit:'piece',opId:'open',expectedRevision:0,action:{type:'opening',quantityMilli:5000}});
+ const draft=await real.createLocalOrder({businessId:'biz',id:'order',title:'QA Заказ на изготовление',lines:[{id:'a',label:item.name,unit:'piece',quantityMilli:1000,unitPrice:1000,unitCost:500,catalogSnapshot:snapshotCatalogItem(item,'biz')}]},'order');
+ const original=await real.applyLocalOrder({businessId:'biz',orderId:draft.id,opId:'confirm',expectedRevision:0,action:{type:'confirm'}});
+ await real.completeLocalQuickSale({businessId:'biz',id:'closed',title:'QA Завершённый',lines:[{id:'a',label:'QA',unit:'piece',quantityMilli:1000,unitPrice:1000,unitCost:500}]},'closed',1000);
+ let workflow=orderWorkflow((await real.readState()).state.workspace!),saves=0;
+ const onSaveWorkflow=async(base:OrderWorkflow,next:OrderWorkflow)=>{
+  saves++;
+  const record=await real.updateState(s=>{assert.deepEqual(orderWorkflow(s.workspace!),base);return setOrderWorkflow(s,next);});workflow=orderWorkflow(record.state.workspace!);return true;
+ };
+ store=real;component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',workflow,onSaveWorkflow,demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ function details(title:string){const card=find('article',p=>text(p.children).includes(title));const b=nodes(card.props.children).find(n=>n.type==='button'&&text(n.props.children)==='Подробнее');assert.ok(b);click(b);}
+ try{
+  const before=await real.exportBackup(3),old=workflow,first=old.stages[0],second=old.stages[1];
+  await until(()=>has('QA Заказ на изготовление')&&has('Настроить этапы'));click(button('Доска'));render();assert.equal(button('По этапам').props['aria-pressed'],true);assert.ok(has('Без текущего этапа'));click(button('Настроить этапы'));await until(()=>has('Настройка этапов')&&has('Сохранить этапы'));
+  change(find('input',p=>p['aria-label']==='Название этапа 1'),'QA Переименован');render();click(find('button',p=>p['aria-label']==='Переместить этап 2 выше'));render();
+  click(button('Добавить этап'));render();change(find('input',p=>p['aria-label']==='Название этапа '+(old.stages.length+1)),'QA Дополнительный');render();
+  change(find('select',p=>p['aria-label']==='Доска по умолчанию'),'status');render();
+  const retiredForm=find('form');submit(retiredForm);await until(()=>has('Этапы сохранены')&&has('QA Заказ на изготовление'));assert.equal(button('По статусам').props['aria-pressed'],true);assert.equal(orderWorkflow((await real.readState()).state.workspace!).boardGrouping,'status');assert.equal(saves,1);assert.equal(workflow.stages[0].id,second.id);assert.equal(workflow.stages[1].id,first.id);assert.equal(workflow.stages[1].name,'QA Переименован');const custom=workflow.stages.at(-1)!;assert.equal(custom.name,'QA Дополнительный');
+  submit(retiredForm);assert.equal(saves,1);
+  details('QA Заказ на изготовление');await until(()=>visible.some(n=>n.type==='select'&&n.props['aria-label']==='Рабочий этап'&&!n.props.disabled));change(find('select',p=>p['aria-label']==='Рабочий этап'),custom.id);await until(()=>has('QA Дополнительный')&&has('Изменение сохранено'));
+  const selected=(await real.readLocalOrder(original.id))!;assert.equal(selected.status,'confirmed');assert.deepEqual(selected.workStage,custom);assert.deepEqual(selected.payments,original.payments);assert.deepEqual(selected.lines,original.lines);
+  click(button('К списку'));await until(()=>has('QA Заказ на изготовление'));click(button('Доска'));render();click(button('По этапам'));render();
+  const column=find('section',p=>String(p.className).includes('order-column')&&text(p.children).includes('QA Дополнительный'));assert.ok(text(column.props.children).includes('QA Заказ на изготовление'));
+  const terminal=find('section',p=>String(p.className).includes('order-column')&&text(p.children).includes('Выполненные'));assert.ok(text(terminal.props.children).includes('QA Завершённый'));
+  click(button('По статусам'));render();const confirmed=find('section',p=>String(p.className).includes('order-column')&&text(p.children).includes('Подтверждённые'));assert.ok(text(confirmed.props.children).includes('QA Заказ на изготовление'));
+  details('QA Завершённый');await until(()=>has('Позиции заказа'));assert.ok(!visible.some(n=>n.type==='select'&&n.props['aria-label']==='Рабочий этап'&&!n.props.disabled));
+  const after=await real.exportBackup(3);assert.equal(after.orderOperations.length,before.orderOperations.length+1);assert.deepEqual(after.stockLedgers,before.stockLedgers);assert.deepEqual(after.directoryRecords,before.directoryRecords);assert.deepEqual(after.directoryOperations,before.directoryOperations);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
+
+test('new order UI defaults to first stage, permits manual revision-zero snapshot, repeat uses current default and quick sale has no selector',async()=>{
+ const OrdersPanel=await loadOrdersPanel(),real=await openLocalStore(new IDBFactory(),'order-stage-create-ui');await real.updateState(s=>createWorkspace(s,'biz','QA','confectionery'));
+ await real.createLocalCatalogItem({businessId:'biz',id:'sku',name:'QA товар',kind:'product',unit:'piece',active:true,unitCost:500,priceRule:{kind:'manual',unitPrice:1000}},'sku');
+ let flow=orderWorkflow((await real.readState()).state.workspace!);const initial=flow.stages[0],stage=flow.stages[1],third=flow.stages[2];
+ const onSaveWorkflow=async(base:OrderWorkflow,next:OrderWorkflow)=>{const saved=await real.updateState(s=>setOrderWorkflow(s,next,base));flow=orderWorkflow(saved.state.workspace!);return true;};
+ store=real;component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',workflow:flow,onSaveWorkflow,demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ async function chooseCatalog(){await until(()=>visible.some(n=>n.type==='select'&&n.props['aria-label']==='Выбрать из каталога: позиция 1'&&!n.props.disabled));change(find('select',p=>p['aria-label']==='Выбрать из каталога: позиция 1'),'sku');render();}
+ try{
+  await until(()=>has('Создать первый заказ'));click(button('Создать первый заказ'));await chooseCatalog();assert.equal(find('select',p=>p['aria-label']==='Начальный этап').props.value,initial.id);
+  change(find('select',p=>p['aria-label']==='Начальный этап'),stage.id);render();submit(find('form'));await until(()=>has('Черновик сохранён')&&has('Рабочий этап'));
+  const [created]=await real.listLocalOrders();assert.deepEqual(created.workStage,stage);assert.equal(created.revision,0);
+  const reordered={...flow,stages:[third,...flow.stages.filter(row=>row.id!==third.id)]};await real.updateState(s=>setOrderWorkflow(s,reordered));flow=reordered;render();
+  click(button('Повторить заказ'));await until(()=>has('Повтор заказа: новый черновик'));assert.equal(find('select',p=>p['aria-label']==='Начальный этап').props.value,third.id);submit(find('form'));await until(()=>has('Черновик сохранён')&&has('Рабочий этап'));
+  const repeated=(await real.listLocalOrders()).find(o=>o.id!==created.id)!;assert.deepEqual(repeated.workStage,third);assert.equal(repeated.revision,0);
+  click(button('К списку'));await until(()=>has('Настроить этапы'));click(button('Настроить этапы'));await until(()=>has('Сохранить этапы'));const auto=find('input',p=>p['aria-label']==='Автоматически назначать первый этап');assert.equal(auto.props.checked,true);(auto.props.onChange as (e:unknown)=>void)({target:{checked:false}});render();
+  submit(find('form'));await until(()=>has('Этапы сохранены')&&has('Новый заказ'));assert.equal(flow.autoAssignFirst,false);
+  click(button('Новый заказ'));await chooseCatalog();assert.equal(find('select',p=>p['aria-label']==='Начальный этап').props.value,'');submit(find('form'));await until(()=>has('Черновик сохранён')&&has('Рабочий этап'));
+  const unassigned=(await real.listLocalOrders()).find(o=>o.id!==created.id&&o.id!==repeated.id)!;assert.equal('workStage'in unassigned,false);assert.equal(unassigned.revision,0);
+  click(button('К списку'));await until(()=>has('Быстрая продажа'));click(button('Быстрая продажа'));await chooseCatalog();assert.ok(!visible.some(n=>n.type==='select'&&n.props['aria-label']==='Начальный этап'));change(find('select',p=>p['aria-label']==='Полученная оплата'),'none');render();submit(find('form'));await until(()=>has('Продажа сохранена'));
+  const quick=(await real.listLocalOrders()).find(o=>o.status==='completed')!;assert.equal('workStage'in quick,false);
+  assert.deepEqual(await real.readLocalOrder(created.id),created);assert.deepEqual(await real.readLocalOrder(repeated.id),repeated);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
+
+test('stale initial stage renamed before save does not create an order and allows explicit reselection of current name',async()=>{
+ const OrdersPanel=await loadOrdersPanel(),real=await openLocalStore(new IDBFactory(),'order-stage-create-stale');await real.updateState(s=>createWorkspace(s,'biz','QA','confectionery'));
+ await real.createLocalCatalogItem({businessId:'biz',id:'sku',name:'QA товар',kind:'product',unit:'piece',active:true,unitCost:500,priceRule:{kind:'manual',unitPrice:1000}},'sku');
+ let flow=orderWorkflow((await real.readState()).state.workspace!);const oldStage=flow.stages[0],newStage={...oldStage,name:'QA Новый этап'},renamed={...flow,stages:[newStage,...flow.stages.slice(1)]};let calls=0;
+ store={...real,createLocalOrder:async(...a)=>{calls++;return real.createLocalOrder(...a);}};
+ component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',workflow:flow,demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){flow=renamed;},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ try{
+  await until(()=>has('Создать первый заказ'));click(button('Создать первый заказ'));await until(()=>visible.some(n=>n.type==='select'&&n.props['aria-label']==='Выбрать из каталога: позиция 1'&&!n.props.disabled));
+  change(find('select',p=>p['aria-label']==='Выбрать из каталога: позиция 1'),'sku');render();change(find('select',p=>p['aria-label']==='Начальный этап'),oldStage.id);render();
+  await real.updateState(w=>setOrderWorkflow(w,renamed));const before=await real.exportBackup(3);
+  submit(find('form'));await until(()=>has('Начальный этап изменился')&&button('Сохранить заказ как черновик').props.disabled===true);assert.equal(calls,1);assert.deepEqual(await real.exportBackup(3),before);assert.ok(!has('Проверьте создание заказа'));
+  change(find('select',p=>p['aria-label']==='Начальный этап'),newStage.id);render();submit(find('form'));await until(()=>has('Черновик сохранён')&&has('Рабочий этап'));assert.equal(calls,2);const [created]=await real.listLocalOrders();assert.deepEqual(created.workStage,newStage);assert.equal(created.revision,0);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
+
+test('automatic stage stale reorder in another connection requires explicit choice; lost acknowledgement exact retry preserves original revision-zero stage',async()=>{
+ const OrdersPanel=await loadOrdersPanel(),factory=new IDBFactory(),real=await openLocalStore(factory,'order-stage-auto-race'),peer=await openLocalStore(factory,'order-stage-auto-race');
+ await real.updateState(s=>createWorkspace(s,'biz','QA','confectionery'));
+ await real.createLocalCatalogItem({businessId:'biz',id:'sku',name:'QA товар',kind:'product',unit:'piece',active:true,unitCost:500,priceRule:{kind:'manual',unitPrice:1000}},'sku');
+ let flow=orderWorkflow((await real.readState()).state.workspace!);const first=flow.stages[0],second=flow.stages[1],reordered={...flow,stages:[second,first,...flow.stages.slice(2)]};let calls=0,lost=false;
+ store={...real,createLocalOrder:async(...a)=>{calls++;const result=await real.createLocalOrder(...a);if(lost)throw Error('QA ack lost');return result;}};
+ component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',workflow:flow,demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){flow=reordered;},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ async function chooseCatalog(){await until(()=>visible.some(n=>n.type==='select'&&n.props['aria-label']==='Выбрать из каталога: позиция 1'&&!n.props.disabled));change(find('select',p=>p['aria-label']==='Выбрать из каталога: позиция 1'),'sku');render();}
+ try{
+  await until(()=>has('Создать первый заказ'));click(button('Создать первый заказ'));await chooseCatalog();
+  assert.equal(find('select',p=>p['aria-label']==='Начальный этап').props.value,first.id);
+  await peer.updateState(s=>setOrderWorkflow(s,reordered));const before=await real.exportBackup(3);submit(find('form'));await until(()=>has('Начальный этап изменился')&&has('Сохранить заказ как черновик')&&button('Сохранить заказ как черновик').props.disabled===true);assert.equal(calls,1);assert.deepEqual(await real.exportBackup(3),before);
+  change(find('select',p=>p['aria-label']==='Начальный этап'),first.id);render();submit(find('form'));await until(()=>has('Черновик сохранён')&&has('Рабочий этап'));assert.equal(calls,2);const [manual]=await real.listLocalOrders();assert.deepEqual(manual.workStage,first);
+  click(button('К списку'));await until(()=>has('Новый заказ'));click(button('Новый заказ'));await chooseCatalog();assert.equal(find('select',p=>p['aria-label']==='Начальный этап').props.value,second.id);
+  lost=true;submit(find('form'));await until(()=>has('Проверьте создание заказа')&&button('Повторить ту же операцию').props.disabled===false);assert.equal(calls,3);
+  const already=(await real.listLocalOrders()).find(row=>row.id!==manual.id)!;assert.deepEqual(already.workStage,second);
+  const disabled={...reordered,autoAssignFirst:false};await peer.updateState(s=>setOrderWorkflow(s,disabled));flow=disabled;render();lost=false;
+  click(button('Повторить ту же операцию'));await until(()=>has('Черновик сохранён')&&has('Рабочий этап'));assert.equal(calls,4);assert.equal((await real.listLocalOrders()).length,2);assert.deepEqual(await real.readLocalOrder(already.id),already);assert.equal(already.revision,0);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();peer.close();}
 });

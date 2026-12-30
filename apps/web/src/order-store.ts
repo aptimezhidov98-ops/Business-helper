@@ -1,3 +1,4 @@
+import {initialOrderStage,sameOrderStage,type OrderWorkflow,type OrderStage} from '../../../packages/domain/src/workspace.ts';
 import type {TransactionGuard} from './local-backup.ts';
 import { applyOrderCommand,createOrder,normalizeOrderAction,orderActionFingerprint,normalizedLineInput,type Order,type OrderAction,type OrderCommand,type OrderInput } from '../../../packages/domain/src/orders.ts';
 import { snapshotClient,type ClientSnapshot } from '../../../packages/domain/src/clients.ts';
@@ -22,15 +23,15 @@ function id(value:string):string{
 }
 const opKey=(businessId:string,opId:string)=>businessId+':'+opId;
 function normalizedInitial(order:Order):OrderInput{
- return {businessId:order.businessId,id:order.id,clientId:order.clientId,title:order.title,dueDate:order.dueDate,notes:order.notes,createdAt:order.createdAt,lines:order.lines.map(normalizedLineInput),...(order.clientSnapshot?{clientSnapshot:{...order.clientSnapshot}}:{})};
+ return {businessId:order.businessId,id:order.id,clientId:order.clientId,title:order.title,dueDate:order.dueDate,notes:order.notes,createdAt:order.createdAt,lines:order.lines.map(normalizedLineInput),...(order.clientSnapshot?{clientSnapshot:{...order.clientSnapshot}}:{}),...(order.workStage?{workStage:{...order.workStage}}:{})};
 }
 function creationFingerprint(initial:OrderInput):string{
  const root=[initial.businessId,initial.id,initial.clientId??null,initial.lines.map(l=>[l.id,l.label,l.unit,l.quantityMilli,l.unitPrice,l.unitCost])];
  const metadata=[initial.title??initial.lines[0].label,initial.dueDate??null,initial.notes??'',initial.createdAt??null];
  // Preserve established fingerprints for old orders, including default-metadata orders.
  const legacy=metadata[0]===initial.lines[0].label&&metadata[1]===null&&metadata[2]===''&&metadata[3]===null?root:[...root,...metadata];
- if(!initial.clientSnapshot&&!initial.lines.some(line=>line.catalogSnapshot))return JSON.stringify(legacy);
- return JSON.stringify([...legacy,{clientSnapshot:initial.clientSnapshot??null,lineCatalogSnapshots:initial.lines.map(line=>line.catalogSnapshot??null)}]);
+ const base=!initial.clientSnapshot&&!initial.lines.some(line=>line.catalogSnapshot)?legacy:[...legacy,{clientSnapshot:initial.clientSnapshot??null,lineCatalogSnapshots:initial.lines.map(line=>line.catalogSnapshot??null)}];
+ return JSON.stringify(initial.workStage?[...base,{workStage:initial.workStage}]:base);
 }
 /** Canonical creation envelope shared by drafts and atomic completed sales. */
 export function prepareOrderCreation(input:OrderInput,opId:string){
@@ -85,7 +86,7 @@ function archiveObject(value:unknown,required:readonly string[],optional:readonl
 }
 function archiveLine(value:unknown):boolean{return archiveObject(value,['id','label','unit','quantityMilli','unitPrice','unitCost'],['catalogSnapshot']);}
 function archiveInitial(value:unknown):boolean{
- return archiveObject(value,['businessId','id','lines'],['clientId','title','dueDate','notes','createdAt','clientSnapshot'])&&Array.isArray(value.lines)&&value.lines.every(archiveLine);
+ return archiveObject(value,['businessId','id','lines'],['clientId','title','dueDate','notes','createdAt','clientSnapshot','workStage'])&&Array.isArray(value.lines)&&value.lines.every(archiveLine);
 }
 function sameArchiveValue(value:unknown,wanted:unknown):boolean{
  if(Array.isArray(wanted))return Array.isArray(value)&&value.length===wanted.length&&wanted.every((item,i)=>sameArchiveValue(value[i],item));
@@ -93,7 +94,7 @@ function sameArchiveValue(value:unknown,wanted:unknown):boolean{
  return value===wanted;
 }
 function archiveEvent(value:unknown):boolean{
- if(!archiveObject(value,['businessId','orderId','opId','expectedRevision','action'],['stock'])||!archiveObject(value.action,['type'],['amount','lineId','quantityMilli','unitPrice','title','dueDate','notes','clientId','clientSnapshot','lines','materialPlan','material','archived','acknowledgedObligations']))return false;
+ if(!archiveObject(value,['businessId','orderId','opId','expectedRevision','action'],['stock'])||!archiveObject(value.action,['type'],['amount','lineId','quantityMilli','unitPrice','title','dueDate','notes','clientId','clientSnapshot','lines','materialPlan','material','archived','acknowledgedObligations','stage']))return false;
  const normalized=normalizeOrderAction(value.action as OrderAction);
  return sameArchiveValue(value.action,normalized);
 }
@@ -113,7 +114,7 @@ export function validateOrderArchive(businessId:string|null,records:readonly unk
   // Old envelopes may omit metadata keys; every key actually present must
   // still describe the canonical original input rather than ignored data.
   const original=normalizedInitial(createOrder(row.initial as OrderInput));
-  if(!archiveObject(row.initial,['businessId','id','lines'],['clientId','title','dueDate','notes','createdAt','clientSnapshot'])||!Object.entries(row.initial).every(([key,item])=>sameArchiveValue(item,(original as Record<string,unknown>)[key])))throw integrityError();
+  if(!archiveObject(row.initial,['businessId','id','lines'],['clientId','title','dueDate','notes','createdAt','clientSnapshot','workStage'])||!Object.entries(row.initial).every(([key,item])=>sameArchiveValue(item,(original as Record<string,unknown>)[key])))throw integrityError();
   const own=groups.get(orderId)??[];groups.delete(orderId);
   const validated=envelope(row,businessId,orderId,own,observe,lookup,materialEvidence);orders.set(orderId,validated.order.revision);if(validated.order.materialPlan&&!materialEvidence)throw integrityError();
   if(validated.scope!==undefined)hasScope=true;for(const effect of validated.effects)effects.push(effect);
@@ -132,6 +133,7 @@ export function appendOrderEvent(record:RecordEnvelope,event:StoredOrderEvent,re
 type TxContext={
  businessId:string;
  businessName?:string;
+ workflow?:OrderWorkflow;
  transaction:IDBTransaction;
  orders:IDBObjectStore;
  operations:IDBObjectStore;
@@ -152,8 +154,17 @@ function sameClientSource(a:ClientSnapshot|undefined,b:ClientSnapshot):boolean{
 function sameCatalogSource(a:CatalogLineSnapshot|undefined,b:CatalogLineSnapshot):boolean{
  return !!a&&a.businessId===b.businessId&&a.catalogId===b.catalogId&&a.catalogVersion===b.catalogVersion&&a.name===b.name&&a.unit===b.unit&&a.unitPrice===b.unitPrice&&a.unitCost===b.unitCost;
 }
+export class OrderStageConflictError extends Error{
+ constructor(){super('Этап изменился или недоступен. Выберите актуальный этап заказа.');this.name='OrderStageConflictError';}
+}
+function attestOrderStage(ctx:TxContext,stage:OrderStage|undefined|null){
+ if(!stage)return;
+ const current=ctx.workflow?.stages.find(row=>row.id===stage.id);
+ if(!current||current.name!==stage.name)throw new OrderStageConflictError();
+}
 /** Only new/changed selections require current directory evidence; historical source data remains detached. */
 function attestNewSources(ctx:TxContext,previous:Order|null,next:Order,done:()=>void){
+ if(!previous)attestOrderStage(ctx,next.workStage);
  const client=next.clientSnapshot&&!sameClientSource(previous?.clientSnapshot,next.clientSnapshot)?next.clientSnapshot:undefined;
  const previousCatalog=new Map<string,CatalogLineSnapshot|undefined>(previous?.lines.map(line=>[line.id,line.catalogSnapshot])??[]);
  const byCatalog=new Map<string,{lineId:string;source:CatalogLineSnapshot}[]>();
@@ -190,7 +201,7 @@ function attestNewSources(ctx:TxContext,previous:Order|null,next:Order,done:()=>
 }
 export type OrderDocumentSnapshot={readonly businessId:string;readonly businessName:string;readonly order:Order|null};
 export interface LocalOrderStore{
- createLocalOrder(input:OrderInput,opId:string):Promise<Order>;
+ createLocalOrder(input:OrderInput,opId:string,expectedAutomaticStage?:OrderStage|null):Promise<Order>;
  applyLocalOrder(command:OrderCommand):Promise<Order>;
  readLocalOrder(orderId:string):Promise<Order|null>;
  readLocalOrderDocumentSnapshot(orderId:string):Promise<OrderDocumentSnapshot>;
@@ -204,7 +215,7 @@ export function createOrderStores(db:IDBDatabase){
   const s=db.createObjectStore(OPERATION_STORE,{keyPath:['businessId','opId']});s.createIndex(ORDER_INDEX,['businessId','orderId']);s.createIndex(BUSINESS_INDEX,'businessId');
  }
 }
-export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown)=>string|{businessId:string;businessName:string},isClosed:()=>boolean,guard?:TransactionGuard,stockAccess?:OrderStockAccess):LocalOrderStore{
+export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown)=>string|{businessId:string;businessName:string;workflow?:OrderWorkflow},isClosed:()=>boolean,guard?:TransactionGuard,stockAccess?:OrderStockAccess):LocalOrderStore{
  function run<T>(write:boolean,work:(ctx:TxContext,finish:(value:T)=>void)=>void,withStock=false):Promise<T>{
   return new Promise((resolve,reject)=>{
    if(isClosed()){reject(new Error('Локальная база закрыта или обновлена.'));return;}
@@ -225,7 +236,7 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
    const start=()=>read(tx.objectStore(WORKSPACE_STORE).get('current'),raw=>{
     const identity=readWorkspaceIdentity(raw),businessId=typeof identity==='string'?identity:identity.businessId;
     const businessName=typeof identity==='string'?undefined:identity.businessName;
-    work({businessId,businessName,transaction:tx,orders,operations,read},value=>{result=value;completed=true;});
+    work({businessId,businessName,workflow:typeof identity==='string'?undefined:identity.workflow,transaction:tx,orders,operations,read},value=>{result=value;completed=true;});
    });
    if(guard)guard(tx,read,start);else start();
   });
@@ -247,7 +258,7 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
   });
  }
  return {
-  createLocalOrder:(input,opId)=>run<Order>(true,(ctx,finish)=>{
+  createLocalOrder:(input,opId,expectedAutomaticStage)=>run<Order>(true,(ctx,finish)=>{
    if(input.businessId!==ctx.businessId)throw new Error('Заказ относится к другому бизнесу.');
    const {order,record,receipt}=prepareOrderCreation(input,opId);
    ctx.read(ctx.operations.get([ctx.businessId,receipt.opId]),rawReceipt=>{
@@ -258,6 +269,9 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
       finish(existing.order);return;
      }
      if(existing!==null)throw new Error('Заказ с таким идентификатором уже существует.');
+     // Automatic stage is a condition of this new creation, not another
+     // historical field. Exact receipt replay above never reassigns it.
+     if(expectedAutomaticStage!==undefined&&(!ctx.workflow||!sameOrderStage(initialOrderStage(ctx.workflow),expectedAutomaticStage)||!sameOrderStage(order.workStage,expectedAutomaticStage)))throw new OrderStageConflictError();
      attestNewSources(ctx,null,order,()=>{
       ctx.orders.add(record);
       ctx.operations.add(receipt);
@@ -299,6 +313,7 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
       return;
      }
      if(next===order)throw integrityError();
+     if(action.type==='set_work_stage')attestOrderStage(ctx,action.stage);
      attestNewSources(ctx,order,next,()=>{
       if(withStock)stockAccess!.coordinate(ctx.transaction,ctx.read,{...needed,receipt:{...receipt,revision:next.revision}},commit);
       else commit(appendOrderEvent(record,normalized,{...receipt,revision:next.revision}));

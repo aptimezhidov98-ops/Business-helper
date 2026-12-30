@@ -20,7 +20,10 @@ export const PROFILES = {
 export type ProfileId = keyof typeof PROFILES;
 export type CardSize = 'normal' | 'wide';
 export type DashboardCard = { readonly module: ModuleId; readonly visible: boolean; readonly size: CardSize };
-export type Workspace = { readonly cards: readonly DashboardCard[]; readonly id: string; readonly name: string; readonly profile: ProfileId; readonly modules: readonly ModuleId[]; readonly page: PageId };
+export type OrderStage={readonly id:string;readonly name:string};
+export type OrderBoardGrouping='stage'|'status';
+export type OrderWorkflow={readonly stages:readonly OrderStage[];readonly autoAssignFirst:boolean;readonly boardGrouping?:OrderBoardGrouping};
+export type Workspace = { readonly cards: readonly DashboardCard[]; readonly id: string; readonly name: string; readonly profile: ProfileId; readonly orderWorkflow?:OrderWorkflow; readonly modules: readonly ModuleId[]; readonly page: PageId };
 export type WorkspaceState = { readonly version: 1; readonly theme: ThemeId; readonly workspace: Workspace | null };
 const moduleIds = Object.keys(MODULES) as ModuleId[];
 const has = <T extends object>(record: T, key: unknown): key is keyof T => typeof key === 'string' && Object.hasOwn(record, key);
@@ -33,6 +36,40 @@ function checkedName(value: unknown): string {
 function checkedId(value: unknown): string {
   if (typeof value !== 'string' || !value || value.length > 128 || !/^[a-zA-Z0-9_-]+$/.test(value)) throw new Error('Некорректный идентификатор бизнеса.');
   return value;
+}
+const stagePresets:Record<ProfileId,readonly (readonly [string,string])[]>={
+ services:[['new','Новая заявка'],['agreement','Согласование'],['scheduled','Запланировано'],['service','Оказание услуги']],
+ confectionery:[['new','Новый заказ'],['agreement','Согласование'],['production','Изготовление'],['ready','Готов к выдаче']],
+ repair:[['new','Новая заявка'],['estimate','Смета и согласование'],['work','Работы'],['acceptance','К приёмке']],
+ retail:[['new','Новый заказ'],['packing','Комплектация'],['ready','Готов к выдаче']],
+ salon:[['new','Новая запись'],['agreement','Подтверждение записи'],['service','Оказание услуги']],
+ universal:[['new','Новый заказ'],['agreement','Согласование'],['work','В работе'],['ready','Готов к выдаче']],
+};
+export function normalizeOrderStage(value:unknown):OrderStage{
+ if(!obj(value)||!exactKeys(value,['id','name'])||typeof value.id!=='string'||!/^([a-zA-Z0-9_-]{1,128})$/.test(value.id)||typeof value.name!=='string'||!value.name.trim()||value.name.trim().length>80||/[\r\n]/.test(value.name))throw new Error('Некорректный идентификатор или название этапа.');
+ return {id:value.id,name:value.name.trim()};
+}
+function normalizeWorkflow(value:unknown):OrderWorkflow{
+ if(!obj(value)||!exactKeys(value,['stages','autoAssignFirst',...(Object.hasOwn(value,'boardGrouping')?['boardGrouping']:[])])||Object.hasOwn(value,'boardGrouping')&&value.boardGrouping!=='stage'&&value.boardGrouping!=='status'||typeof value.autoAssignFirst!=='boolean'||!Array.isArray(value.stages)||value.stages.length===0||Object.keys(value.stages).length!==value.stages.length)throw new Error('Некорректная настройка этапов.');
+ const stages=value.stages.map(normalizeOrderStage);
+ if(new Set(stages.map(x=>x.id)).size!==stages.length||new Set(stages.map(x=>x.name.toLocaleLowerCase('ru-RU'))).size!==stages.length)throw new Error('Идентификаторы и названия этапов должны быть уникальны.');
+ return {stages,autoAssignFirst:value.autoAssignFirst,...(value.boardGrouping==='stage'||value.boardGrouping==='status'?{boardGrouping:value.boardGrouping}:{})};
+}
+export function orderWorkflow(workspace:Pick<Workspace,'profile'|'orderWorkflow'>):OrderWorkflow{
+ return workspace.orderWorkflow??{stages:stagePresets[workspace.profile].map(([id,name])=>({id:workspace.profile+'-'+id,name})),autoAssignFirst:true};
+}
+export function initialOrderStage(workflow:OrderWorkflow):OrderStage|null{
+ return workflow.autoAssignFirst?{...workflow.stages[0]}:null;
+}
+export function sameOrderStage(a:OrderStage|null|undefined,b:OrderStage|null|undefined):boolean{
+ return a&&b?a.id===b.id&&a.name===b.name:!a&&!b;
+}
+export function setOrderWorkflow(state:WorkspaceState,proposed:OrderWorkflow,expected?:OrderWorkflow):WorkspaceState{
+ const w=requireWorkspace(state),current=orderWorkflow(w);
+ if(expected!==undefined&&JSON.stringify(current)!==JSON.stringify(expected))throw new Error('Настройки этапов изменились. Закройте настройку и откройте заново.');
+ const next=normalizeWorkflow(proposed),ids=new Set(next.stages.map(stage=>stage.id));
+ if(current.stages.some(stage=>!ids.has(stage.id)))throw new Error('Нельзя удалить существующий этап. Можно переименовать его или изменить порядок.');
+ return {...state,workspace:{...w,orderWorkflow:next}};
 }
 function defaultCards(profile: ProfileId): DashboardCard[] {
   return [...new Set([...PROFILES[profile].primary, ...moduleIds])].map(module => ({ module, visible: true, size: 'normal' }));
@@ -107,7 +144,7 @@ export function validateSnapshot(input: unknown): WorkspaceState {
   const state: WorkspaceState = { version: 1, theme: input.theme, workspace: null };
   if (input.workspace === null) return state;
   const w = input.workspace;
-  if (!obj(w) || !exactKeys(w,['id','name','profile','modules','page','cards'])) throw new Error('Некорректные данные бизнеса.');
+  if (!obj(w) || !exactKeys(w,['id','name','profile','modules','page','cards',...(Object.hasOwn(w,'orderWorkflow')?['orderWorkflow']:[])])) throw new Error('Некорректные данные бизнеса.');
   if (w.id === 'demo') throw new Error('Демо нельзя сохранять как реальный бизнес.');
   const id = checkedId(w.id), name = checkedName(w.name);
   if (!has(PROFILES, w.profile)) throw new Error('Некорректный профиль бизнеса.');
@@ -116,5 +153,5 @@ export function validateSnapshot(input: unknown): WorkspaceState {
   if (w.page !== 'home' && w.page !== 'settings' && (!has(MODULES,w.page) || !modules.includes(w.page))) throw new Error('Некорректный открытый раздел.');
   if (!Array.isArray(w.cards) || w.cards.length !== moduleIds.length || !w.cards.every(c => obj(c) && exactKeys(c,['module','visible','size']) && has(MODULES,c.module) && typeof c.visible === 'boolean' && (c.size === 'normal' || c.size === 'wide')) || new Set(w.cards.map(c => c.module)).size !== moduleIds.length) throw new Error('Некорректные карточки.');
   const cards = w.cards.map(c => ({ module: c.module, visible: c.visible, size: c.size })) as DashboardCard[];
-  return { ...state, workspace: { id, name, profile: w.profile, cards, modules, page: w.page as PageId } };
+  return { ...state, workspace: { id, name, profile: w.profile, cards, modules, page: w.page as PageId,...(Object.hasOwn(w,'orderWorkflow')?{orderWorkflow:normalizeWorkflow(w.orderWorkflow)}:{}) } };
 }

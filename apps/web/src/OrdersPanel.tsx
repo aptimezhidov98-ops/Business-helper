@@ -1,17 +1,18 @@
 import { useEffect,useLayoutEffect,useRef,useState,type FormEvent } from 'react';
+import {orderWorkflow,initialOrderStage,sameOrderStage,type OrderWorkflow,type OrderStage,type OrderBoardGrouping} from '../../../packages/domain/src/workspace.ts';
 import { applyOrderCommand,createOrder,orderActionFingerprint,orderSummary,canArchiveOrder,archiveObligations,type Order,type OrderAction,type OrderCommand,type Unit } from '../../../packages/domain/src/orders.ts';
 import type {CostingSnapshot} from '../../../packages/domain/src/costing.ts';
 import {demandQuantityDisplay,type DemandAmount,type DemandSource,type UnresolvedDemand,type DraftComponentDemand} from './component-demand.ts';
 import {approveMaterialPlan,materialProductionNorm,prepareMaterialMovement} from './material-order.ts';
 import {unmade,ready} from '../../../packages/domain/src/order-material.ts';
 import { formatMoney,parseMoney,parseQuantity } from '../../../packages/domain/src/money.ts';
-import { captureOrderIntent,commandFromIntent,createOrderPreview,displayAmount,filterOrders,formFromOrder,repeatOrderForm,formatQuantity,makeEditConflict,resolveOrderEdit,makeLineForm,makeOrderForm,orderBoard,ORDER_STATUSES,STATUS_LABEL,selectOrderClient,clearOrderClient,selectCatalogLine,detachCatalogLine,orderEditAction,captureOrderCreation,affectedCatalogLineIds,type OrderCreationAttempt,ORDER_CHANNEL,UNITS,type LineForm,type OrderFilter,type OrderForm,type OrderIntent,type OrderEditConflict } from './order-view.ts';
+import { captureOrderIntent,commandFromIntent,createOrderPreview,displayAmount,filterOrders,formFromOrder,repeatOrderForm,formatQuantity,makeEditConflict,resolveOrderEdit,makeLineForm,makeOrderForm,orderBoard,workflowBoard,workStageCaption,ORDER_STATUSES,STATUS_LABEL,selectOrderClient,clearOrderClient,selectCatalogLine,detachCatalogLine,orderEditAction,captureOrderCreation,affectedCatalogLineIds,type OrderCreationAttempt,ORDER_CHANNEL,UNITS,type LineForm,type OrderFilter,type OrderForm,type OrderIntent,type OrderEditConflict } from './order-view.ts';
 import {QuickSaleRejectedError,type LocalStore} from './local-store.ts';
 import { OrderDocuments } from './OrderDocuments.tsx';
 
 import type { Client } from '../../../packages/domain/src/clients.ts';
 import type { CatalogItem } from '../../../packages/domain/src/catalog.ts';
-import { OrderSourceConflictError } from './order-store.ts';
+import { OrderSourceConflictError,OrderStageConflictError } from './order-store.ts';
 import { searchClients,filterCatalog,type DirectoryEntry,DIRECTORY_CHANNEL } from './directory-view.ts';
 import {capturePhysicalReturn,preparePhysicalReturn,stockReceiptStatus,stockReturnReceiptCommand,stockReturnCurrent,stockModeLabel,stockQty,type PhysicalReturnIntent,type OrderStockSnapshot} from './stock-view.ts';
 import type {StockReturnCommand} from './stock-store.ts';
@@ -27,8 +28,15 @@ function quickReceived(payment:QuickPayment,total:number|null):number|null{
  if(payment.choice==='none')return 0;if(payment.choice==='full')return total;if(payment.choice!=='partial')return null;
  try{const value=parseMoney(payment.amount);return value>0&&value<total?value:null;}catch{return null;}
 }
-type CreateAttempt=OrderCreationAttempt&{readonly received?:number};
-type Editing={form:OrderForm;existing:Order|null;detailsOnly:boolean;repeat?:RepeatReview;quick?:QuickPayment};
+type CreateAttempt=OrderCreationAttempt&{readonly received?:number;readonly automaticStage?:OrderStage|null};
+type WorkflowEdit={base:OrderWorkflow;draft:OrderWorkflow};
+type Editing={form:OrderForm;existing:Order|null;detailsOnly:boolean;repeat?:RepeatReview;quick?:QuickPayment;automaticStage?:OrderStage|null};
+function initialStageChanged(edit:Editing,workflow:OrderWorkflow):boolean{
+ return !edit.existing&&!edit.quick&&(edit.automaticStage!==undefined&&!sameOrderStage(edit.automaticStage,initialOrderStage(workflow))||!!edit.form.workStage&&!workflow.stages.some(stage=>sameOrderStage(stage,edit.form.workStage)));
+}
+function initialStageForm(form:OrderForm,workflow:OrderWorkflow){
+ const automaticStage=initialOrderStage(workflow);return {form:{...form,workStage:automaticStage},automaticStage};
+}
 const repeatLineLabels={manual:'Ручная позиция: прежняя цена не перенесена.',missing:'Карточка больше недоступна.',inactive:'Карточка неактивна.',unit_changed:'Единица измерения карточки изменилась. Проверьте количество.'};
 function repeatReviewNeeded(edit:Editing):boolean{return !!edit.repeat&&(edit.repeat.clientIssue!==null||Object.keys(edit.repeat.lineIssues).length>0);}
 const errorText=(e:unknown)=>e instanceof Error?e.message:'Не удалось сохранить заказ.';
@@ -62,7 +70,7 @@ function materialQuantity(value:string){if(/^0+(?:[.,]0{1,3})?$/.test(value.trim
 function shownNorm(exact:string,qty:number|null,unit:Unit){return qty===null?exact+' '+UNITS[unit]:stockQty(qty,unit);}
 function catalogCaption(line:Pick<LineForm,'catalogSnapshot'>){const s=line.catalogSnapshot;return s?`${s.name} · данные на момент выбора (версия ${s.catalogVersion}) · Цена в каталоге при выборе: ${s.unitPrice===null?'Уточняется':formatMoney(s.unitPrice)} · Себестоимость в каталоге при выборе: ${s.unitCost===null?'Неизвестна':formatMoney(s.unitCost)}`:'';}
 
-export function OrdersPanel({store,businessId,businessName,demo,demoEntries,parentBusy,isParentBusy,onChanged,onWorkspaceChanged,onInteractionState}:{store:LocalStore|null;businessId:string;businessName:string;demo:boolean;demoEntries:readonly DirectoryEntry[];parentBusy:boolean;isParentBusy:()=>boolean;onChanged:()=>void;onWorkspaceChanged:()=>void;onInteractionState:(dirty:boolean,busy:boolean)=>void}){
+export function OrdersPanel({store,businessId,businessName,workflow=orderWorkflow({profile:'universal'}),onSaveWorkflow,demo,demoEntries,parentBusy,isParentBusy,onChanged,onWorkspaceChanged,onInteractionState}:{store:LocalStore|null;businessId:string;businessName:string;workflow?:OrderWorkflow;onSaveWorkflow?:(base:OrderWorkflow,next:OrderWorkflow)=>Promise<boolean>;demo:boolean;demoEntries:readonly DirectoryEntry[];parentBusy:boolean;isParentBusy:()=>boolean;onChanged:()=>void;onWorkspaceChanged:()=>void;onInteractionState:(dirty:boolean,busy:boolean)=>void}){
  // Use a new identity on every context transition, even A → B → A.
  // Matching business/order IDs and revisions alone do not prove which store
  // supplied the order list or its asynchronously read detail snapshot.
@@ -80,6 +88,10 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
  const [busy,setBusy]=useState(false);
  const busyRef=useRef(false),loadSeq=useRef(0),pendingRefresh=useRef(false),channel=useRef<BroadcastChannel|null>(null);
  const [filter,setFilter]=useState<OrderFilter>('all'),[search,setSearch]=useState(''),[mode,setMode]=useState<'list'|'board'>('list');
+ const [groupingOverride,setGrouping]=useState<OrderBoardGrouping|null>(null),grouping=groupingOverride??workflow.boardGrouping??'stage';
+ const [workflowEditor,setWorkflowEditorState]=useState<WorkflowEdit|null>(null),workflowEditorRef=useRef<WorkflowEdit|null>(null);
+ function setWorkflowEditor(next:WorkflowEdit|null){workflowEditorRef.current=next;setWorkflowEditorState(next);}
+
  const [selectedId,setSelectedIdState]=useState<string|null>(null),selectedIdRef=useRef<string|null>(null);
  function setSelectedId(id:string|null){selectedIdRef.current=id;setSelectedIdState(id);}
  const [editing,setEditingState]=useState<Editing|null>(null),editingRef=useRef<Editing|null>(null);
@@ -141,8 +153,8 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
  }
  useEffect(()=>{
   if(activeScope.current!==scope){
-   activeScope.current=scope;invalidateStock();busyRef.current=false;pendingRefresh.current=false;returnPending.current=null;
-   setOrderList(demo?{scope,orders:[]}:null);setSelectedId(null);setEditing(null);setActionForm(null);setReturnForm(null);setFailedReturn(null);setFailedCommand(null);setFailedCreate(null);setSourceConflict(null);setSourceConflictLines([]);setEditConflict(null);setExpandedCosting(null);setExpandedDemand(null);setBusy(false);setError('');setSuccess('');setLoadError('');setLoading(!demo);
+   activeScope.current=scope;setGrouping(null);invalidateStock();busyRef.current=false;pendingRefresh.current=false;returnPending.current=null;
+   setOrderList(demo?{scope,orders:[]}:null);setWorkflowEditor(null);setSelectedId(null);setEditing(null);setActionForm(null);setReturnForm(null);setFailedReturn(null);setFailedCommand(null);setFailedCreate(null);setSourceConflict(null);setSourceConflictLines([]);setEditConflict(null);setExpandedCosting(null);setExpandedDemand(null);setBusy(false);setError('');setSuccess('');setLoadError('');setLoading(!demo);
   }
   if(demo){setLoading(false);return;}
   if('BroadcastChannel'in window){
@@ -151,7 +163,7 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   }
   void refresh();
   const focus=()=>void refresh();window.addEventListener('focus',focus);
-  return ()=>{loadSeq.current++;failedCreateRef.current=null;failedCommandRef.current=null;channel.current?.close();channel.current=null;window.removeEventListener('focus',focus);};
+  return ()=>{loadSeq.current++;workflowEditorRef.current=null;failedCreateRef.current=null;failedCommandRef.current=null;channel.current?.close();channel.current=null;window.removeEventListener('focus',focus);};
  },[scope]);
  async function refreshSources(){
   if(!scopeCurrent()||demo)return;
@@ -171,11 +183,11 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   if(!editing?.repeat)void refreshSources();const focus=()=>void refreshSources();window.addEventListener('focus',focus);
   return()=>{choiceSeq.current++;bc?.close();window.removeEventListener('focus',focus);};
  },[editingSources,store,businessId,demo]);
- useLayoutEffect(()=>{onInteractionState(Boolean(editing||actionForm||returnForm||failedCommand||failedCreate||failedReturn||editConflict),busy||Boolean(failedCommand||failedCreate||failedReturn));return()=>onInteractionState(false,false);},[editing,actionForm,returnForm,failedCommand,failedCreate,failedReturn,editConflict,busy]);
+ useLayoutEffect(()=>{onInteractionState(Boolean(workflowEditor||editing||actionForm||returnForm||failedCommand||failedCreate||failedReturn||editConflict),busy||Boolean(failedCommand||failedCreate||failedReturn));return()=>onInteractionState(false,false);},[workflowEditor,editing,actionForm,returnForm,failedCommand,failedCreate,failedReturn,editConflict,busy]);
  useEffect(()=>{
-  const warn=(event:BeforeUnloadEvent)=>{if(editing||actionForm||returnForm||busyRef.current||returnPending.current||failedCommand||failedCreate||editConflict){event.preventDefault();event.returnValue='';}};
+  const warn=(event:BeforeUnloadEvent)=>{if(workflowEditor||editing||actionForm||returnForm||busyRef.current||returnPending.current||failedCommand||failedCreate||editConflict){event.preventDefault();event.returnValue='';}};
   window.addEventListener('beforeunload',warn);return()=>window.removeEventListener('beforeunload',warn);
- },[editing,actionForm,returnForm,failedCommand,failedCreate,editConflict]);
+ },[workflowEditor,editing,actionForm,returnForm,failedCommand,failedCreate,editConflict]);
  function notify(stockChanged=false){
   if(!demo){try{channel.current?.postMessage({businessId,stockChanged});}catch{}onChanged();}
  }
@@ -207,7 +219,7 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
    }
    if(!scopeCurrent())return false;
    upsert(next);setSourceConflict(null);setSourceConflictLines([]);setFailedCommand(null);setActionForm(null);if(command.action.type==='replace_draft'||command.action.type==='set_details'){setEditing(null);setEditConflict(null);}setSuccess('Изменение сохранено'+(demo?' в демо.':' на устройстве.'));notify(['confirm','manufacture_line','fulfill_line','cancel_line','cancel_all'].includes(command.action.type));return true;
-  }catch(e){if(!scopeCurrent())return false;if(e instanceof OrderSourceConflictError)reportSourceConflict(e);else{setError(errorText(e));if(!demo)setFailedCommand(command);}pendingRefresh.current=true;return false;}
+  }catch(e){if(!scopeCurrent())return false;if(e instanceof OrderSourceConflictError)reportSourceConflict(e);else if(e instanceof OrderStageConflictError){setError(e.message);setFailedCommand(null);onWorkspaceChanged();}else{setError(errorText(e));if(!demo)setFailedCommand(command);}pendingRefresh.current=true;return false;}
   finally{end();}
  }
  function commandFor(o:Order,action:OrderAction,opId:string=crypto.randomUUID()):OrderCommand{
@@ -241,7 +253,27 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   }catch(e){if(scopeCurrent())setError(errorText(e));}
   finally{end();}
  }
- function formEditable(){return scopeCurrent()&&listCurrent&&!isParentBusy()&&!busyRef.current&&!returnPending.current&&!failedCommandRef.current&&!failedCreateRef.current;}
+ function idleEditable(){return scopeCurrent()&&listCurrent&&!isParentBusy()&&!busyRef.current&&!returnPending.current&&!failedCommandRef.current&&!failedCreateRef.current;}
+ function formEditable(){return idleEditable()&&!workflowEditorRef.current;}
+ function workflowEditable(edit:WorkflowEdit){return idleEditable()&&workflowEditorRef.current===edit;}
+ function openWorkflowEditor(){
+  if(!onSaveWorkflow||!formEditable()||selectedIdRef.current||editingRef.current||actionFormRef.current||returnForm)return;
+  setWorkflowEditor({base:structuredClone(workflow),draft:structuredClone(workflow)});setError('');setSuccess('');
+ }
+ function changeWorkflow(edit:WorkflowEdit,draft:OrderWorkflow){if(workflowEditable(edit))setWorkflowEditor({...edit,draft});}
+ function moveWorkStage(edit:WorkflowEdit,index:number,direction:number){
+  const to=index+direction;if(to<0||to>=edit.draft.stages.length)return;
+  const stages=[...edit.draft.stages],stage=stages.splice(index,1)[0];stages.splice(to,0,stage);changeWorkflow(edit,{...edit.draft,stages});
+ }
+ function closeWorkflowEditor(edit:WorkflowEdit){if(workflowEditable(edit)&&(JSON.stringify(edit.base)===JSON.stringify(edit.draft)||window.confirm('Уйти без сохранения этапов?')))setWorkflowEditor(null);}
+ async function saveWorkflowEditor(event:FormEvent,edit:WorkflowEdit){
+  event.preventDefault();if(!onSaveWorkflow||!workflowEditable(edit)||!begin())return;
+  try{
+   if(await onSaveWorkflow(edit.base,edit.draft)&&scopeCurrent()){setWorkflowEditor(null);setGrouping(null);setSuccess('Этапы сохранены.');}
+   else if(scopeCurrent())setError('Этапы не сохранены. Проверьте названия или актуальность настроек.');
+  }catch(e){if(scopeCurrent())setError(errorText(e));}
+  finally{end();}
+ }
  function actionEditable(form:ActionForm){return actionFormRef.current===form&&formEditable();}
  function cancelAction(form:ActionForm){if(actionEditable(form))setActionForm(null);}
  function changeActionValue(form:ActionForm,value:string,resetEntries=false){if(actionEditable(form))setActionForm({...form,value,...(resetEntries?{entries:{}}:{})});}
@@ -254,7 +286,7 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   if(!formEditable()||returnForm||actionFormRef.current||editingRef.current)return;
   showEditing(edit);
  }
- function openNew(){startEditing({form:makeOrderForm(),existing:null,detailsOnly:false});}
+ function openNew(){startEditing({...initialStageForm(makeOrderForm(),workflow),existing:null,detailsOnly:false});}
  function openQuickSale(){if(!demo)startEditing({form:makeOrderForm(),existing:null,detailsOnly:false,quick:emptyPayment()});}
  function openEdit(order:Order,detailsOnly:boolean){startEditing({form:formFromOrder(order),existing:order,detailsOnly});}
  async function openRepeat(order:Order){
@@ -265,7 +297,7 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
    if(!scopeCurrent()||selectedIdRef.current!==order.id)return;
    if(!current||current.id!==order.id||current.businessId!==businessId||current.revision!==order.revision)throw new Error('Заказ изменился. Обновите список и повторите.');
    const {form,...repeat}=repeatOrderForm(current,businessId,clients,catalog);
-   showEditing({form,existing:null,detailsOnly:false,repeat},{clients,catalog});
+   showEditing({...initialStageForm(form,workflow),existing:null,detailsOnly:false,repeat},{clients,catalog});
   }catch(e){if(scopeCurrent()){setError(errorText(e));pendingRefresh.current=true;}}
   finally{end();}
  }
@@ -273,7 +305,7 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
  function discardEdit(){if(editing&&editEditable(editing)&&window.confirm('Уйти без сохранения введённых данных?')){setEditing(null);setSourceConflict(null);setSourceConflictLines([]);setEditConflict(null);setError('');}}
  function changeField<K extends keyof OrderForm>(key:K,value:OrderForm[K]){
   if(!editing||!editEditable(editing))return;
-  setEditing(prev=>prev?{...prev,form:{...prev.form,[key]:value},...(prev.quick&&key==='lines'?{quick:emptyPayment()}:{})}:null);
+  setEditing(prev=>prev?{...prev,form:{...prev.form,[key]:value},...(key==='workStage'?{automaticStage:undefined}:{}),...(prev.quick&&key==='lines'?{quick:emptyPayment()}:{})}:null);
  }
  function changeLine(id:string,patch:Partial<LineForm>){
   if(!editing||!editEditable(editing))return;
@@ -319,15 +351,16 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   try{
    if(!demo&&!store)throw new Error('Локальные данные недоступны.');
    const quick=attempt.received!==undefined;if(quick&&demo)throw new Error('Быстрая продажа доступна в локальном бизнесе.');
-   const next=demo?createOrder(attempt.input):quick?await store!.completeLocalQuickSale(attempt.input,attempt.opId,attempt.received!):await store!.createLocalOrder(attempt.input,attempt.opId);
+   const next=demo?createOrder(attempt.input):quick?await store!.completeLocalQuickSale(attempt.input,attempt.opId,attempt.received!):await store!.createLocalOrder(attempt.input,attempt.opId,attempt.automaticStage);
    if(!scopeCurrent())return;
    upsert(next);setFailedCreate(null);setSourceConflict(null);setSourceConflictLines([]);setEditing(null);setSelectedId(next.id);setSuccess(quick?'Продажа сохранена на устройстве.':demo?'Черновик создан в демо.':'Черновик сохранён на устройстве.');notify(quick);
-  }catch(e){if(!scopeCurrent())return;if(e instanceof OrderSourceConflictError)reportSourceConflict(e);else if(e instanceof QuickSaleRejectedError){setError(e.message+' Продажа не сохранена. Проверьте данные.');setFailedCreate(null);}else{setError(errorText(e));if(!demo)setFailedCreate(attempt);}pendingRefresh.current=true;}
+  }catch(e){if(!scopeCurrent())return;if(e instanceof OrderSourceConflictError)reportSourceConflict(e);else if(e instanceof OrderStageConflictError){setError(e.message);setFailedCreate(null);onWorkspaceChanged();}else if(e instanceof QuickSaleRejectedError){setError(e.message+' Продажа не сохранена. Проверьте данные.');setFailedCreate(null);}else{setError(errorText(e));if(!demo)setFailedCreate(attempt);}pendingRefresh.current=true;}
   finally{end();}
  }
  async function saveForm(event:FormEvent){
   event.preventDefault();if(!editing||!editEditable(editing)||sourceConflict||repeatReviewNeeded(editing)||editing.form.clientId!==null&&editing.form.clientSnapshot===null)return;
   const {form,existing,detailsOnly}=editing;
+  if(initialStageChanged(editing,workflow)){setError('Начальный этап изменился. Выберите актуальный этап.');return;}
   try{
    if(existing){
     const command=commandFor(existing,orderEditAction(form,businessId,detailsOnly),form.opId);
@@ -337,10 +370,17 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
     const attempt=captureOrderCreation(form,businessId),received=quickReceived(editing.quick,orderSummary(createOrder(attempt.input)).total);
     if(received===null){setError('Укажите подтверждённый способ и сумму полученной оплаты.');return;}
     await executeCreate({...attempt,received});
-   }else await executeCreate(captureOrderCreation(form,businessId));
+   }else await executeCreate({...captureOrderCreation(form,businessId),automaticStage:editing.automaticStage});
   }catch(e){setError(errorText(e));}
  }
  const selected=orders.find(o=>o.id===selectedId)??null;
+ function assignWorkStage(id:string){
+  if(!selected||!formEditable()||editingRef.current||actionFormRef.current||returnForm||selectedIdRef.current!==selected.id||!['draft','confirmed','in_progress'].includes(selected.status))return;
+  const stage=id?workflow.stages.find(row=>row.id===id):null;if(id&&!stage)return;
+  if((stage??null)===null&&!selected.workStage||stage&&selected.workStage?.id===stage.id&&selected.workStage.name===stage.name)return;
+  void runCommand(commandFor(selected,{type:'set_work_stage',stage:stage??null}));
+ }
+
  function changeArchive(value:boolean){
   if(!selected||!formEditable()||editingRef.current||actionFormRef.current||returnForm||selectedIdRef.current!==selected.id)return;
   if(value?!canArchiveOrder(selected):!selected.archived)return;
@@ -460,7 +500,7 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
  }
  function orderCard(o:Order){
   const summary=orderSummary(o);
-  return <article className="card order-card" key={o.id}><div className="order-top"><div><h2>{o.title}</h2><p className="muted">{o.dueDate?'Срок: '+o.dueDate:'Срок не установлен'}</p>{o.clientId!==null&&<p className="muted">Клиент: {clientCaption(o)}</p>}</div><span className="status">{STATUS_LABEL[o.status]}{o.archived?' · Архив':''}</span></div><strong>{displayAmount(summary.total)}</strong><p className="muted">Получено: {formatMoney(summary.received)}{summary.refunded>0?' · Возвращено '+formatMoney(summary.refunded):''}</p><button className="btn secondary" onClick={()=>openOrder(o)} aria-label={'Открыть заказ: '+o.title}>Подробнее</button></article>;
+  return <article className="card order-card" key={o.id}><div className="order-top"><div><h2>{o.title}</h2><p className="muted">{o.dueDate?'Срок: '+o.dueDate:'Срок не установлен'}</p>{o.clientId!==null&&<p className="muted">Клиент: {clientCaption(o)}</p>}</div><span className="status">{STATUS_LABEL[o.status]}{o.archived?' · Архив':''}</span></div>{(o.workStage||['draft','confirmed','in_progress'].includes(o.status))&&<p className="muted">Этап: {workStageCaption(o,workflow)}</p>}<strong>{displayAmount(summary.total)}</strong><p className="muted">Получено: {formatMoney(summary.received)}{summary.refunded>0?' · Возвращено '+formatMoney(summary.refunded):''}</p><button className="btn secondary" onClick={()=>openOrder(o)} aria-label={'Открыть заказ: '+o.title}>Подробнее</button></article>;
  }
  if(!listCurrent)return <><div className="heading"><h1>Заказы</h1></div>{activeScope.current===scope&&!loading&&loadError?<div className="notice error" role="alert">{loadError}<button className="btn secondary" onClick={()=>void refresh()}>Повторить загрузку</button></div>:<p role="status">Загружаем заказы…</p>}</>;
  const affectedPositions=editing?.form.lines.flatMap((line,index)=>sourceConflictLines.includes(line.id)?[`${index+1}: ${line.catalogSnapshot?.name??line.label}`]:[])??[];
@@ -468,6 +508,21 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
  const alerts=<>{error&&<div className="notice error" role="alert">{error}</div>}{success&&<div className="notice" role="status">{success}</div>}{sourceConflict&&<div className="notice"><strong>Источник требует проверки</strong>{sourceConflictCaption&&<p>{sourceConflictCaption}</p>}<p>Обновление списка не меняет выбранный снимок и согласованную цену. Выберите источник заново или явно отвяжите его.</p><button type="button" className="btn secondary" disabled={parentBusy||busy||choices.loading} onClick={()=>void refreshSources()}>Обновить справочники</button></div>}{failedCommand&&<section className="card"><h2>Проверьте сохранение</h2><p className="muted">Не отправляйте новую операцию, пока не проверена предыдущая.</p><div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void runCommand(failedCommand,true)}>Повторить ту же операцию</button>{!demo&&<button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void reviewFailed()}>Сверить с базой</button>}</div></section>}{failedCreate&&<section className="card"><h2>{failedCreate.received!==undefined?'Проверьте сохранение быстрой продажи':'Проверьте создание заказа'}</h2><p className="muted">Результат не подтверждён. Повтор с теми же данными не создаст второй заказ.</p><button type="button" className="btn secondary" disabled={parentBusy||busy} onClick={()=>void executeCreate(failedCreate,true)}>Повторить ту же операцию</button></section>}{failedReturn&&busy&&<p role="status">Проверяем или сохраняем физический возврат…</p>}{failedReturn&&!busy&&<section className="card"><h2>Проверьте физический возврат</h2><p>Результат записи склада не подтверждён. Не создавайте другой возврат до проверки.</p><div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void runPhysicalReturn(failedReturn)}>Повторить тот же физический возврат</button><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void reviewPhysicalReturn()}>Сверить возврат с базой</button></div></section>}</>;
  const locked=parentBusy||busy||!!failedCommand||!!failedCreate||!!failedReturn;
 
+ if(workflowEditor){
+  const edit=workflowEditor,draft=edit.draft;
+  return <><div className="heading"><div><h1>Настройка этапов</h1><p className="muted">Рабочие этапы не подтверждают заказ, не проводят оплату и не меняют склад.</p></div><button className="btn secondary" disabled={locked} onClick={()=>closeWorkflowEditor(edit)}>Отмена</button></div>{alerts}
+   <section className="card"><form className="form" onSubmit={e=>void saveWorkflowEditor(e,edit)}>
+    <label>Доска по умолчанию<select aria-label="Доска по умолчанию" value={draft.boardGrouping??'stage'} disabled={locked} onChange={e=>changeWorkflow(edit,{...draft,boardGrouping:e.target.value as OrderBoardGrouping})}><option value="stage">По этапам</option><option value="status">По системным статусам</option></select></label>
+    <label className="check"><input type="checkbox" aria-label="Автоматически назначать первый этап" checked={draft.autoAssignFirst} disabled={locked} onChange={e=>changeWorkflow(edit,{...draft,autoAssignFirst:e.target.checked})}/> Автоматически назначать первый этап новым заказам</label>
+    <p className="muted">У существующих заказов этапы не меняются.</p>
+    {draft.stages.map((stage,index)=><div className="order-line-view" key={stage.id}>
+     <label>Этап {index+1}<input aria-label={'Название этапа '+(index+1)} value={stage.name} required maxLength={80} disabled={locked} onChange={e=>changeWorkflow(edit,{...draft,stages:draft.stages.map((row,i)=>i===index?{...row,name:e.target.value}:row)})}/></label>
+     <div className="actions"><button type="button" className="btn secondary" aria-label={'Переместить этап '+(index+1)+' выше'} disabled={locked||index===0} onClick={()=>moveWorkStage(edit,index,-1)}>Выше</button><button type="button" className="btn secondary" aria-label={'Переместить этап '+(index+1)+' ниже'} disabled={locked||index===draft.stages.length-1} onClick={()=>moveWorkStage(edit,index,1)}>Ниже</button></div>
+    </div>)}
+    <button type="button" className="btn secondary" disabled={locked} onClick={()=>changeWorkflow(edit,{...draft,stages:[...draft.stages,{id:crypto.randomUUID(),name:''}]})}>+ Добавить этап</button>
+    <button type="submit" className="btn" disabled={locked}>Сохранить этапы</button>
+   </form></section></>;
+ }
  if(editConflict){
   const show=(label:string,f:OrderForm)=><section className="card"><h2>{label}</h2><p><strong>{f.title||'Без названия'}</strong></p><p className="muted">Срок: {f.dueDate||'Не установлен'}</p><p>Комментарий: {f.notes||'Нет'}</p><p>Клиент: {clientCaption(f)}</p>{f.lines.map(l=><div key={l.id} className="order-line-view"><strong>{l.label||'Без названия'}</strong><p>{l.quantity} {UNITS[l.unit]} · Цена в заказе {l.price||'Уточняется'} · Себестоимость в заказе за единицу {l.cost||'Неизвестна'}</p>{l.catalogSnapshot&&<p className="muted">Каталог при выборе: {catalogCaption(l)}</p>}</div>)}</section>;
   function choose(choice:'current'|'proposed'){
@@ -478,6 +533,7 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
  }
  if(editing){
   const form=editing.form,preview=createOrderPreview(form,businessId),quick=editing.quick,received=quick?quickReceived(quick,preview?.total??null):null;
+  const initialStageStale=initialStageChanged(editing,workflow);
   const knownClients=demo?demoEntries.filter((entry):entry is Client=>'phone'in entry):choices.clients;
   const knownCatalog=demo?demoEntries.filter((entry):entry is CatalogItem=>'priceRule'in entry):choices.catalog;
   const clientOptions=knownClients?searchClients(knownClients.filter(row=>row.businessId===businessId),sourceSearch):[];
@@ -487,6 +543,9 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   {editing.repeat&&<div className="notice">Это новый заказ с актуальными ценами. Проверьте количество и цены. Прежний срок, комментарий, оплата, исполнение и резерв не переносятся.</div>}
   <section className="card"><form className="form" onSubmit={saveForm}>
    <label>Название заказа (необязательно)<input value={form.title} maxLength={200} disabled={locked} onChange={e=>changeField('title',e.target.value)}/></label>
+   {!editing.existing&&!quick&&<label>Начальный этап<select aria-label="Начальный этап" value={initialStageStale?':stale':form.workStage?.id??''} disabled={locked} onChange={e=>{const stage=workflow.stages.find(row=>row.id===e.target.value);if(stage||e.target.value==='')changeField('workStage',stage??null);}}><option value="">Не назначен</option>{initialStageStale&&<option value=":stale" disabled>{form.workStage?.name??'Не назначен'} (требуется проверка)</option>}{workflow.stages.map(stage=><option key={stage.id} value={stage.id}>{stage.name}</option>)}</select></label>}
+   {initialStageStale&&<p className="notice error">Начальный этап изменился. Выберите актуальный этап.</p>}
+
    {!quick&&<label>Срок выполнения (необязательно)<input type="date" value={form.dueDate} disabled={locked} onChange={e=>changeField('dueDate',e.target.value)}/></label>}
    <label>Комментарий<textarea value={form.notes} maxLength={2000} disabled={locked} onChange={e=>changeField('notes',e.target.value)}/></label>
    {!quick&&<fieldset className="order-line-form"><legend>Клиент (необязательно)</legend><p><strong>{clientCaption(form)}</strong></p>{sourceConflict?.sourceKind==='client'&&<p className="notice error">Требуется заново выбрать или отвязать клиента: {form.clientSnapshot?.name??'выбранная запись'}.</p>}{unresolvedLegacyClient&&<p className="notice">Старая ссылка не подтверждена. Выберите клиента или очистите связь.</p>}
@@ -519,7 +578,7 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
     {received!==null&&preview?.total!==null&&preview&&<p><strong>Получено: {formatMoney(received)}</strong> · Осталось получить: {formatMoney(preview.total-received)}</p>}
     {quick.choice==='partial'&&received===null&&<p className="muted">Введите фактическую сумму больше нуля и меньше итога продажи.</p>}
    </fieldset>}
-   <button type="submit" className="btn" disabled={locked||!!sourceConflict||unresolvedLegacyClient||repeatReviewNeeded(editing)||!!quick&&received===null}>{busy?'Сохраняем…':quick?'Подтвердить продажу':editing.existing?'Сохранить изменения':'Сохранить заказ как черновик'}</button>
+   <button type="submit" className="btn" disabled={locked||!!sourceConflict||unresolvedLegacyClient||repeatReviewNeeded(editing)||initialStageStale||!!quick&&received===null}>{busy?'Сохраняем…':quick?'Подтвердить продажу':editing.existing?'Сохранить изменения':'Сохранить заказ как черновик'}</button>
   </form></section></>;
  }
  if(selected){
@@ -533,6 +592,9 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   </>}<button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>void openRepeat(selected)}>Повторить заказ</button>{selected.archived?<button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>changeArchive(false)}>Вернуть в список</button>:canArchiveOrder(selected)?<button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>changeArchive(true)}>Переместить в архив</button>:null}</div>
   {selected.archived?<p className="muted">Заказ в архиве. Данные, оплаты и складские движения сохранены.</p>:canArchiveOrder(selected)?<p className="muted">Архив скрывает заказ из обычного списка и доски, не удаляя данные.</p>:null}
   {(selected.archived||canArchiveOrder(selected))&&archivedBalance(selected)&&<p className="notice">{archivedBalance(selected)} Заказ учитывается в финансах, оплату и возврат можно записать из архивной карточки.</p>}</section>
+  {(selected.workStage||['draft','confirmed','in_progress'].includes(selected.status))&&<section className="card"><h2>Рабочий этап</h2><p>{workStageCaption(selected,workflow)}</p>
+   {['draft','confirmed','in_progress'].includes(selected.status)&&<label>Изменить этап<select aria-label="Рабочий этап" value={selected.workStage?.id??''} disabled={locked||!!actionForm||!!returnForm} onChange={e=>assignWorkStage(e.target.value)}><option value="">Не назначен</option>{selected.workStage&&!workflow.stages.some(row=>row.id===selected.workStage?.id)&&<option value={selected.workStage.id} disabled>{workStageCaption(selected,workflow)}</option>}{workflow.stages.map(stage=><option key={stage.id} value={stage.id}>{stage.name}</option>)}</select></label>}
+   <p className="muted">Этап не изменяет фактический статус, оплату или склад.</p></section>}
   {actionForm&&<section className="card order-action" ref={actionRef}><h2 tabIndex={-1}>{actionLabels[actionForm.kind]}</h2>{actionForm.intent.expectedRevision!==selected.revision&&<div className="notice error" role="alert">Заказ изменился. Действие не будет применено к новой версии, пока не откроете его заново.</div>}{actionForm.lineId&&<p><strong>{selected.lines.find(l=>l.id===actionForm.lineId)?.label}</strong> · {selected.lines.find(l=>l.id===actionForm.lineId)?UNITS[selected.lines.find(l=>l.id===actionForm.lineId)!.unit]:''} · Остаток: {formatQuantity(selected.lines.filter(l=>l.id===actionForm.lineId).reduce((sum,l)=>sum+l.quantityMilli-l.fulfilledMilli-l.cancelledMilli,0))}</p>}<form className="form" onSubmit={submitAction}>
    {staleMaterial&&<p className="notice error">Заказ или склад изменился. Закройте действие и откройте его заново.</p>}
    {actionForm.kind==='confirm_materials'?<>
@@ -578,7 +640,7 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
  return <><div className="heading"><div><h1>Заказы</h1><p className="muted">{demo?'Демо-заказы не затрагивают реальный бизнес.':'Локальный журнал заказов и оплат'}</p></div><div className="actions">{orders.length>0&&<button className="btn" disabled={parentBusy||loading||!!loadError||busy} onClick={openNew}>+ Новый заказ</button>}{!demo&&<button className="btn secondary" disabled={parentBusy||loading||!!loadError||busy} onClick={openQuickSale}>+ Быстрая продажа</button>}</div></div>{alerts}
  {loadError&&<div className="notice error" role="alert">{loadError}<button className="btn secondary" onClick={()=>void refresh()}>Повторить загрузку</button></div>}
  {loading&&<p role="status">Загружаем заказы…</p>}
- {!loading&&!loadError&&<><section className="card order-filter"><div className="actions"><button className="btn secondary" aria-pressed={mode==='list'} onClick={()=>setMode('list')}>Список</button><button className="btn secondary" aria-pressed={mode==='board'} onClick={()=>setMode('board')}>Доска</button></div><label>Поиск<input type="search" value={search} onChange={e=>setSearch(e.target.value)} placeholder="Название или позиция"/></label><label>Статус<select value={filter} onChange={e=>setFilter(e.target.value as OrderFilter)}><option value="all">Все заказы (кроме архива)</option>{ORDER_STATUSES.map(s=><option key={s.id} value={s.id}>{s.label}</option>)}<option value="archive">Архив</option></select></label></section>
- {orders.length===0?<section className="card"><h2>Заказов ещё нет</h2><p className="muted">Создайте первый вручную, даже если у вас пока нет каталога и клиента.</p><button className="btn" disabled={parentBusy||busy} onClick={openNew}>Создать первый заказ</button></section>:!viewOrders.length?<section className="card"><h2>Нет заказов по фильтру</h2></section>:mode==='list'?<div className="grid card-grid">{viewOrders.map(orderCard)}</div>:<div className="order-board">{orderBoard(orders,filter,search).map(col=><section className="order-column" key={col.id}><h2>{col.label} ({col.orders.length})</h2>{col.orders.map(orderCard)}</section>)}</div>}
+ {!loading&&!loadError&&<><section className="card order-filter"><div className="actions"><button className="btn secondary" aria-pressed={mode==='list'} onClick={()=>setMode('list')}>Список</button><button className="btn secondary" aria-pressed={mode==='board'} onClick={()=>setMode('board')}>Доска</button>{mode==='board'&&<><button className="btn secondary" aria-pressed={grouping==='stage'} onClick={()=>setGrouping('stage')}>По этапам</button><button className="btn secondary" aria-pressed={grouping==='status'} onClick={()=>setGrouping('status')}>По статусам</button></>}{onSaveWorkflow&&<button className="btn secondary" disabled={locked} onClick={openWorkflowEditor}>Настроить этапы</button>}</div><label>Поиск<input type="search" value={search} onChange={e=>setSearch(e.target.value)} placeholder="Название или позиция"/></label><label>Статус<select value={filter} onChange={e=>setFilter(e.target.value as OrderFilter)}><option value="all">Все заказы (кроме архива)</option>{ORDER_STATUSES.map(s=><option key={s.id} value={s.id}>{s.label}</option>)}<option value="archive">Архив</option></select></label></section>
+ {orders.length===0?<section className="card"><h2>Заказов ещё нет</h2><p className="muted">Создайте первый вручную, даже если у вас пока нет каталога и клиента.</p><button className="btn" disabled={parentBusy||busy} onClick={openNew}>Создать первый заказ</button></section>:!viewOrders.length?<section className="card"><h2>Нет заказов по фильтру</h2></section>:mode==='list'?<div className="grid card-grid">{viewOrders.map(orderCard)}</div>:<div className="order-board">{(grouping==='stage'?workflowBoard(orders,filter,search,workflow):orderBoard(orders,filter,search)).map(col=><section className="order-column" key={col.id}><h2>{col.label} ({col.orders.length})</h2>{col.orders.map(orderCard)}</section>)}</div>}
  </>}</>;
 }

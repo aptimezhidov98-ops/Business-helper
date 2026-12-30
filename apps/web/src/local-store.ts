@@ -1,4 +1,4 @@
-import { createWorkspace, initialState, PROFILES, validateSnapshot, type ProfileId, type WorkspaceState } from '../../../packages/domain/src/workspace.ts';
+import { orderWorkflow,createWorkspace, initialState, PROFILES, validateSnapshot, type ProfileId, type WorkspaceState } from '../../../packages/domain/src/workspace.ts';
 
 import { createOrderStores,makeOrderStore,type LocalOrderStore } from './order-store.ts';
 import { createDirectoryStores,makeDirectoryStore,type LocalDirectoryStore } from './directory-store.ts';
@@ -32,7 +32,7 @@ const KEY = 'current';
 const DRAFT_KEY = 'setup_draft';
 const journalKey = (revision: number) => 'journal:' + String(revision).padStart(16,'0');
 // Material confirmations retire v7 writers. No rows or stores are rewritten.
-const DB_VERSION = 9; // New order archive event; old v8 writers cannot replay it.
+const DB_VERSION = 10; // Workspace workflow and stage events are not understood by v9 writers.
 const initialRecord = (): StateRecord => ({ revision: 0, state: initialState() });
 function validateRecord(value: unknown): StateRecord {
   if (typeof value !== 'object' || value === null || !('revision' in value) || !('state' in value) ||
@@ -231,7 +231,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
   };
   const readWorkspaceId=(raw:unknown)=>readWorkspace(raw).id;
   const fullBackup=makeFullBackupStore(db,()=>closed,()=>generation,value=>{generation=value;});
-  const orderStore=makeOrderStore(db,raw=>{const workspace=readWorkspace(raw);return {businessId:workspace.id,businessName:workspace.name};},()=>closed,guard,fullBackup.stockOrderAccess);
+  const orderStore=makeOrderStore(db,raw=>{const workspace=readWorkspace(raw);return {businessId:workspace.id,businessName:workspace.name,workflow:orderWorkflow(workspace)};},()=>closed,guard,fullBackup.stockOrderAccess);
   const directoryStore=makeDirectoryStore(db,readWorkspaceId,()=>closed,guard,()=>generation,fullBackup.replacementAccess);
   function exportBackup():Promise<SettingsBackup>;
   function exportBackup(version:2):Promise<FullBackupV2>;

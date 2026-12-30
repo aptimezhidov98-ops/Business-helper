@@ -1,3 +1,4 @@
+import {normalizeOrderStage,type OrderStage} from './workspace.ts';
 import { lineAmount, nonNegativeInteger, positiveInteger, sumIntegers } from './money.ts';
 import type { ClientSnapshot } from './clients.ts';
 import type { CatalogLineSnapshot } from './catalog.ts';
@@ -28,13 +29,14 @@ export type OrderAction=
  | {readonly type:'cancel_all';readonly material?:MaterialMovement}
  | {readonly type:'set_price';readonly lineId:string;readonly unitPrice:number|null}
  | {readonly type:'set_archived';readonly archived:boolean;readonly acknowledgedObligations?:ArchiveObligations}
+ | {readonly type:'set_work_stage';readonly stage:OrderStage|null}
  | ({readonly type:'set_details'} & OrderDetails)
  | ({readonly type:'replace_draft';readonly lines:readonly OrderLineInput[]} & OrderDetails);
 export type OrderCommand={readonly businessId:string;readonly orderId:string;readonly opId:string;readonly expectedRevision:number;readonly action:OrderAction};
 export type OperationEntry={readonly id:string;readonly fingerprint:string;readonly revision:number};
 export type Order = {
  readonly businessId:string;readonly id:string;readonly clientId:string|null;readonly clientSnapshot?:ClientSnapshot;readonly title:string;readonly dueDate:string|null;readonly notes:string;readonly createdAt:string|null;readonly lines:readonly OrderLine[];
- readonly archived?:true;readonly materialPlan?:MaterialPlan;readonly materialClosed?:readonly {readonly catalogId:string;readonly quantityMilli:number}[];readonly status:OrderStatus;readonly confirmed:boolean;readonly revision:number;readonly payments:readonly PaymentEntry[];readonly operations:readonly OperationEntry[];
+ readonly workStage?:OrderStage;readonly archived?:true;readonly materialPlan?:MaterialPlan;readonly materialClosed?:readonly {readonly catalogId:string;readonly quantityMilli:number}[];readonly status:OrderStatus;readonly confirmed:boolean;readonly revision:number;readonly payments:readonly PaymentEntry[];readonly operations:readonly OperationEntry[];
 };
 export type OrderSummary={
  readonly total:number|null;readonly received:number;readonly refunded:number;readonly netReceived:number;
@@ -128,12 +130,12 @@ function resolveDetails(order:Order,action:OrderDetails):StoredDetails{
  if(previous&&previous.clientId===chosen.clientId&&previous.clientRevision===chosen.clientRevision&&previous.name!==chosen.name)throw new Error('Снимок той же версии клиента не совпадает.');
  return {...base,clientSnapshot:chosen};
 }
-export type OrderInput={readonly businessId:string;readonly id:string;readonly clientId?:string|null;readonly clientSnapshot?:ClientSnapshot|null;readonly title?:string;readonly dueDate?:string|null;readonly notes?:string;readonly createdAt?:string|null;readonly lines:readonly OrderLineInput[]};
+export type OrderInput={readonly businessId:string;readonly id:string;readonly clientId?:string|null;readonly clientSnapshot?:ClientSnapshot|null;readonly title?:string;readonly dueDate?:string|null;readonly notes?:string;readonly createdAt?:string|null;readonly workStage?:OrderStage|null;readonly lines:readonly OrderLineInput[]};
 export function createOrder(input:OrderInput):Order {
  const businessId=checkedId(input.businessId,'бизнес'),id=checkedId(input.id,'заказ');
  const lines=makeLines(input.lines,businessId);
  const {clientSnapshot,...d}=details({title:input.title??lines[0].label,dueDate:input.dueDate??null,notes:input.notes??'',clientId:input.clientId??null,...(input.clientSnapshot!==undefined?{clientSnapshot:input.clientSnapshot}:{})},businessId);
- const result:Order={businessId,id,...d,...(clientSnapshot?{clientSnapshot}:{}),createdAt:timestamp(input.createdAt??null),lines,status:'draft',confirmed:false,revision:0,payments:[],operations:[]};
+ const result:Order={businessId,id,...d,...(clientSnapshot?{clientSnapshot}:{}),...(input.workStage==null?{}:{workStage:normalizeOrderStage(input.workStage)}),createdAt:timestamp(input.createdAt??null),lines,status:'draft',confirmed:false,revision:0,payments:[],operations:[]};
  orderSummary(result); // Reject overflowing totals before recording any state.
  return result;
 }
@@ -190,6 +192,7 @@ export function normalizeOrderAction(action:OrderAction):OrderAction{
    if(ack!==undefined&&(!action.archived||!exactObject(ack,['remainingDue','refundDue'])))throw new Error('Некорректное подтверждение задолженности и возврата.');
    return {type:action.type,archived:action.archived,...(ack===undefined?{}:{acknowledgedObligations:{remainingDue:optionalMoney(ack.remainingDue,'Задолженность'),refundDue:optionalMoney(ack.refundDue,'Возврат')}})};
   }
+  case 'set_work_stage':return {type:action.type,stage:action.stage===null?null:normalizeOrderStage(action.stage)};
   case 'set_details':return {type:action.type,...details(action)};
   case 'replace_draft':return {type:action.type,...details(action),lines:normalizedDraftLines(action.lines)};
   default:throw new Error('Неизвестная операция.');
@@ -204,6 +207,7 @@ function fingerprintNormalized(normalized:OrderAction):string{
   case 'fulfill_line':case 'cancel_line':case 'manufacture_line':return JSON.stringify(normalized.material===undefined?[normalized.type,normalized.lineId,normalized.quantityMilli]:[normalized.type,normalized.lineId,normalized.quantityMilli,normalized.material]);
   case 'set_price':return JSON.stringify([normalized.type,normalized.lineId,normalized.unitPrice]);
   case 'set_archived':return JSON.stringify(normalized.acknowledgedObligations===undefined?[normalized.type,normalized.archived]:[normalized.type,normalized.archived,normalized.acknowledgedObligations]);
+  case 'set_work_stage':return JSON.stringify([normalized.type,normalized.stage]);
   case 'set_details':{
    const legacy=[normalized.type,normalized.title,normalized.dueDate,normalized.notes,normalized.clientId];
    return JSON.stringify(normalized.clientSnapshot===undefined?legacy:[...legacy,normalized.clientSnapshot]);
@@ -241,7 +245,7 @@ export function applyOrderCommand(order:Order,command:OrderCommand):Order{
  if(command.expectedRevision!==order.revision)throw new Error('Версия заказа изменилась. Проверьте текущие данные.');
  const revision=positiveInteger(order.revision+1,'Версия');
  let materialPlan=order.materialPlan;
- let confirmed=order.confirmed,lines=order.lines,payments=order.payments,archived=order.archived===true;
+ let confirmed=order.confirmed,lines=order.lines,payments=order.payments,archived=order.archived===true,workStage=order.workStage;
  let currentDetails:StoredDetails={title:order.title,dueDate:order.dueDate,notes:order.notes,clientId:order.clientId,...(order.clientSnapshot?{clientSnapshot:order.clientSnapshot}:{})};
  switch(action.type){
   case 'confirm':
@@ -290,6 +294,10 @@ export function applyOrderCommand(order:Order,command:OrderCommand):Order{
     if(current===null?ack!==undefined:!ack||ack.remainingDue!==current.remainingDue||ack.refundDue!==current.refundDue)throw new Error('Подтвердите актуальную задолженность или ожидаемый возврат перед архивированием.');
    }
    archived=action.archived;break;
+  case 'set_work_stage':
+   if(!['draft','confirmed','in_progress'].includes(order.status)||order.archived)throw new Error('Этап закрытого заказа не меняется.');
+   if(action.stage===null?!workStage:workStage?.id===action.stage.id&&workStage.name===action.stage.name)throw new Error('Этап заказа уже выбран.');
+   workStage=action.stage??undefined;break;
   case 'set_details':currentDetails=resolveDetails(order,action);break;
   case 'replace_draft':
    if(confirmed)throw new Error('Подтверждённый заказ нельзя заменить как черновик.');
@@ -307,8 +315,8 @@ export function applyOrderCommand(order:Order,command:OrderCommand):Order{
    break;
  }
  const status=statusFor(lines,confirmed);
- const {clientSnapshot:_oldClientSnapshot,archived:_oldArchived,...withoutClientSnapshot}=order;
- let next:Order={...withoutClientSnapshot,...currentDetails,confirmed,lines,payments,status,revision,...(archived?{archived:true as const}:{}),...(materialPlan!==undefined?{materialPlan}:{}),operations:[...order.operations,{id:opId,fingerprint:key,revision}]};
+ const {clientSnapshot:_oldClientSnapshot,archived:_oldArchived,workStage:_oldStage,...withoutClientSnapshot}=order;
+ let next:Order={...withoutClientSnapshot,...currentDetails,confirmed,lines,payments,status,revision,...(workStage?{workStage}:{}),...(archived?{archived:true as const}:{}),...(materialPlan!==undefined?{materialPlan}:{}),operations:[...order.operations,{id:opId,fingerprint:key,revision}]};
  if(materialPlan&&action.type==='confirm')next={...next,materialClosed:materialPlan.groups.map(g=>({catalogId:g.catalogId,quantityMilli:0}))};
  else if(materialPlan&&'material'in action&&action.material){
   const actual=new Map(action.material.actual.map(row=>[row.catalogId,row.quantityMilli]));

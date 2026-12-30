@@ -278,6 +278,7 @@ function projectQuickSale(value:FullBackup,input:OrderInput,opId:string,received
  const archive=withStock(value),businessId=archive.state.workspace?.id;
  if(input.businessId!==businessId)throw new Error('Продажа относится к другому бизнесу.');
  const {order:initial,record:creation,receipt:created}=prepareOrderCreation(input,opId);
+ if(initial.workStage)throw new Error('Быстрая завершённая продажа не получает рабочий этап.');
  if(initial.clientId!==null)throw new Error('Быстрая продажа не требует клиента. Для заказа с клиентом используйте обычное оформление.');
  const total=orderSummary(initial).total;
  if(total===null)throw new Error('Укажите цену каждой позиции быстрой продажи.');

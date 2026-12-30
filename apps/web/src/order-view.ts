@@ -1,3 +1,4 @@
+import type {OrderWorkflow,OrderStage} from '../../../packages/domain/src/workspace.ts';
 import { createOrder,orderSummary,businessSummary,type Order,type OrderAction,type OrderCommand,type OrderInput,type OrderStatus,type Unit } from '../../../packages/domain/src/orders.ts';
 import { parseMoney,parseQuantity,formatMoney } from '../../../packages/domain/src/money.ts';
 import type {LocalStore} from './local-store.ts';
@@ -16,7 +17,7 @@ export const ORDER_CHANNEL='bh-orders-v3';
 export const UNITS:Record<Unit,string>={piece:'шт.',kg:'кг',g:'г',liter:'л',meter:'м',hour:'ч',service:'услуга'};
 export type LineForm={id:string;label:string;unit:Unit;quantity:string;price:string;cost:string;catalogSnapshot?:CatalogLineSnapshot|null};
 export type OrderForm={
- id:string;opId:string;createdAt:string|null;title:string;dueDate:string;notes:string;clientId:string|null;clientSnapshot?:ClientSnapshot|null;lines:LineForm[];
+ id:string;opId:string;createdAt:string|null;title:string;dueDate:string;notes:string;clientId:string|null;clientSnapshot?:ClientSnapshot|null;workStage?:OrderStage|null;lines:LineForm[];
 };
 export function makeLineForm(id:string=crypto.randomUUID()):LineForm{return {id,label:'',unit:'piece',quantity:'1',price:'',cost:''};}
 export function makeOrderForm(id:string=crypto.randomUUID(),opId:string=crypto.randomUUID(),createdAt:string|null=new Date().toISOString()):OrderForm{
@@ -79,7 +80,7 @@ export function toOrderInput(form:OrderForm,businessId:string):OrderInput{
  const input:OrderInput={businessId,id:form.id,clientId:form.clientId,title:form.title.trim()||undefined,
   dueDate:form.dueDate||null,notes:form.notes,createdAt:form.createdAt,lines:form.lines.map(l=>({id:l.id,label:l.label,unit:l.unit,
    quantityMilli:parseQuantity(l.quantity),unitPrice:l.price.trim()?parseMoney(l.price):null,unitCost:l.cost.trim()?parseMoney(l.cost):null,...(l.catalogSnapshot!==undefined?{catalogSnapshot:l.catalogSnapshot?{...l.catalogSnapshot}:null}:{})})),
-  ...(form.clientSnapshot!==undefined?{clientSnapshot:form.clientSnapshot?{...form.clientSnapshot}:null}:{})};
+  ...(form.clientSnapshot!==undefined?{clientSnapshot:form.clientSnapshot?{...form.clientSnapshot}:null}:{}),...(form.workStage!==undefined?{workStage:form.workStage?{...form.workStage}:null}:{})};
  createOrder(input);
  return input;
 }
@@ -103,6 +104,22 @@ export function filterOrders(orders:readonly Order[],filter:OrderFilter,search:s
 export function orderBoard(orders:readonly Order[],filter:OrderFilter,search:string){
  const visible=filterOrders(orders,filter,search);
  return ORDER_STATUSES.filter(s=>filter==='archive'?['completed','partially_completed','cancelled'].includes(s.id):filter==='all'||s.id===filter).map(s=>({...s,orders:visible.filter(o=>o.status===s.id)}));
+}
+export function workStageCaption(order:Pick<Order,'workStage'>,workflow:OrderWorkflow):string{
+ const stage=order.workStage;if(!stage)return 'Не назначен';
+ return workflow.stages.find(row=>row.id===stage.id)?.name??stage.name+' (прежний этап)';
+}
+export function workflowBoard(orders:readonly Order[],filter:OrderFilter,search:string,workflow:OrderWorkflow){
+ const visible=filterOrders(orders,filter,search),closed=['completed','partially_completed','cancelled'];
+ const open=visible.filter(o=>!closed.includes(o.status)),known=new Set(workflow.stages.map(s=>s.id));
+ const columns:{id:string;label:string;orders:Order[]}[]=[];
+ if(filter==='all'||!['archive',...closed].includes(filter)){
+  const unassigned=open.filter(o=>!o.workStage||!known.has(o.workStage.id));
+  if(unassigned.length)columns.push({id:'unassigned',label:'Без текущего этапа',orders:unassigned});
+  for(const stage of workflow.stages)columns.push({id:'stage:'+stage.id,label:stage.name,orders:open.filter(o=>o.workStage?.id===stage.id)});
+ }
+ for(const status of ORDER_STATUSES.filter(s=>closed.includes(s.id)&&(filter==='all'||filter==='archive'||filter===s.id)))columns.push({id:'status:'+status.id,label:status.label,orders:visible.filter(o=>o.status===status.id)});
+ return columns;
 }
 export const isOpenOrder=(o:Pick<Order,'status'>)=>o.status==='confirmed'||o.status==='in_progress';
 export function localOrderDate(now=new Date()):string{return [String(now.getFullYear()).padStart(4,'0'),String(now.getMonth()+1).padStart(2,'0'),String(now.getDate()).padStart(2,'0')].join('-');}
