@@ -1,3 +1,4 @@
+import {samePrepaymentRule} from '../../../packages/domain/src/prepayment.ts';
 import type {OrderWorkflow,OrderStage} from '../../../packages/domain/src/workspace.ts';
 import { createOrder,orderSummary,businessSummary,type Order,type OrderAction,type OrderCommand,type OrderInput,type OrderStatus,type Unit } from '../../../packages/domain/src/orders.ts';
 import { parseMoney,parseQuantity,formatMoney } from '../../../packages/domain/src/money.ts';
@@ -172,6 +173,6 @@ export function affectedCatalogLineIds(form:OrderForm,original:Order|null,source
   const source=line.catalogSnapshot;
   if(!source||source.catalogId!==sourceId)return false;
   const old=previous.get(line.id);
-  return !old||old.businessId!==source.businessId||old.catalogId!==source.catalogId||old.catalogVersion!==source.catalogVersion||old.name!==source.name||old.unit!==source.unit||old.unitPrice!==source.unitPrice||old.unitCost!==source.unitCost;
+  return !old||old.businessId!==source.businessId||old.catalogId!==source.catalogId||old.catalogVersion!==source.catalogVersion||old.name!==source.name||old.unit!==source.unit||old.unitPrice!==source.unitPrice||old.unitCost!==source.unitCost||!samePrepaymentRule(old.prepaymentRule,source.prepaymentRule);
  }).map(line=>line.id);
 }

@@ -1,4 +1,5 @@
 import {calculateCosting,type CostingInput,type CostingLineInput,type CostingSnapshot} from '../../../packages/domain/src/costing.ts';
+import {samePrepaymentRule} from '../../../packages/domain/src/prepayment.ts';
 import {createCatalogItem,type CatalogItem} from '../../../packages/domain/src/catalog.ts';
 import {nonNegativeInteger} from '../../../packages/domain/src/money.ts';
 
@@ -79,7 +80,7 @@ export function sameCostFields(a:CatalogItem,b:CatalogItem):boolean{
 }
 export function assertAppliedCost(item:CatalogItem,snapshot:CostingSnapshot|undefined,previous:CatalogItem|null):void{
  if(!snapshot||item.businessId!==snapshot.businessId||item.kind!==snapshot.kind||item.unit!==snapshot.output.unit||!item.active||
- item.unitCost!==snapshot.result.unitCost||item.unitPrice!==snapshot.result.unitPrice||!equal(item.priceRule,snapshot.priceRule)||
+ item.unitCost!==snapshot.result.unitCost||item.unitPrice!==snapshot.result.unitPrice||!equal(item.priceRule,snapshot.priceRule)||!samePrepaymentRule(item.prepaymentRule,previous?.prepaymentRule)||
  (previous&&(!previous.active||previous.kind!==item.kind||previous.unit!==item.unit||previous.name!==item.name)))throw invalid();
 }
 type AppliedHistory=readonly {entry:CatalogItem;ref:CostingRef|null;opId:string}[];
@@ -111,6 +112,6 @@ export function planCostingApplication(command:CostingApplication,businessId:str
  const before=catalog.get(c.catalogId)??null;
  if((before?.revision??null)!==c.expectedRevision)throw new Error('Версия карточки изменилась. Проверьте текущие данные.');
  if(before&&(!before.active||before.kind!==latest.kind||before.unit!==latest.output.unit))throw new Error('Выберите активную карточку того же вида с той же единицей измерения.');
- const after={...createCatalogItem({businessId:c.businessId,id:c.catalogId,name:before?.name??c.newName!,kind:latest.kind,unit:latest.output.unit,unitCost:latest.result.unitCost,priceRule:latest.priceRule}),revision:nonNegativeInteger((before?.revision??-1)+1,'Версия карточки')};
+ const after={...createCatalogItem({businessId:c.businessId,id:c.catalogId,name:before?.name??c.newName!,kind:latest.kind,unit:latest.output.unit,unitCost:latest.result.unitCost,priceRule:latest.priceRule,prepaymentRule:before?.prepaymentRule}),revision:nonNegativeInteger((before?.revision??-1)+1,'Версия карточки')};
  assertAppliedCost(after,latest,before);return {before,after,ref,replayed:false};
 }

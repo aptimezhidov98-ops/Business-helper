@@ -1,6 +1,7 @@
 import { useEffect,useLayoutEffect,useRef,useState,type FormEvent } from 'react';
 import {orderWorkflow,initialOrderStage,sameOrderStage,type OrderWorkflow,type OrderStage,type OrderBoardGrouping} from '../../../packages/domain/src/workspace.ts';
 import { applyOrderCommand,createOrder,orderActionFingerprint,orderSummary,canArchiveOrder,archiveObligations,type Order,type OrderAction,type OrderCommand,type Unit } from '../../../packages/domain/src/orders.ts';
+import {quotePrepayment,prepaymentQuoteKey,type PrepaymentQuote} from '../../../packages/domain/src/prepayment.ts';
 import type {CostingSnapshot} from '../../../packages/domain/src/costing.ts';
 import {demandQuantityDisplay,type DemandAmount,type DemandSource,type UnresolvedDemand,type DraftComponentDemand} from './component-demand.ts';
 import {approveMaterialPlan,materialProductionNorm,prepareMaterialMovement} from './material-order.ts';
@@ -13,12 +14,12 @@ import { OrderDocuments } from './OrderDocuments.tsx';
 import type { Client } from '../../../packages/domain/src/clients.ts';
 import type { CatalogItem } from '../../../packages/domain/src/catalog.ts';
 import { OrderSourceConflictError,OrderStageConflictError } from './order-store.ts';
-import { searchClients,filterCatalog,type DirectoryEntry,DIRECTORY_CHANNEL } from './directory-view.ts';
+import { searchClients,filterCatalog,prepaymentCaption,type DirectoryEntry,DIRECTORY_CHANNEL } from './directory-view.ts';
 import {capturePhysicalReturn,preparePhysicalReturn,stockReceiptStatus,stockReturnReceiptCommand,stockReturnCurrent,stockModeLabel,stockQty,type PhysicalReturnIntent,type OrderStockSnapshot} from './stock-view.ts';
 import type {StockReturnCommand} from './stock-store.ts';
 
 export {ORDER_CHANNEL};
-type ActionForm={kind:'receive'|'refund'|'fulfill_line'|'cancel_line'|'cancel_all'|'set_price'|'manufacture_line'|'confirm_materials';lineId?:string;value:string;intent:OrderIntent;materialSnapshot?:OrderStockSnapshot;entries?:Readonly<Record<string,string>>};
+type ActionForm={kind:'receive'|'refund'|'fulfill_line'|'cancel_line'|'cancel_all'|'set_price'|'manufacture_line'|'confirm_materials'|'confirm_prepayment';lineId?:string;value:string;intent:OrderIntent;materialSnapshot?:OrderStockSnapshot;entries?:Readonly<Record<string,string>>;prepayment?:PrepaymentQuote;prepaymentDue?:string};
 type RepeatReview=Omit<ReturnType<typeof repeatOrderForm>,'form'>;
 type PaymentChoice=''|'full'|'partial'|'none';
 type QuickPayment={choice:PaymentChoice;amount:string};
@@ -374,6 +375,7 @@ export function OrdersPanel({store,businessId,businessName,workflow=orderWorkflo
   }catch(e){setError(errorText(e));}
  }
  const selected=orders.find(o=>o.id===selectedId)??null;
+ const selectedPrepayment=selected?(selected.confirmed?selected.prepayment??null:quotePrepayment(selected)):null;
  function assignWorkStage(id:string){
   if(!selected||!formEditable()||editingRef.current||actionFormRef.current||returnForm||selectedIdRef.current!==selected.id||!['draft','confirmed','in_progress'].includes(selected.status))return;
   const stage=id?workflow.stages.find(row=>row.id===id):null;if(id&&!stage)return;
@@ -437,16 +439,17 @@ export function OrdersPanel({store,businessId,businessName,workflow=orderWorkflo
  }
 
  const viewOrders=filterOrders(orders,filter,search);
- const actionLabels:Record<ActionForm['kind'],string>={receive:'Записать полученную оплату',refund:'Записать возврат денег',fulfill_line:'Отметить выполненное количество',cancel_line:'Отменить часть позиции',cancel_all:'Отменить оставшиеся позиции',set_price:'Уточнить согласованную цену',manufacture_line:'Отметить изготовление',confirm_materials:'Подтвердить норму и резерв материалов'};
+ const actionLabels:Record<ActionForm['kind'],string>={receive:'Записать полученную оплату',refund:'Записать возврат денег',fulfill_line:'Отметить выполненное количество',cancel_line:'Отменить часть позиции',cancel_all:'Отменить оставшиеся позиции',set_price:'Уточнить согласованную цену',manufacture_line:'Отметить изготовление',confirm_materials:'Подтвердить норму и резерв материалов',confirm_prepayment:'Подтвердить условия предоплаты'};
  function openAction(kind:ActionForm['kind'],value='',lineId?:string){
   if(!selected||actionFormRef.current||returnForm||editingRef.current||selectedIdRef.current!==selected.id||!formEditable())return;
   const needsStock=kind==='confirm_materials'||!!selected.materialPlan&&['manufacture_line','fulfill_line','cancel_line','cancel_all'].includes(kind);
   if(needsStock&&(!stock||stockRef.current!==stock)){setError('Складские данные изменились. Обновите заказ.');return;}
-  setActionForm({kind,value,lineId,intent:captureOrderIntent(selected),...(needsStock?{materialSnapshot:stock!,entries:{}}:{})});setError('');setSuccess('');
+  const prepayment=kind==='confirm_materials'||kind==='confirm_prepayment'?quotePrepayment(selected):null;
+  setActionForm({kind,value,lineId,intent:captureOrderIntent(selected),...(needsStock?{materialSnapshot:stock!,entries:{}}:{}),...(prepayment?{prepayment,prepaymentDue:''}:{})});setError('');setSuccess('');
  }
  function confirmSelected(){
   if(!selected||actionFormRef.current||returnForm||editingRef.current||selectedIdRef.current!==selected.id||!formEditable())return;
-  if(stock?.materialProposal)openAction('confirm_materials');else if(!stockLoading)void runCommand(commandFor(selected,{type:'confirm'}));
+  if(stock?.materialProposal)openAction('confirm_materials');else if(!stockLoading){if(selectedPrepayment)openAction('confirm_prepayment');else void runCommand(commandFor(selected,{type:'confirm'}));}
  }
  function productionRows(form:ActionForm){
   if(!selected||!form.materialSnapshot||!form.lineId||(form.kind!=='manufacture_line'&&form.kind!=='fulfill_line'))return [];
@@ -466,20 +469,24 @@ export function OrdersPanel({store,businessId,businessName,workflow=orderWorkflo
  function materialEntry(form:ActionForm,id:string,value:string){if(actionEditable(form))setActionForm({...form,entries:{...form.entries,[id]:value}});}
  const production=actionForm?productionRows(actionForm):[];
  const staleMaterial=!!actionForm?.materialSnapshot&&stockRef.current!==actionForm.materialSnapshot;
+ const stalePrepayment=!!actionForm?.prepayment&&(!selectedPrepayment||selected?.confirmed||actionForm.prepayment.amount!==selectedPrepayment.amount||prepaymentQuoteKey(actionForm.prepayment)!==prepaymentQuoteKey(selectedPrepayment));
  async function submitAction(event:FormEvent){
   event.preventDefault();if(!selected||!actionForm||!actionEditable(actionForm))return;
   try{
+   if(stalePrepayment)throw new Error('Условия предоплаты изменились. Откройте расчёт заново.');
    let action:OrderAction;
    switch(actionForm.kind){
     case 'receive':case 'refund':action={type:actionForm.kind,amount:parseMoney(actionForm.value)};break;
     case 'manufacture_line':case 'fulfill_line':case 'cancel_line':action={type:actionForm.kind,lineId:actionForm.lineId!,quantityMilli:parseQuantity(actionForm.value)};break;
     case 'cancel_all':action={type:'cancel_all'};break;
+    case 'confirm_prepayment':action={type:'confirm'};break;
     case 'confirm_materials':{
      const proposal=actionForm.materialSnapshot?.materialProposal;if(!proposal)throw new Error('Норма материалов не подтверждена.');
      action={type:'confirm',materialPlan:approveMaterialPlan(proposal,new Map(proposal.groups.map(g=>[g.catalogId,materialQuantity(entryValue(actionForm,g.catalogId,g.suggestedMilli))])))};break;
     }
     case 'set_price':action={type:'set_price',lineId:actionForm.lineId!,unitPrice:actionForm.value.trim()?parseMoney(actionForm.value):null};break;
    }
+   if(action.type==='confirm'&&actionForm.prepayment){action={...action,prepayment:{kind:'agreed',amount:actionForm.prepayment.amount,dueDate:actionForm.prepaymentDue||null,quoteKey:prepaymentQuoteKey(actionForm.prepayment)}};}
    if(action.type==='fulfill_line'){
     const snapshot=stockRef.current,lineId=action.lineId,tracked=snapshot?.orderRevision===selected.revision?snapshot.view.lines.find(row=>row.binding.lineId===lineId&&row.binding.mode==='tracked'):undefined;
     if(tracked?.reservation&&action.quantityMilli>tracked.reservation.reservedMilli)throw new Error('Количество больше текущего физического резерва. Проверьте остаток склада.');
@@ -585,6 +592,11 @@ export function OrdersPanel({store,businessId,businessName,workflow=orderWorkflo
   const s=orderSummary(selected);
   return <><div className="heading"><div><p className="eyebrow">{STATUS_LABEL[selected.status]}{selected.archived?' · Архив':''}</p><h1>{selected.title}</h1><p className="muted">{selected.dueDate?'Срок: '+selected.dueDate:'Срок не установлен'}</p>{selected.clientId!==null&&<p className="muted">Клиент: {clientCaption(selected)}</p>}</div><button className="btn secondary" disabled={locked} onClick={()=>{if(!formEditable()||editingRef.current||selectedIdRef.current!==selected.id)return;if((actionFormRef.current||returnForm)&&!window.confirm('Отменить заполненное действие?'))return;invalidateStock();setSelectedId(null);setActionForm(null);setReturnForm(null);}}>К списку</button></div>{alerts}
   <section className="card"><h2>Расчёты</h2><div className="order-metrics"><div><span>{selected.confirmed?'Стоимость':'Предварительная стоимость'}</span><strong>{displayAmount(s.total)}</strong></div>{selected.confirmed&&<><div><span>Получено</span><strong>{formatMoney(s.received)}</strong></div><div><span>Возвращено</span><strong>{formatMoney(s.refunded)}</strong></div><div><span>Осталось получить</span><strong>{s.remainingDue===null?'Неизвестно':formatMoney(s.remainingDue)}</strong></div>{s.refundDue!==null&&s.refundDue>0&&<div className="refund"><span>Нужно вернуть</span><strong>{formatMoney(s.refundDue)}</strong></div>}<div><span>Прибыль по выполненному</span><strong>{!selected.lines.some(l=>l.fulfilledMilli>0)?'Нет выполнения':s.recognizedProfit===null?'Неизвестна':formatMoney(s.recognizedProfit)}</strong></div></>}</div>
+  {selectedPrepayment&&<div className="notice"><strong>{selected.confirmed?'Согласованная предоплата':'Предоплата по сохранённым условиям'}: {selectedPrepayment.amount===null?'Не определена: уточните цену':formatMoney(selectedPrepayment.amount)}</strong>
+   <p className="muted">{selected.confirmed?'Условие на момент подтверждения. Не пересчитывается задним числом.':'Условия на момент выбора клиента и позиций. Чтобы обновить их, перевыберите карточки в черновике.'} Это не запись об оплате.</p>
+   {selected.prepayment?.dueDate&&<p>Срок предоплаты: {selected.prepayment.dueDate}</p>}
+   {selectedPrepayment.sources.map((source,i)=><p key={i} className="muted">{source.kind==='client'?'Клиент: ':'Позиция: '}{source.label} (версия {source.revision}) · {prepaymentCaption(source.rule,source.kind)}{source.kind==='catalog'&&source.rule.kind==='fixed'?' за единицу':''}</p>)}
+  </div>}
   <div className="actions">{selected.status==='draft'?<><button className="btn" disabled={locked||!!actionForm||!!returnForm||stockLoading} onClick={confirmSelected}>Подтвердить заказ</button><button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>openEdit(selected,false)}>Изменить черновик</button></>:<>
     {s.remainingDue!==null&&s.remainingDue>0&&<button className="btn" disabled={locked||!!actionForm||!!returnForm} onClick={()=>openAction('receive',formatMoney(s.remainingDue!).replace(' ₽',''))}>Записать полученную оплату</button>}
     {s.refundDue!==null&&s.refundDue>0&&<button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>openAction('refund',formatMoney(s.refundDue!).replace(' ₽',''))}>Записать возврат денег</button>}
@@ -597,6 +609,11 @@ export function OrdersPanel({store,businessId,businessName,workflow=orderWorkflo
    <p className="muted">Этап не изменяет фактический статус, оплату или склад.</p></section>}
   {actionForm&&<section className="card order-action" ref={actionRef}><h2 tabIndex={-1}>{actionLabels[actionForm.kind]}</h2>{actionForm.intent.expectedRevision!==selected.revision&&<div className="notice error" role="alert">Заказ изменился. Действие не будет применено к новой версии, пока не откроете его заново.</div>}{actionForm.lineId&&<p><strong>{selected.lines.find(l=>l.id===actionForm.lineId)?.label}</strong> · {selected.lines.find(l=>l.id===actionForm.lineId)?UNITS[selected.lines.find(l=>l.id===actionForm.lineId)!.unit]:''} · Остаток: {formatQuantity(selected.lines.filter(l=>l.id===actionForm.lineId).reduce((sum,l)=>sum+l.quantityMilli-l.fulfilledMilli-l.cancelledMilli,0))}</p>}<form className="form" onSubmit={submitAction}>
    {staleMaterial&&<p className="notice error">Заказ или склад изменился. Закройте действие и откройте его заново.</p>}
+   {stalePrepayment&&<p className="notice error">Условия предоплаты изменились. Откройте расчёт заново.</p>}
+   {actionForm.prepayment&&<div className="notice"><strong>Предоплата: {actionForm.prepayment.amount===null?'Сумма уточняется по согласованной цене':formatMoney(actionForm.prepayment.amount)}</strong>
+    <p>Подтверждается условие заказа, а не факт получения денег.</p>
+    {actionForm.prepayment.amount!==0&&<label>Срок предоплаты (необязательно)<input aria-label="Срок предоплаты" type="date" disabled={locked||staleMaterial||stalePrepayment} value={actionForm.prepaymentDue??''} onChange={e=>{if(actionEditable(actionForm))setActionForm({...actionForm,prepaymentDue:e.target.value});}}/></label>}
+   </div>}
    {actionForm.kind==='confirm_materials'?<>
     <p>Проверьте общую норму по каждому материалу. Округление только суммарное; при нехватке заказ всё равно можно подтвердить. Фактическое списание будет позже, только с вашим подтверждением.</p>
     {actionForm.materialSnapshot?.materialProposal?.groups.length===0&&<p>Нет материалов с активным складским учётом. Изготовление будет отмечаться без складского расхода.</p>}
@@ -604,10 +621,10 @@ export function OrdersPanel({store,businessId,businessName,workflow=orderWorkflo
      {g.suggestedMilli===null?<p className="notice error">Норма превышает допустимое количество. Уточните количество заказа.</p>:g.quantityMilli===null?<label>Предлагаем округление вверх, можно исправить: {UNITS[g.unit]}<input name={'plan-'+g.catalogId} inputMode="decimal" required disabled={locked||staleMaterial} value={entryValue(actionForm,g.catalogId,g.suggestedMilli)} onChange={e=>materialEntry(actionForm,g.catalogId,e.target.value)}/></label>:<p>Потребность к резерву: {stockQty(g.quantityMilli,g.unit)}</p>}{combinedMaterialPreview(actionForm,g.catalogId)}
     </div>)}
     <p className="muted">Материалы без подтверждённой складской связи не резервируются. Прямые товары и материалы используют общий остаток.</p>
-   </>:actionForm.kind==='receive'||actionForm.kind==='refund'?<><p className="muted">Отметь только уже полученные или возвращённые деньги. Приложение не проводит банковский платёж. Сейчас {actionForm.kind==='receive'?'к получению':'к возврату'}: {displayAmount(actionForm.kind==='receive'?s.remainingDue:s.refundDue)}.</p><label>Сумма, ₽<input inputMode="decimal" value={actionForm.value} required disabled={locked} onChange={e=>changeActionValue(actionForm,e.target.value)}/></label></>:actionForm.kind==='cancel_all'?<p>Все невыполненные позиции будут отменены. Уже выполненные и фактические платежи останутся в истории.</p>:<label>{actionForm.kind==='set_price'?'Цена за единицу, ₽':'Количество'}<input name="quantity" inputMode="decimal" value={actionForm.value} required={actionForm.kind!=='set_price'} disabled={locked||staleMaterial} onChange={e=>changeActionValue(actionForm,e.target.value,true)}/></label>}
+   </>:actionForm.kind==='confirm_prepayment'?null:actionForm.kind==='receive'||actionForm.kind==='refund'?<><p className="muted">Отметь только уже полученные или возвращённые деньги. Приложение не проводит банковский платёж. Сейчас {actionForm.kind==='receive'?'к получению':'к возврату'}: {displayAmount(actionForm.kind==='receive'?s.remainingDue:s.refundDue)}.</p><label>Сумма, ₽<input inputMode="decimal" value={actionForm.value} required disabled={locked} onChange={e=>changeActionValue(actionForm,e.target.value)}/></label></>:actionForm.kind==='cancel_all'?<p>Все невыполненные позиции будут отменены. Уже выполненные и фактические платежи останутся в истории.</p>:<label>{actionForm.kind==='set_price'?'Цена за единицу, ₽':'Количество'}<input name="quantity" inputMode="decimal" value={actionForm.value} required={actionForm.kind!=='set_price'} disabled={locked||staleMaterial} onChange={e=>changeActionValue(actionForm,e.target.value,true)}/></label>}
    {production.length>0&&<div className="notice"><strong>Фактический расход материалов (можно исправить)</strong><p className="muted">Укажите реально использованное количество, даже если оно равно нулю. Норма отдельно от расхода.</p>{production.map(g=><label key={g.catalogId}>{actionForm.materialSnapshot?.view.materials?.find(m=>m.catalogId===g.catalogId)?.name??g.catalogId} · Норма: {shownNorm(g.exact,g.quantityMilli,g.unit)}<input name={'actual-'+g.catalogId} inputMode="decimal" required disabled={locked||staleMaterial} value={entryValue(actionForm,g.catalogId,g.quantityMilli)} onChange={e=>materialEntry(actionForm,g.catalogId,e.target.value)}/></label>)}</div>}
    {actionForm.kind==='fulfill_line'&&actionForm.materialSnapshot&&!production.length&&selected.lines.some(l=>l.id===actionForm.lineId&&l.manufacturedMilli!==undefined)&&<p className="muted">Учёт материалов: уже изготовленная часть выдаётся без повторного списания; неотслеживаемые материалы не списываются автоматически.</p>}
-   <div className="actions"><button className="btn" type="submit" disabled={locked||staleMaterial||actionForm.intent.expectedRevision!==selected.revision||!!actionForm.materialSnapshot?.materialProposal?.groups.some(g=>g.suggestedMilli===null)}>{busy?'Сохраняем…':actionForm.kind==='confirm_materials'?'Подтвердить норму и заказ':actionForm.kind==='manufacture_line'||production.length>0?'Подтвердить фактический расход':actionForm.kind==='receive'?'Подтвердить запись оплаты':actionForm.kind==='refund'?'Подтвердить возврат денег':actionForm.kind==='cancel_all'||actionForm.kind==='cancel_line'?'Подтвердить отмену':actionForm.kind==='fulfill_line'?'Подтвердить выполнение':'Сохранить цену'}</button><button className="btn secondary" type="button" disabled={locked} onClick={()=>cancelAction(actionForm)}>Отмена</button></div>
+   <div className="actions"><button className="btn" type="submit" disabled={locked||staleMaterial||stalePrepayment||actionForm.intent.expectedRevision!==selected.revision||!!actionForm.materialSnapshot?.materialProposal?.groups.some(g=>g.suggestedMilli===null)}>{busy?'Сохраняем…':actionForm.kind==='confirm_materials'?'Подтвердить норму и заказ':actionForm.kind==='confirm_prepayment'?'Подтвердить условия и заказ':actionForm.kind==='manufacture_line'||production.length>0?'Подтвердить фактический расход':actionForm.kind==='receive'?'Подтвердить запись оплаты':actionForm.kind==='refund'?'Подтвердить возврат денег':actionForm.kind==='cancel_all'||actionForm.kind==='cancel_line'?'Подтвердить отмену':actionForm.kind==='fulfill_line'?'Подтвердить выполнение':'Сохранить цену'}</button><button className="btn secondary" type="button" disabled={locked} onClick={()=>cancelAction(actionForm)}>Отмена</button></div>
   </form></section>}
   {returnForm&&<section className="card order-action" ref={actionRef}><h2 tabIndex={-1}>Физический возврат товара</h2><p><strong>{selected.lines.find(l=>l.id===returnForm.intent.command.lineId)?.label}</strong> · Можно вернуть до {stockQty(returnForm.intent.maxMilli,returnForm.intent.command.unit)}.</p><p className="muted">Отметьте только фактически принятый обратно товар. Запись увеличит складской остаток, но не изменит оплату, задолженность или статус заказа.</p>
   {!stockLoading&&!stockReturnCurrent(returnForm.intent,stock)&&<div className="notice error" role="alert">Заказ или склад изменился. Откройте возврат заново.</div>}

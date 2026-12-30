@@ -1,6 +1,7 @@
 import {initialOrderStage,sameOrderStage,type OrderWorkflow,type OrderStage} from '../../../packages/domain/src/workspace.ts';
 import type {TransactionGuard} from './local-backup.ts';
 import { applyOrderCommand,createOrder,normalizeOrderAction,orderActionFingerprint,normalizedLineInput,type Order,type OrderAction,type OrderCommand,type OrderInput } from '../../../packages/domain/src/orders.ts';
+import {samePrepaymentRule} from '../../../packages/domain/src/prepayment.ts';
 import { snapshotClient,type ClientSnapshot } from '../../../packages/domain/src/clients.ts';
 import { snapshotCatalogItem,type CatalogLineSnapshot } from '../../../packages/domain/src/catalog.ts';
 import { DIRECTORY_STORES,readValidatedDirectoryEntry } from './directory-store.ts';
@@ -69,9 +70,17 @@ function envelope(value:unknown,businessId:string,orderId:string,receipts:readon
  const keys=[opKey(businessId,creationId)],effects:ExpectedStockEffect[]=[],lastStockRevision=new Map<string,number>();
  let scope:readonly StockLineBinding[]|undefined;
  for(const event of record.events){
+  if(event.action.type==='confirm'&&event.action.prepayment?.kind==='quick_sale'){
+   // The exemption only represents the already-completed atomic sale prefix;
+   // an ordinary draft confirmation cannot claim it.
+   if(event!==record.events[0]||event.opId!==creationId+'-qs-confirm'||event.expectedRevision!==0||
+      order.lines.some((line,i)=>{const entry=record.events[i+1];return !entry||entry.opId!==creationId+'-qs-line-'+i||entry.expectedRevision!==i+1||entry.action.type!=='fulfill_line'||entry.action.lineId!==line.id||entry.action.quantityMilli!==line.quantityMilli||entry.action.material!==undefined;}))throw integrityError();
+  }
   const next=applyOrderCommand(order,event);
   if(next===order)throw integrityError();
   const checked=inspectStockEvent(order,event,scope,lookup,materialEvidence,next);scope=checked.scope;
+  if(event.action.type==='confirm'&&event.action.prepayment?.kind==='quick_sale'&&(!checked.metadata||!scope||
+     scope.some(binding=>binding.mode!=='manual'&&(binding.mode==='non_product'||binding.observedCatalogRevision!==binding.source.catalogVersion))))throw integrityError();
   for(const effect of checked.effects){const previous=lastStockRevision.get(effect.scope.catalogId)??0;if(effect.revision<=previous)throw integrityError();lastStockRevision.set(effect.scope.catalogId,effect.revision);effects.push(effect);}
   if(!verifyReceipt(receiptById.get(event.opId),{businessId,orderId,opId:event.opId,kind:'command',fingerprint:storedOrderFingerprint(event,checked.metadata),revision:next.revision},true))throw integrityError();
   keys.push(opKey(businessId,event.opId));
@@ -94,7 +103,7 @@ function sameArchiveValue(value:unknown,wanted:unknown):boolean{
  return value===wanted;
 }
 function archiveEvent(value:unknown):boolean{
- if(!archiveObject(value,['businessId','orderId','opId','expectedRevision','action'],['stock'])||!archiveObject(value.action,['type'],['amount','lineId','quantityMilli','unitPrice','title','dueDate','notes','clientId','clientSnapshot','lines','materialPlan','material','archived','acknowledgedObligations','stage']))return false;
+ if(!archiveObject(value,['businessId','orderId','opId','expectedRevision','action'],['stock'])||!archiveObject(value.action,['type'],['amount','lineId','quantityMilli','unitPrice','title','dueDate','notes','clientId','clientSnapshot','lines','materialPlan','material','archived','acknowledgedObligations','stage','prepayment']))return false;
  const normalized=normalizeOrderAction(value.action as OrderAction);
  return sameArchiveValue(value.action,normalized);
 }
@@ -149,10 +158,10 @@ export class OrderSourceConflictError extends Error{
  }
 }
 function sameClientSource(a:ClientSnapshot|undefined,b:ClientSnapshot):boolean{
- return !!a&&a.businessId===b.businessId&&a.clientId===b.clientId&&a.clientRevision===b.clientRevision&&a.name===b.name;
+ return !!a&&a.businessId===b.businessId&&a.clientId===b.clientId&&a.clientRevision===b.clientRevision&&a.name===b.name&&samePrepaymentRule(a.prepaymentRule,b.prepaymentRule);
 }
 function sameCatalogSource(a:CatalogLineSnapshot|undefined,b:CatalogLineSnapshot):boolean{
- return !!a&&a.businessId===b.businessId&&a.catalogId===b.catalogId&&a.catalogVersion===b.catalogVersion&&a.name===b.name&&a.unit===b.unit&&a.unitPrice===b.unitPrice&&a.unitCost===b.unitCost;
+ return !!a&&a.businessId===b.businessId&&a.catalogId===b.catalogId&&a.catalogVersion===b.catalogVersion&&a.name===b.name&&a.unit===b.unit&&a.unitPrice===b.unitPrice&&a.unitCost===b.unitCost&&samePrepaymentRule(a.prepaymentRule,b.prepaymentRule);
 }
 export class OrderStageConflictError extends Error{
  constructor(){super('Этап изменился или недоступен. Выберите актуальный этап заказа.');this.name='OrderStageConflictError';}
@@ -283,6 +292,7 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
   applyLocalOrder:command=>run<Order>(true,(ctx,finish)=>{
    if(command.businessId!==ctx.businessId)throw new Error('Операция относится к другому бизнесу.');
    const orderId=id(command.orderId),opId=id(command.opId),action=normalizeOrderAction(command.action);
+   if(action.type==='confirm'&&action.prepayment?.kind==='quick_sale')throw new Error('Быстрая продажа выполняется отдельной операцией.');
    const normalized:OrderCommand={businessId:ctx.businessId,orderId,opId,expectedRevision:command.expectedRevision,action};
    const receipt:Receipt={businessId:ctx.businessId,opId,orderId,kind:'command',fingerprint:orderActionFingerprint(action),revision:command.expectedRevision+1};
    ctx.read(ctx.operations.get([ctx.businessId,opId]),rawReceipt=>{

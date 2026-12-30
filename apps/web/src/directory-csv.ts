@@ -283,6 +283,8 @@ export function prepareDirectoryReplacement(preview:ImportPreview,number:number,
  const before=chosenTarget(preview,targetId),source=row.command;
  const form=formFromDirectory(row.entry!,source.opId);
  form.id=before.id;
+ // A table without a prepayment field must preserve this local setting.
+ if(before.prepaymentRule)form.prepayment=formFromDirectory(before,source.opId).prepayment;
  const command:DirectoryAppendCommand={...prepareDirectoryCommand({form,original:before},preview.snapshot.businessId),replace:true};
  const after={...(command.kind==='client'?createClient(command.input):createCatalogItem(command.input)),revision:before.revision+1};
  if(!mergeChanges(before,after).length)throw new Error('Нет изменений. Пропустите строку.');

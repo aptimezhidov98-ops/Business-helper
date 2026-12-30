@@ -1,7 +1,8 @@
 import type {TransactionGuard,DirectoryReplacementPin,DirectoryReplacementBackupAccess} from './local-backup.ts';
 import type {CostingRef} from './costing-store.ts';
-import { createClient,type Client,type ClientInput } from '../../../packages/domain/src/clients.ts';
-import { createCatalogItem,type CatalogItem,type CatalogInput,type PriceRule } from '../../../packages/domain/src/catalog.ts';
+import { createClient,type Client,type ClientRecordInput,type ClientEditInput } from '../../../packages/domain/src/clients.ts';
+import { createCatalogItem,type CatalogItem,type CatalogRecordInput,type CatalogEditInput,type PriceRule } from '../../../packages/domain/src/catalog.ts';
+import {normalizePrepaymentRule,samePrepaymentRule,type PrepaymentRule} from '../../../packages/domain/src/prepayment.ts';
 import { nonNegativeInteger,positiveInteger } from '../../../packages/domain/src/money.ts';
 import {STOCK_STORE,assertStockCatalogChange} from './stock-store.ts';
 
@@ -12,12 +13,12 @@ const SCOPE='scope',ENTITY='entity',OP_KEYS='operation_keys';
 export type DirectoryKind='client'|'catalog';
 type Kind=DirectoryKind;
 type EntryByKind={client:Client;catalog:CatalogItem};
-type InputByKind={client:ClientInput;catalog:CatalogInput};
+type InputByKind={client:ClientRecordInput;catalog:CatalogRecordInput};
 type Entry=EntryByKind[Kind];
 export type DirectoryImportSnapshot={readonly businessId:string;readonly kind:Kind;readonly generation:number;readonly entries:readonly Entry[]};
 export type DirectoryAppendCommand=
- | {readonly kind:'client';readonly input:Required<ClientInput>;readonly expectedRevision:number|null;readonly opId:string;readonly replace?:true}
- | {readonly kind:'catalog';readonly input:Required<CatalogInput>;readonly expectedRevision:number|null;readonly opId:string;readonly replace?:true};
+ | {readonly kind:'client';readonly input:ClientEditInput;readonly expectedRevision:number|null;readonly opId:string;readonly replace?:true}
+ | {readonly kind:'catalog';readonly input:CatalogEditInput;readonly expectedRevision:number|null;readonly opId:string;readonly replace?:true};
 export type DirectoryAppendPlan={readonly snapshot:DirectoryImportSnapshot;readonly commands:readonly DirectoryAppendCommand[];readonly replacementBackup?:DirectoryReplacementPin};
 export type DirectoryAppendResult={readonly count:number;readonly replayed:boolean};
 export class DirectoryImportConflictError extends Error{
@@ -49,7 +50,7 @@ function sameShape(value:unknown,canonical:unknown):boolean{
  return exact(value,Object.keys(canonical))&&Object.entries(canonical).every(([key,wanted])=>sameShape(value[key],wanted));
 }
 function normalized<K extends Kind>(kind:K,input:unknown,revision:number):EntryByKind[K]{
- const entry=kind==='client'?createClient(input as ClientInput):createCatalogItem(input as CatalogInput);
+ const entry=kind==='client'?createClient(input as ClientRecordInput):createCatalogItem(input as CatalogRecordInput);
  return {...entry,revision} as EntryByKind[K];
 }
 function canonical<K extends Kind>(kind:K,value:unknown):EntryByKind[K]{
@@ -67,10 +68,14 @@ function priceTuple(rule:PriceRule):readonly unknown[]{
   case 'fixed_profit':return [rule.kind,rule.profit];
  }
 }
+function prepaymentTag(value:unknown):PrepaymentRule{
+ if(!Array.isArray(value)||value.length!==2||value[0]!=='prepayment_v1')throw integrity();
+ return normalizePrepaymentRule(value[1]);
+}
 function fingerprint(kind:Kind,entry:Entry,ref:CostingRef|null=null):string{
- const root=[kind,entry.businessId,entry.id,entry.revision,entry.name];
- if(kind==='client'&&'phone'in entry)return JSON.stringify([...root,entry.phone,entry.contact,entry.note]);
- if(kind==='catalog'&&'priceRule'in entry)return JSON.stringify([...root,entry.kind,entry.unit,entry.active,entry.unitCost,entry.unitPrice,priceTuple(entry.priceRule),...(ref?[['costing_apply_v1',ref.costingId,ref.costingRevision]]:[])]);
+ const root=[kind,entry.businessId,entry.id,entry.revision,entry.name],prepayment=entry.prepaymentRule?[['prepayment_v1',entry.prepaymentRule]]:[];
+ if(kind==='client'&&'phone'in entry)return JSON.stringify([...root,entry.phone,entry.contact,entry.note,...prepayment]);
+ if(kind==='catalog'&&'priceRule'in entry)return JSON.stringify([...root,entry.kind,entry.unit,entry.active,entry.unitCost,entry.unitPrice,priceTuple(entry.priceRule),...(ref?[['costing_apply_v1',ref.costingId,ref.costingRevision]]:[]),...prepayment]);
  throw integrity();
 }
 function decodeFingerprint(kind:Kind,value:string):{entry:Entry;ref:CostingRef|null}{
@@ -79,18 +84,21 @@ function decodeFingerprint(kind:Kind,value:string):{entry:Entry;ref:CostingRef|n
   if(!Array.isArray(row)||row[0]!==kind)throw integrity();
   const [,businessId,entityId,revision,name]=row;
   let entry:Entry,ref:CostingRef|null=null;
-  if(kind==='client'&&row.length===8){
-   entry=canonical(kind,{businessId,id:entityId,revision,name,phone:row[5],contact:row[6],note:row[7]});
-  }else if(kind==='catalog'&&(row.length===11||row.length===12)){
-   if(row.length===12){
-    const tag:unknown=row[11];if(!Array.isArray(tag)||tag.length!==3||tag[0]!=='costing_apply_v1')throw integrity();
-    ref={costingId:id(tag[1]),costingRevision:nonNegativeInteger(tag[2],'Версия расчёта')};
+  if(kind==='client'&&(row.length===8||row.length===9)){
+   entry=canonical(kind,{businessId,id:entityId,revision,name,phone:row[5],contact:row[6],note:row[7],...(row.length===9?{prepaymentRule:prepaymentTag(row[8])}:{})});
+  }else if(kind==='catalog'&&row.length>=11&&row.length<=13){
+   let i=11;const tag:unknown=row[i];
+   if(Array.isArray(tag)&&tag[0]==='costing_apply_v1'){
+    if(tag.length!==3)throw integrity();
+    ref={costingId:id(tag[1]),costingRevision:nonNegativeInteger(tag[2],'Версия расчёта')};i++;
    }
+   const prepayment=i<row.length?{prepaymentRule:prepaymentTag(row[i++])}:{};
+   if(i!==row.length)throw integrity();
    const rule:unknown=row[10];
    if(!Array.isArray(rule)||rule.length!==2)throw integrity();
    const priceRule=rule[0]==='manual'?{kind:rule[0],unitPrice:rule[1]}:rule[0]==='markup'?{kind:rule[0],basisPoints:rule[1]}:rule[0]==='fixed_profit'?{kind:rule[0],profit:rule[1]}:null;
    if(!priceRule)throw integrity();
-   entry=canonical(kind,{businessId,id:entityId,revision,name,kind:row[5],unit:row[6],active:row[7],unitCost:row[8],unitPrice:row[9],priceRule});
+   entry=canonical(kind,{businessId,id:entityId,revision,name,kind:row[5],unit:row[6],active:row[7],unitCost:row[8],unitPrice:row[9],priceRule,...prepayment});
   }else throw integrity();
   if(fingerprint(kind,entry,ref)!==value)throw integrity();
   return {entry,ref};
@@ -122,7 +130,7 @@ function validateEnvelope<K extends Kind>(kind:K,businessId:string,entityId:stri
 function wantedEntry<K extends Kind>(kind:K,input:InputByKind[K],expected:number|null):EntryByKind[K]{
  const fields=kind==='client'?CLIENT_FIELDS:CATALOG_FIELDS;
  const raw:unknown=input;
- if(!obj(raw)||Object.keys(raw).some(k=>!fields.includes(k)))throw new Error('Некорректные данные справочника.');
+ if(!obj(raw)||Object.keys(raw).some(k=>k!=='prepaymentRule'&&!fields.includes(k)))throw new Error('Некорректные данные справочника.');
  if(expected!==null&&fields.some(k=>!Object.hasOwn(raw,k)||raw[k]===undefined))throw new Error('Укажите все поля редактируемой записи.');
  if(kind==='catalog'){
   const rule=raw.priceRule;
@@ -159,7 +167,13 @@ export function validateDirectoryArchive(businessId:string|null,records:readonly
 export function hasCostingReceipt(rows:readonly unknown[]):boolean{
  return rows.some(raw=>{
   if(!obj(raw)||raw.kind!=='catalog'||typeof raw.fingerprint!=='string')return false;
-  try{const row:unknown=JSON.parse(raw.fingerprint);return Array.isArray(row)&&row.length>11;}catch{return false;}
+  try{
+   const row:unknown=JSON.parse(raw.fingerprint);if(!Array.isArray(row)||row.length<=11)return false;
+   // A valid rule-only tail is not a costing application. Any other
+   // positive tail remains a conservative witness for the legacy guard.
+   if(row.length===12){try{prepaymentTag(row[11]);return false;}catch{/* costing or malformed tag */}}
+   return true;
+  }catch{return false;}
  });
 }
 export function applicationHistory(receipts:readonly unknown[],entityId:string){
@@ -179,12 +193,12 @@ export interface LocalDirectoryStore{
  readDirectorySnapshot(kind:Kind):Promise<DirectoryImportSnapshot>;
  prepareDirectoryReplacementBackup(plan:DirectoryAppendPlan):Promise<DirectoryReplacementPin>;
  appendDirectoryImport(plan:DirectoryAppendPlan):Promise<DirectoryAppendResult>;
- createLocalClient(input:ClientInput,opId:string):Promise<Client>;
- updateLocalClient(input:Required<ClientInput>,expectedRevision:number,opId:string):Promise<Client>;
+ createLocalClient(input:ClientRecordInput,opId:string):Promise<Client>;
+ updateLocalClient(input:ClientEditInput,expectedRevision:number,opId:string):Promise<Client>;
  readLocalClient(id:string):Promise<Client|null>;
  listLocalClients():Promise<Client[]>;
- createLocalCatalogItem(input:CatalogInput,opId:string):Promise<CatalogItem>;
- updateLocalCatalogItem(input:Required<CatalogInput>,expectedRevision:number,opId:string):Promise<CatalogItem>;
+ createLocalCatalogItem(input:CatalogRecordInput,opId:string):Promise<CatalogItem>;
+ updateLocalCatalogItem(input:CatalogEditInput,expectedRevision:number,opId:string):Promise<CatalogItem>;
  readLocalCatalogItem(id:string):Promise<CatalogItem|null>;
  listLocalCatalogItems():Promise<CatalogItem[]>;
 }
@@ -269,6 +283,7 @@ export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=
      readEnvelope(ctx,kind,entityId,loaded=>{
       if(expected===null&&loaded!==null)throw new Error('Запись с таким идентификатором уже существует.');
       if(expected!==null&&(!loaded||loaded.entry.revision!==expected))throw new DirectoryRevisionConflictError(loaded?.entry??null);
+      if(loaded?.entry.prepaymentRule&&input.prepaymentRule===undefined)throw new Error('Сохраните или явно измените действующее условие предоплаты.');
       const envelope:Envelope={businessId,kind,entityId,operationKeys:[...(loaded?.envelope.operationKeys??[]),key],record:next};
       checkStockChange(ctx,loaded?.entry??null,next,()=>{
        if(expected===null)ctx.records.add(envelope);else ctx.records.put(envelope);
@@ -349,6 +364,7 @@ export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=
     const previous=beforeById.get(next.id);
     if(next.businessId!==businessId||targets.has(next.id)||opIds.has(opId)||
        (expected===null?previous!==undefined:!previous||previous.revision!==expected))throw new DirectoryImportConflictError();
+    if(previous&&!samePrepaymentRule(previous.prepaymentRule,next.prepaymentRule))throw new Error('Табличный импорт не изменяет условия предоплаты.');
     targets.add(next.id);opIds.add(opId);afterById.set(next.id,next);
     const key=operationKey(businessId,opId);
     const receipt:Receipt={businessId,kind,entityId:next.id,opId,revision:next.revision,fingerprint:fingerprint(kind,next)};

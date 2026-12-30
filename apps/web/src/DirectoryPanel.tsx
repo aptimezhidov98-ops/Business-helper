@@ -8,7 +8,7 @@ import { DirectoryRevisionConflictError } from './directory-store.ts';
 import { DirectoryCsvPanel } from './DirectoryCsvPanel.tsx';
 import type { LocalStore } from './local-store.ts';
 import { ORDER_CHANNEL,STATUS_LABEL,UNITS } from './order-view.ts';
-import { readClientOrderHistory,type ClientOrderHistory,DIRECTORY_CHANNEL,CATALOG_KIND_LABELS,PRICE_MODE_LABELS,makeClientForm,makeCatalogForm,formFromDirectory,prepareDirectoryCommand,makeDirectoryConflict,resolveDirectoryConflict,previewCatalog,searchClients,filterCatalog,directoryFields,switchCatalogPriceMode,type PriceDrafts,type DirectoryEntry,type DirectoryEdit,type DirectoryCommand,type DirectoryConflict,type ClientForm,type CatalogForm,type CatalogFilter } from './directory-view.ts';
+import { prepaymentForm,prepaymentCaption,type PrepaymentForm,readClientOrderHistory,type ClientOrderHistory,DIRECTORY_CHANNEL,CATALOG_KIND_LABELS,PRICE_MODE_LABELS,makeClientForm,makeCatalogForm,formFromDirectory,prepareDirectoryCommand,makeDirectoryConflict,resolveDirectoryConflict,previewCatalog,searchClients,filterCatalog,directoryFields,switchCatalogPriceMode,type PriceDrafts,type DirectoryEntry,type DirectoryEdit,type DirectoryCommand,type DirectoryConflict,type ClientForm,type CatalogForm,type CatalogFilter } from './directory-view.ts';
 
 type Kind='client'|'catalog';
 type Props={kind:Kind;profile:ProfileId;parentBusy:boolean;isParentBusy:()=>boolean;store:LocalStore|null;businessId:string;demo:boolean;demoEntries:readonly DirectoryEntry[];onDemoEntry:(entry:DirectoryEntry)=>void;onInteractionState:(dirty:boolean,busy:boolean)=>void};
@@ -34,7 +34,9 @@ export function DirectoryPanel({kind,profile,parentBusy,isParentBusy,store,busin
  const [lastSaved,setLastSaved]=useState<DirectoryEntry|null>(null);
  const resultRef=useRef<HTMLDivElement|null>(null),priceDrafts=useRef<PriceDrafts>({});
  const [search,setSearch]=useState(''),[filter,setFilter]=useState<CatalogFilter>('active');
- const [editing,setEditing]=useState<DirectoryEdit|null>(null),[pending,setPending]=useState<DirectoryCommand|null>(null),[conflict,setConflict]=useState<DirectoryConflict|null>(null),[missing,setMissing]=useState(false);
+ const [editing,setEditingState]=useState<DirectoryEdit|null>(null),editingRef=useRef<DirectoryEdit|null>(null);
+ function setEditing(next:DirectoryEdit|null|((previous:DirectoryEdit|null)=>DirectoryEdit|null)){const current=typeof next==='function'?next(editingRef.current):next;editingRef.current=current;setEditingState(current);}
+ const [pending,setPending]=useState<DirectoryCommand|null>(null),[conflict,setConflict]=useState<DirectoryConflict|null>(null),[missing,setMissing]=useState(false);
  const busyRef=useRef(false),loadSeq=useRef(0),channel=useRef<BroadcastChannel|null>(null);
  // A broadcast/refresh retires row callbacks immediately, not only after
  // React rerenders or the replacement list resolves.
@@ -93,24 +95,28 @@ export function DirectoryPanel({kind,profile,parentBusy,isParentBusy,store,busin
   window.addEventListener('beforeunload',warn);return()=>window.removeEventListener('beforeunload',warn);
  },[editing,pending,conflict,csvOpen]);
  function open(entry:DirectoryEntry|null){
-  if(!listAuthorized()||historyRef.current?.scope===scope||isParentBusy()||busyRef.current||pending)return;
+  if(!listAuthorized()||editingRef.current!==editing||historyRef.current?.scope===scope||isParentBusy()||busyRef.current||pending)return;
   priceDrafts.current={};setLastSaved(null);
   setEditing({original:entry,form:entry?formFromDirectory(entry):kind==='client'?makeClientForm():makeCatalogForm(undefined,undefined,profile)});setMissing(false);setConflict(null);setError('');setSuccess('');
  }
  function discard(){
-  if(isParentBusy()||busyRef.current||pending)return;
+  if(editingRef.current!==editing||isParentBusy()||busyRef.current||pending)return;
   if(window.confirm('Уйти без сохранения введённых данных?')){setEditing(null);setConflict(null);setMissing(false);setError('');setSuccess('');}
  }
  function changeClient(patch:Partial<Pick<ClientForm,'name'|'phone'|'contact'|'note'>>){
-  if(isParentBusy()||busyRef.current||pending||missing)return;
+  if(editingRef.current!==editing||isParentBusy()||busyRef.current||pending||missing)return;
   setEditing(prev=>prev?.form.kind==='client'?{...prev,form:{...prev.form,...patch}}:prev);
  }
  function changeCatalog(patch:Partial<Pick<CatalogForm,'name'|'itemKind'|'unit'|'active'|'cost'|'priceMode'|'priceValue'>>){
-  if(isParentBusy()||busyRef.current||pending||missing)return;
+  if(editingRef.current!==editing||isParentBusy()||busyRef.current||pending||missing)return;
   setEditing(prev=>prev?.form.kind==='catalog'?{...prev,form:{...prev.form,...patch}}:prev);
  }
+ function changePrepayment(edit:DirectoryEdit,draft:PrepaymentForm){
+  if(!scopeCurrent()||editingRef.current!==edit||isParentBusy()||busyRef.current||pending||missing||conflict)return;
+  setEditing({...edit,form:{...edit.form,prepayment:draft}});
+ }
  function changePriceMode(mode:PriceRule['kind']){
-  if(isParentBusy()||busyRef.current||pending||missing||editing?.form.kind!=='catalog')return;
+  if(editingRef.current!==editing||isParentBusy()||busyRef.current||pending||missing||editing?.form.kind!=='catalog')return;
   const next=switchCatalogPriceMode(editing.form,mode,priceDrafts.current);priceDrafts.current=next.drafts;setEditing({...editing,form:next.form});
  }
  function demoCommand(command:DirectoryCommand):DirectoryEntry{
@@ -118,10 +124,10 @@ export function DirectoryPanel({kind,profile,parentBusy,isParentBusy,store,busin
   if(command.expectedRevision===null){if(current)throw new Error('Запись уже существует.');return command.kind==='client'?createClient(command.input):createCatalogItem(command.input);}
   if(!current||current.revision!==command.expectedRevision)throw new DirectoryRevisionConflictError(current);
   if(command.kind==='client'&&isClient(current)){
-   const {name,phone,contact,note}=command.input;return updateClient(current,command.expectedRevision,{name,phone,contact,note});
+   const {name,phone,contact,note,prepaymentRule}=command.input;return updateClient(current,command.expectedRevision,{name,phone,contact,note,prepaymentRule});
   }
   if(command.kind==='catalog'&&isCatalog(current)){
-   const {name,kind,unit,active,unitCost,priceRule}=command.input;return updateCatalogItem(current,command.expectedRevision,{name,kind,unit,active,unitCost,priceRule});
+   const {name,kind,unit,active,unitCost,priceRule,prepaymentRule}=command.input;return updateCatalogItem(current,command.expectedRevision,{name,kind,unit,active,unitCost,priceRule,prepaymentRule});
   }
   throw new Error('Записи справочника не совпадают.');
  }
@@ -153,7 +159,7 @@ export function DirectoryPanel({kind,profile,parentBusy,isParentBusy,store,busin
   }
  }
  async function submit(event:FormEvent){
-  event.preventDefault();if(!editing||isParentBusy()||busyRef.current||pending||conflict||missing)return;
+  event.preventDefault();if(!editing||editingRef.current!==editing||!scopeCurrent()||isParentBusy()||busyRef.current||pending||conflict||missing)return;
   try{const command=prepareDirectoryCommand(editing,businessId);await execute(command);}catch(e){setError(errorText(e));}
  }
  function choose(choice:'current'|'proposed'){
@@ -181,7 +187,7 @@ export function DirectoryPanel({kind,profile,parentBusy,isParentBusy,store,busin
  function versionCard(label:string,entry:DirectoryEntry){return <section className="card"><h2>{label}</h2><dl className="directory-fields">{directoryFields(entry).map(field=><div key={field.label}><dt>{field.label}</dt><dd>{field.value}</dd></div>)}</dl></section>;}
  if(conflict)return <><div className="heading"><div><h1>Запись изменена в другом окне</h1><p className="muted">Ничего не перезаписано. Сравните три версии.</p></div><button type="button" className="btn secondary" disabled={parentBusy||busy} onClick={discard}>Назад</button></div>{alerts}<div className="grid card-grid">{versionCard('При открытии',conflict.original)}{versionCard('Сейчас в базе',conflict.current)}{versionCard('Ваш вариант',conflict.proposed)}</div><div className="actions"><button type="button" className="btn secondary" disabled={parentBusy||busy} onClick={()=>choose('current')}>Загрузить актуальные данные</button><button type="button" className="btn" disabled={parentBusy||busy} onClick={()=>choose('proposed')}>Оставить мой вариант для проверки</button></div></>;
  if(editing){
-  const form=editing.form,disabled=parentBusy||busy||!!pending||missing;
+  const form=editing.form,disabled=parentBusy||busy||!!pending||missing,prepayment=form.prepayment??prepaymentForm(undefined,form.kind);
   const duplicates=form.kind==='client'?phoneDuplicateSuggestions(clients,businessId,form.phone,form.id):[];
   const preview=form.kind==='catalog'?previewCatalog(form,businessId):null;
   const heading=form.kind==='client'?(editing.original?'Изменить клиента':'Новый клиент'):(editing.original?'Изменить позицию':'Новая позиция');
@@ -203,6 +209,11 @@ export function DirectoryPanel({kind,profile,parentBusy,isParentBusy,store,busin
     <label>{form.priceMode==='manual'?'Цена за единицу, ₽ (необязательно)':form.priceMode==='markup'?'Наценка, %':'Желаемая прибыль за единицу, ₽'}<input inputMode="decimal" value={form.priceValue} required={form.priceMode!=='manual'} disabled={disabled} placeholder={form.priceMode==='manual'?'Уточняется':''} onChange={e=>changeCatalog({priceValue:e.target.value})}/></label>
     <div className="notice"><strong>Цена за единицу: {preview?priceText(preview.unitPrice):'Проверьте поля'}</strong>{preview&&preview.unitPrice===null&&form.priceMode!=='manual'&&<p>Без себестоимости цена не рассчитана.</p>}</div>
    </>}
+   <fieldset className="order-line-form"><legend>{form.kind==='client'?'Индивидуальная предоплата':'Предоплата'}</legend>
+    <label>Условие предоплаты<select aria-label="Условие предоплаты" value={prepayment.mode} disabled={disabled} onChange={e=>{const mode=e.target.value as PrepaymentForm['mode'];changePrepayment(editing,{mode,value:mode===prepayment.mode?prepayment.value:''});}}>{form.kind==='client'&&<option value="inherit">По товарам и услугам</option>}<option value="none">Без предоплаты</option><option value="fixed">Фиксированная сумма</option><option value="percent">Процент от стоимости</option></select></label>
+    {(prepayment.mode==='fixed'||prepayment.mode==='percent')&&<label>{prepayment.mode==='fixed'?(form.kind==='client'?'Сумма за весь заказ, ₽':'Сумма за единицу, ₽'):'Предоплата, %'}<input aria-label="Значение предоплаты" inputMode="decimal" value={prepayment.value} required disabled={disabled} onChange={e=>changePrepayment(editing,{...prepayment,value:e.target.value})}/></label>}
+    <p className="muted">{form.kind==='client'?'Индивидуальное условие важнее условий товаров и услуг.':'Фиксированная сумма умножается на количество, процент считается от стоимости позиции.'} Условие предоплаты не означает фактическое поступление средств.</p>
+   </fieldset>
    <button type="submit" className="btn" disabled={disabled}>{busy?'Сохраняем…':form.kind==='client'&&duplicates.length?'Сохранить отдельным клиентом':editing.original?'Сохранить изменения':form.kind==='client'?'Сохранить клиента':'Сохранить позицию'}</button>
    </form></section></>;
  }
@@ -215,7 +226,7 @@ export function DirectoryPanel({kind,profile,parentBusy,isParentBusy,store,busin
   {!demo&&store&&!loading&&!loadError&&<div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>{if(listAuthorized()&&historyRef.current?.scope!==scope&&!isParentBusy()&&!busyRef.current){setCsvOpen(true);onInteractionState(true,false);}}}>Импорт и экспорт таблиц (CSV / XLSX)</button></div>}
   {loading&&<p role="status">Загрузка справочника…</p>}
   {!loading&&!loadError&&<><section className="card order-filter"><label>Поиск<input type="search" value={search} onChange={e=>setSearch(e.target.value)} placeholder={kind==='client'?'Имя, телефон или контакт':'Название позиции'}/></label>{kind==='catalog'&&<label>Доступность<select value={filter} onChange={e=>setFilter(e.target.value as CatalogFilter)}><option value="active">Активные</option><option value="inactive">Неактивные</option><option value="all">Все позиции</option></select></label>}</section>
-  {count===0?<section className="card"><h2>{kind==='client'?'Клиентов ещё нет':'Каталог пока пуст'}</h2><p className="muted">{kind==='client'?'Добавьте клиента вручную, если нужно сохранить контакт.':'Добавьте товар, услугу, рецепт или комплект.'}</p><button type="button" className="btn" disabled={parentBusy} onClick={()=>open(null)}>{newLabel}</button></section>:!visible.length?<section className="card"><h2>Нет записей по фильтру</h2></section>:<div className="grid card-grid">{visible.map(entry=><article className="card directory-card" key={entry.id}><h2>{entry.name}</h2>{isClient(entry)?<><p>{entry.phone??'Телефон не указан'}</p>{entry.contact&&<p className="muted">{entry.contact}</p>}</>:<><p className="muted">{CATALOG_KIND_LABELS[entry.kind]} · {UNITS[entry.unit]} · {entry.active?'Активна':'Неактивна'}</p><strong>{priceText(entry.unitPrice)} за единицу</strong><p className="muted">Себестоимость: {entry.unitCost===null?'Неизвестна':formatMoney(entry.unitCost)} за единицу</p></>}<button type="button" className="btn secondary" aria-label={'Изменить: '+entry.name} disabled={parentBusy} onClick={()=>open(entry)}>Изменить</button>{isClient(entry)&&!demo&&<button type="button" className="btn secondary" aria-label={'История заказов: '+entry.name} disabled={parentBusy||busy} onClick={()=>openHistory(entry)}>История заказов</button>}</article>)}</div>}
+  {count===0?<section className="card"><h2>{kind==='client'?'Клиентов ещё нет':'Каталог пока пуст'}</h2><p className="muted">{kind==='client'?'Добавьте клиента вручную, если нужно сохранить контакт.':'Добавьте товар, услугу, рецепт или комплект.'}</p><button type="button" className="btn" disabled={parentBusy} onClick={()=>open(null)}>{newLabel}</button></section>:!visible.length?<section className="card"><h2>Нет записей по фильтру</h2></section>:<div className="grid card-grid">{visible.map(entry=><article className="card directory-card" key={entry.id}><h2>{entry.name}</h2>{isClient(entry)?<><p>{entry.phone??'Телефон не указан'}</p>{entry.contact&&<p className="muted">{entry.contact}</p>}</>:<><p className="muted">{CATALOG_KIND_LABELS[entry.kind]} · {UNITS[entry.unit]} · {entry.active?'Активна':'Неактивна'}</p><strong>{priceText(entry.unitPrice)} за единицу</strong><p className="muted">Себестоимость: {entry.unitCost===null?'Неизвестна':formatMoney(entry.unitCost)} за единицу</p></>}{entry.prepaymentRule&&<p className="muted">Предоплата: {prepaymentCaption(entry.prepaymentRule,isClient(entry)?'client':'catalog')}</p>}<button type="button" className="btn secondary" aria-label={'Изменить: '+entry.name} disabled={parentBusy} onClick={()=>open(entry)}>Изменить</button>{isClient(entry)&&!demo&&<button type="button" className="btn secondary" aria-label={'История заказов: '+entry.name} disabled={parentBusy||busy} onClick={()=>openHistory(entry)}>История заказов</button>}</article>)}</div>}
   </>}
  </>;
 }

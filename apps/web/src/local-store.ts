@@ -32,7 +32,7 @@ const KEY = 'current';
 const DRAFT_KEY = 'setup_draft';
 const journalKey = (revision: number) => 'journal:' + String(revision).padStart(16,'0');
 // Material confirmations retire v7 writers. No rows or stores are rewritten.
-const DB_VERSION = 10; // Workspace workflow and stage events are not understood by v9 writers.
+const DB_VERSION = 11; // Prepayment rules and confirmed terms are not understood by v10 writers; no rows are rewritten.
 const initialRecord = (): StateRecord => ({ revision: 0, state: initialState() });
 function validateRecord(value: unknown): StateRecord {
   if (typeof value !== 'object' || value === null || !('revision' in value) || !('state' in value) ||

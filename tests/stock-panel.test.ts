@@ -185,7 +185,8 @@ test('actual OrdersPanel asks seller to confirm a shared reserve and editable ac
  const flour=await real.createLocalCatalogItem({businessId:'biz',id:'flour',name:'QA мука',kind:'product',unit:'kg',unitCost:100,priceRule:{kind:'manual',unitPrice:200}},'flour');
  await real.applyLocalStock({businessId:'biz',catalogId:'flour',unit:'kg',opId:'open',expectedRevision:0,action:{type:'opening',quantityMilli:1000}});
  await real.saveLocalCosting({businessId:'biz',id:'cake',revision:0,name:'QA торт',kind:'recipe',output:{quantityMilli:2000,unit:'piece'},lines:[{id:'one',label:'мука',category:'material',consumed:{quantityMilli:600,unit:'kg'},rate:{kind:'catalog',item:flour}}],overhead:{kind:'fixed',amount:0},priceRule:{kind:'manual',unitPrice:3000}},null,'save');
- const cake=await real.applyLocalCostingToCatalog({businessId:'biz',generation:0,costingId:'cake',costingRevision:0,catalogId:'cake-card',expectedRevision:null,newName:'QA торт',opId:'apply'});
+ const applied=await real.applyLocalCostingToCatalog({businessId:'biz',generation:0,costingId:'cake',costingRevision:0,catalogId:'cake-card',expectedRevision:null,newName:'QA торт',opId:'apply'});
+ const cake=await real.updateLocalCatalogItem({businessId:applied.businessId,id:applied.id,name:applied.name,kind:applied.kind,unit:applied.unit,active:applied.active,unitCost:applied.unitCost,priceRule:applied.priceRule,prepaymentRule:{kind:'percent',basisPoints:2500}},applied.revision,'advance');
  await real.createLocalOrder({businessId:'biz',id:'order',title:'QA заказ материалов',lines:[{id:'cake',label:cake.name,unit:'piece',quantityMilli:2000,unitPrice:cake.unitPrice,unitCost:cake.unitCost,catalogSnapshot:snapshotCatalogItem(cake,'biz')}]},'draft');
  let lost=false,calls=0;
  store={...real,applyLocalOrder:async command=>{calls++;const result=await real.applyLocalOrder(command);if(command.action.type==='manufacture_line'&&!lost){lost=true;throw Error('QA lost acknowledgment');}return result;}};component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
@@ -193,9 +194,10 @@ test('actual OrdersPanel asks seller to confirm a shared reserve and editable ac
  try{
   await until(()=>has('QA заказ материалов'));click(button('Подробнее'));await until(()=>has('Потребность материалов'));
   const before=await real.exportBackup(4);click(button('Подтвердить заказ'));render();
-  assert.ok(has('Подтвердить норму и резерв материалов'));assert.deepEqual(await real.exportBackup(4),before);
+  assert.ok(has('Подтвердить норму и резерв материалов'));assert.ok(has('Предоплата: 15,00 ₽'));assert.deepEqual(await real.exportBackup(4),before);
   click(button('Отмена'));render();assert.deepEqual(await real.exportBackup(4),before);
   click(button('Подтвердить заказ'));render();submit(find('form'));await until(()=>has('Резерв материалов')&&has('Отметить изготовление'));
+  assert.equal((await real.readLocalOrder('order'))?.prepayment?.amount,1500);assert.deepEqual((await real.readLocalOrder('order'))?.payments,[]);
   click(button('Отметить изготовление'));render();change(find('input',p=>p.inputMode==='decimal'&&p.name==='quantity'),'1');render();
   const actual=find('input',p=>p.name==='actual-flour');assert.equal(actual.props.value,'0,3');change(actual,'0,32');render();submit(find('form'));
   await until(()=>has('Проверьте сохранение')&&button('Сверить с базой').props.disabled===false);
@@ -204,7 +206,7 @@ test('actual OrdersPanel asks seller to confirm a shared reserve and editable ac
   submit(find('form'));await until(()=>has('Выполнено 1')&&has('Фактический расход: 0,32 кг'));
   assert.equal((await real.readLocalStock('flour'))?.events.length,3);assert.equal((await real.readLocalOrder('order'))?.lines[0].fulfilledMilli,1000);
   click(button('Отменить остаток заказа'));render();submit(find('form'));await until(()=>has('В резерве: 0 кг')&&has('Фактический расход: 0,32 кг'));
-  assert.equal((await real.readLocalStock('flour'))?.events.length,4);
+  assert.equal((await real.readLocalStock('flour'))?.events.length,4);assert.equal((await real.readLocalOrder('order'))?.prepayment?.amount,1500);assert.deepEqual((await real.readLocalOrder('order'))?.payments,[]);await real.exportBackup(4);
  }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
 });
 
@@ -630,4 +632,25 @@ test('automatic stage stale reorder in another connection requires explicit choi
   const disabled={...reordered,autoAssignFirst:false};await peer.updateState(s=>setOrderWorkflow(s,disabled));flow=disabled;render();lost=false;
   click(button('Повторить ту же операцию'));await until(()=>has('Черновик сохранён')&&has('Рабочий этап'));assert.equal(calls,4);assert.equal((await real.listLocalOrders()).length,2);assert.deepEqual(await real.readLocalOrder(already.id),already);assert.equal(already.revision,0);
  }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();peer.close();}
+});
+
+test('actual order confirmation reviews saved prepayment, cancellation retires the form, due date and lost acknowledgement preserve only agreed terms',async()=>{
+ const OrdersPanel=await loadOrdersPanel(),real=await openLocalStore(new IDBFactory(),'prepayment-panel-qa');
+ await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));
+ const item=await real.createLocalCatalogItem({businessId:'biz',id:'sku',name:'QA товар',kind:'product',unit:'piece',unitCost:null,priceRule:{kind:'manual',unitPrice:10000},prepaymentRule:{kind:'fixed',amount:501}},'create');
+ const draft=await real.createLocalOrder({businessId:'biz',id:'order',title:'QA Предоплата',lines:[{id:'line',label:item.name,unit:'piece',quantityMilli:2000,unitPrice:10000,unitCost:null,catalogSnapshot:snapshotCatalogItem(item,'biz')}]},'draft');
+ const before=await real.exportBackup(3);let calls=0;
+ store={...real,applyLocalOrder:async cmd=>{calls++;await real.applyLocalOrder(cmd);throw Error('QA lost acknowledgment');}};
+ component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ try{
+  await until(()=>has('QA Предоплата'));click(button('Подробнее'));await until(()=>has('Предоплата по сохранённым условиям')&&has('10,02 ₽')&&button('Подтвердить заказ').props.disabled===false);
+  click(button('Подтвердить заказ'));render();const first=find('form');assert.equal(calls,0);assert.deepEqual(await real.exportBackup(3),before);
+  click(button('Отмена'));render();submit(first);assert.equal(calls,0);assert.deepEqual(await real.exportBackup(3),before);
+  click(button('Подтвердить заказ'));render();change(find('input',p=>p['aria-label']==='Срок предоплаты'),'2030-01-02');render();submit(first);assert.equal(calls,0);
+  const current=find('form');submit(current);submit(current);await until(()=>has('Проверьте сохранение')&&button('Сверить с базой').props.disabled===false);
+  assert.equal(calls,1);const actual=(await real.readLocalOrder(draft.id))!;assert.equal(actual.prepayment?.amount,1002);assert.equal(actual.prepayment?.dueDate,'2030-01-02');assert.deepEqual(actual.payments,[]);
+  click(button('Сверить с базой'));await until(()=>has('Операция уже была сохранена')&&has('Согласованная предоплата'));
+  assert.equal(calls,1);assert.deepEqual(await real.readLocalOrder(draft.id),actual);assert.equal(has('2030-01-02'),true);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
 });

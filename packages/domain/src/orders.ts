@@ -2,6 +2,7 @@ import {normalizeOrderStage,type OrderStage} from './workspace.ts';
 import { lineAmount, nonNegativeInteger, positiveInteger, sumIntegers } from './money.ts';
 import type { ClientSnapshot } from './clients.ts';
 import type { CatalogLineSnapshot } from './catalog.ts';
+import {normalizePrepaymentRule,samePrepaymentRule,normalizePrepaymentConfirmation,quotePrepayment,prepaymentQuoteKey,type PrepaymentConfirmation,type PrepaymentAgreement} from './prepayment.ts';
 import {normalizeMaterialPlan,normalizeMaterialMovement,isProductionLine,unmade,neededProduction,materialGroupClosure,type MaterialPlan,type MaterialMovement} from './order-material.ts';
 
 /** Local records only. Receive/refund record money already moved by the owner; they never initiate a payment. */
@@ -23,7 +24,7 @@ export type OrderDetails={readonly title:string;readonly dueDate:string|null;rea
 type StoredDetails=Omit<OrderDetails,'clientSnapshot'>&{readonly clientSnapshot?:ClientSnapshot};
 export type ArchiveObligations={readonly remainingDue:number|null;readonly refundDue:number|null};
 export type OrderAction=
- | {readonly type:'confirm';readonly materialPlan?:MaterialPlan}
+ | {readonly type:'confirm';readonly materialPlan?:MaterialPlan;readonly prepayment?:PrepaymentConfirmation}
  | {readonly type:'receive'|'refund';readonly amount:number}
  | {readonly type:'fulfill_line'|'cancel_line'|'manufacture_line';readonly lineId:string;readonly quantityMilli:number;readonly material?:MaterialMovement}
  | {readonly type:'cancel_all';readonly material?:MaterialMovement}
@@ -36,7 +37,7 @@ export type OrderCommand={readonly businessId:string;readonly orderId:string;rea
 export type OperationEntry={readonly id:string;readonly fingerprint:string;readonly revision:number};
 export type Order = {
  readonly businessId:string;readonly id:string;readonly clientId:string|null;readonly clientSnapshot?:ClientSnapshot;readonly title:string;readonly dueDate:string|null;readonly notes:string;readonly createdAt:string|null;readonly lines:readonly OrderLine[];
- readonly workStage?:OrderStage;readonly archived?:true;readonly materialPlan?:MaterialPlan;readonly materialClosed?:readonly {readonly catalogId:string;readonly quantityMilli:number}[];readonly status:OrderStatus;readonly confirmed:boolean;readonly revision:number;readonly payments:readonly PaymentEntry[];readonly operations:readonly OperationEntry[];
+ readonly workStage?:OrderStage;readonly prepayment?:PrepaymentAgreement;readonly archived?:true;readonly materialPlan?:MaterialPlan;readonly materialClosed?:readonly {readonly catalogId:string;readonly quantityMilli:number}[];readonly status:OrderStatus;readonly confirmed:boolean;readonly revision:number;readonly payments:readonly PaymentEntry[];readonly operations:readonly OperationEntry[];
 };
 export type OrderSummary={
  readonly total:number|null;readonly received:number;readonly refunded:number;readonly netReceived:number;
@@ -60,19 +61,19 @@ function exactObject(value:unknown,keys:readonly string[]):value is Record<strin
 function checkedClientSnapshot(value:unknown,clientId:string|null,businessId?:string):ClientSnapshot|null|undefined{
  if(value===undefined)return undefined;
  if(value===null){if(clientId!==null)throw new Error('Для отвязки клиента очистите идентификатор.');return null;}
- if(!exactObject(value,['businessId','clientId','clientRevision','name'])||typeof value.businessId!=='string'||typeof value.clientId!=='string'||typeof value.clientRevision!=='number'||typeof value.name!=='string'||!value.name.trim()||value.name.trim()!==value.name)throw new Error('Некорректный снимок клиента.');
+ if(!exactObject(value,['businessId','clientId','clientRevision','name',...(typeof value==='object'&&value!==null&&Object.hasOwn(value,'prepaymentRule')?['prepaymentRule']:[])])||typeof value.businessId!=='string'||typeof value.clientId!=='string'||typeof value.clientRevision!=='number'||typeof value.name!=='string'||!value.name.trim()||value.name.trim()!==value.name)throw new Error('Некорректный снимок клиента.');
  const sourceBusiness=checkedId(value.businessId,'бизнес'),id=checkedId(value.clientId,'клиент');
  if(businessId!==undefined&&sourceBusiness!==businessId)throw new Error('Снимок клиента относится к другому бизнесу.');
  if(id!==clientId)throw new Error('Снимок относится к другому клиенту.');
- return {businessId:sourceBusiness,clientId:id,clientRevision:nonNegativeInteger(value.clientRevision,'Версия клиента'),name:value.name};
+ return {businessId:sourceBusiness,clientId:id,clientRevision:nonNegativeInteger(value.clientRevision,'Версия клиента'),name:value.name,...(Object.hasOwn(value,'prepaymentRule')?{prepaymentRule:normalizePrepaymentRule(value.prepaymentRule)}:{})};
 }
 function checkedCatalogSnapshot(value:unknown,unit:Unit,businessId?:string):CatalogLineSnapshot|undefined{
  if(value===undefined||value===null)return undefined;
- if(!exactObject(value,['businessId','catalogId','catalogVersion','name','unit','unitPrice','unitCost'])||typeof value.businessId!=='string'||typeof value.catalogId!=='string'||typeof value.catalogVersion!=='number'||typeof value.name!=='string'||value.unit!==unit)throw new Error('Некорректный снимок позиции каталога или единица измерения.');
+ if(!exactObject(value,['businessId','catalogId','catalogVersion','name','unit','unitPrice','unitCost',...(typeof value==='object'&&value!==null&&Object.hasOwn(value,'prepaymentRule')?['prepaymentRule']:[])])||typeof value.businessId!=='string'||typeof value.catalogId!=='string'||typeof value.catalogVersion!=='number'||typeof value.name!=='string'||value.unit!==unit)throw new Error('Некорректный снимок позиции каталога или единица измерения.');
  const sourceBusiness=checkedId(value.businessId,'бизнес'),catalogId=checkedId(value.catalogId,'каталог'),name=checkedLabel(value.name);
  if(businessId!==undefined&&sourceBusiness!==businessId)throw new Error('Позиция каталога относится к другому бизнесу.');
  if(name!==value.name)throw new Error('Некорректное название снимка каталога.');
- return {businessId:sourceBusiness,catalogId,catalogVersion:nonNegativeInteger(value.catalogVersion,'Версия позиции'),name,unit,unitPrice:optionalMoney(value.unitPrice as number|null,'Цена каталога'),unitCost:optionalMoney(value.unitCost as number|null,'Себестоимость каталога')};
+ return {businessId:sourceBusiness,catalogId,catalogVersion:nonNegativeInteger(value.catalogVersion,'Версия позиции'),name,unit,unitPrice:optionalMoney(value.unitPrice as number|null,'Цена каталога'),unitCost:optionalMoney(value.unitCost as number|null,'Себестоимость каталога'),...(Object.hasOwn(value,'prepaymentRule')?{prepaymentRule:normalizePrepaymentRule(value.prepaymentRule)}:{})};
 }
 function quantity(value:number,unit:Unit,allowZero=false):number {
  (allowZero?nonNegativeInteger:positiveInteger)(value,'Количество');
@@ -127,7 +128,7 @@ function resolveDetails(order:Order,action:OrderDetails):StoredDetails{
   return {...base,...(previous?{clientSnapshot:{...previous}}:{})};
  }
  if(chosen===null)return base;
- if(previous&&previous.clientId===chosen.clientId&&previous.clientRevision===chosen.clientRevision&&previous.name!==chosen.name)throw new Error('Снимок той же версии клиента не совпадает.');
+ if(previous&&previous.clientId===chosen.clientId&&previous.clientRevision===chosen.clientRevision&&(previous.name!==chosen.name||!samePrepaymentRule(previous.prepaymentRule,chosen.prepaymentRule)))throw new Error('Снимок той же версии клиента не совпадает.');
  return {...base,clientSnapshot:chosen};
 }
 export type OrderInput={readonly businessId:string;readonly id:string;readonly clientId?:string|null;readonly clientSnapshot?:ClientSnapshot|null;readonly title?:string;readonly dueDate?:string|null;readonly notes?:string;readonly createdAt?:string|null;readonly workStage?:OrderStage|null;readonly lines:readonly OrderLineInput[]};
@@ -181,7 +182,7 @@ export function archiveObligations(order:Order):ArchiveObligations|null{
 }
 export function normalizeOrderAction(action:OrderAction):OrderAction{
  switch(action.type){
-  case 'confirm':return {type:action.type,...(action.materialPlan!==undefined?{materialPlan:normalizeMaterialPlan(action.materialPlan)}:{})};
+  case 'confirm':return {type:action.type,...(action.materialPlan!==undefined?{materialPlan:normalizeMaterialPlan(action.materialPlan)}:{}),...(action.prepayment!==undefined?{prepayment:normalizePrepaymentConfirmation(action.prepayment)}:{})};
   case 'cancel_all':return {type:action.type,...(action.material!==undefined?{material:normalizeMaterialMovement(action.material)}:{})};
   case 'receive':case 'refund':return {type:action.type,amount:positiveInteger(action.amount,'Сумма')};
   case 'fulfill_line':case 'cancel_line':case 'manufacture_line':return {type:action.type,lineId:checkedId(action.lineId,'позиция'),quantityMilli:positiveInteger(action.quantityMilli,'Количество'),...(action.material!==undefined?{material:normalizeMaterialMovement(action.material)}:{})};
@@ -201,7 +202,7 @@ export function normalizeOrderAction(action:OrderAction):OrderAction{
 export function orderActionFingerprint(action:OrderAction):string{return fingerprintNormalized(normalizeOrderAction(action));}
 function fingerprintNormalized(normalized:OrderAction):string{
  switch(normalized.type){
-  case 'confirm':return JSON.stringify(normalized.materialPlan===undefined?[normalized.type]:[normalized.type,normalized.materialPlan]);
+  case 'confirm':return JSON.stringify([normalized.type,...(normalized.materialPlan===undefined?[]:[normalized.materialPlan]),...(normalized.prepayment===undefined?[]:[['prepayment_v1',normalized.prepayment]])]);
   case 'cancel_all':return JSON.stringify(normalized.material===undefined?[normalized.type]:[normalized.type,normalized.material]);
   case 'receive':case 'refund':return JSON.stringify([normalized.type,normalized.amount]);
   case 'fulfill_line':case 'cancel_line':case 'manufacture_line':return JSON.stringify(normalized.material===undefined?[normalized.type,normalized.lineId,normalized.quantityMilli]:[normalized.type,normalized.lineId,normalized.quantityMilli,normalized.material]);
@@ -229,7 +230,7 @@ function replaceDraftLines(order:Order,inputs:readonly OrderLineInput[]):OrderLi
   const old=previous.get(input.id),chosen=input.catalogSnapshot;
   if(old&&chosen===undefined)return {...input,catalogSnapshot:old};
   if(old&&chosen&&old.catalogId===chosen.catalogId&&old.catalogVersion===chosen.catalogVersion&&
-     (old.businessId!==chosen.businessId||old.name!==chosen.name||old.unit!==chosen.unit||old.unitPrice!==chosen.unitPrice||old.unitCost!==chosen.unitCost))throw new Error('Снимок той же версии позиции каталога не совпадает.');
+     (old.businessId!==chosen.businessId||old.name!==chosen.name||old.unit!==chosen.unit||old.unitPrice!==chosen.unitPrice||old.unitCost!==chosen.unitCost||!samePrepaymentRule(old.prepaymentRule,chosen.prepaymentRule)))throw new Error('Снимок той же версии позиции каталога не совпадает.');
   return input;
  }),order.businessId);
 }
@@ -244,12 +245,21 @@ export function applyOrderCommand(order:Order,command:OrderCommand):Order{
  }
  if(command.expectedRevision!==order.revision)throw new Error('Версия заказа изменилась. Проверьте текущие данные.');
  const revision=positiveInteger(order.revision+1,'Версия');
- let materialPlan=order.materialPlan;
+ let materialPlan=order.materialPlan,prepayment=order.prepayment;
  let confirmed=order.confirmed,lines=order.lines,payments=order.payments,archived=order.archived===true,workStage=order.workStage;
  let currentDetails:StoredDetails={title:order.title,dueDate:order.dueDate,notes:order.notes,clientId:order.clientId,...(order.clientSnapshot?{clientSnapshot:order.clientSnapshot}:{})};
  switch(action.type){
   case 'confirm':
    if(confirmed)throw new Error('Заказ уже подтверждён.');
+   {
+    const quote=quotePrepayment(order),terms=action.prepayment;
+    if(terms?.kind==='quick_sale'){
+     if(!quote||quote.total===null||order.revision!==0||order.clientId!==null||order.workStage||action.materialPlan)throw new Error('Некорректная отметка быстрой продажи.');
+    }else if(quote){
+     if(!terms||terms.amount!==quote.amount||terms.quoteKey!==prepaymentQuoteKey(quote))throw new Error('Подтвердите актуальное условие предоплаты.');
+     prepayment={...quote,dueDate:terms.dueDate};
+    }else if(terms)throw new Error('Условие предоплаты не задано.');
+   }
    if(action.materialPlan!==undefined){
     materialPlan=action.materialPlan;
     if(materialPlan.lineIds.some(id=>!lines.some(l=>l.id===id)))throw new Error('Позиция изготовления не найдена.');
@@ -316,7 +326,7 @@ export function applyOrderCommand(order:Order,command:OrderCommand):Order{
  }
  const status=statusFor(lines,confirmed);
  const {clientSnapshot:_oldClientSnapshot,archived:_oldArchived,workStage:_oldStage,...withoutClientSnapshot}=order;
- let next:Order={...withoutClientSnapshot,...currentDetails,confirmed,lines,payments,status,revision,...(workStage?{workStage}:{}),...(archived?{archived:true as const}:{}),...(materialPlan!==undefined?{materialPlan}:{}),operations:[...order.operations,{id:opId,fingerprint:key,revision}]};
+ let next:Order={...withoutClientSnapshot,...currentDetails,confirmed,lines,payments,status,revision,...(workStage?{workStage}:{}),...(archived?{archived:true as const}:{}),...(materialPlan!==undefined?{materialPlan}:{}),...(prepayment!==undefined?{prepayment}:{}),operations:[...order.operations,{id:opId,fingerprint:key,revision}]};
  if(materialPlan&&action.type==='confirm')next={...next,materialClosed:materialPlan.groups.map(g=>({catalogId:g.catalogId,quantityMilli:0}))};
  else if(materialPlan&&'material'in action&&action.material){
   const actual=new Map(action.material.actual.map(row=>[row.catalogId,row.quantityMilli]));

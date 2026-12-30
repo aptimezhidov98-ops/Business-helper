@@ -39,7 +39,8 @@ export function buildOrderDocument(order:Order,context:OrderDocumentContext,kind
  if(order.lines.every(item=>item.quantityMilli===item.cancelledMilli))lines.push('Нет действующих позиций.');
  if(order.lines.some(item=>item.cancelledMilli>0))lines.push('Отменённое количество не входит в стоимость.');
  lines.push('',(order.confirmed?'Стоимость заказа: ':'Предварительная стоимость: ')+amount(totals.total));
- lines.push('Предоплата / оплата, записано получено: '+formatMoney(totals.received)+(order.payments.length?'':' (записей нет)'));
+ if(order.prepayment)lines.push('Согласованная предоплата: '+(order.prepayment.amount===null?'Сумма уточняется':formatMoney(order.prepayment.amount))+(order.prepayment.dueDate?' · Срок: '+order.prepayment.dueDate:''));
+ lines.push((order.prepayment?'Фактически записано получено: ':'Предоплата / оплата, записано получено: ')+formatMoney(totals.received)+(order.payments.length?'':' (записей нет)'));
  if(totals.refunded>0)lines.push('Возвращено по записям: '+formatMoney(totals.refunded));
  if(totals.refundDue!==null&&totals.refundDue>0)lines.push('К возврату по локальным записям: '+formatMoney(totals.refundDue));
  if(order.status==='cancelled')lines.push('Заказ отменён — не к оплате.');

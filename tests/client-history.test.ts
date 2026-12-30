@@ -135,3 +135,32 @@ test('workspace restore refreshes the client list with history; old row buttons 
   await tick();render();assert.ok(has('Изменить клиента')&&visible.some(node=>node.type==='input'&&node.props.value==='QA Несохранённое имя'));assert.deepEqual(await f.store.exportBackup(3),restored);
  }finally{release();h.close();f.store.close();replacement.close();}
 });
+
+test('actual DirectoryPanel edits explicit client inherit/none/percent and product fixed rules without touching unrelated data; retired form controls cannot change another card',async()=>{
+ const real=await openLocalStore(new IDBFactory(),'prepayment-panel');await real.updateState(s=>createWorkspace(s,biz,'QA','universal'));
+ await real.createLocalClient({businessId:biz,id:'a',name:'QA Клиент А'},'a');await real.createLocalClient({businessId:biz,id:'b',name:'QA Клиент Б'},'b');
+ await real.createLocalCatalogItem({businessId:biz,id:'sku',name:'QA Товар',kind:'product',unit:'piece',active:true,unitCost:500,priceRule:{kind:'manual',unitPrice:1000}},'sku');
+ const h=await host(real);
+ const control=(tag:string,label:string)=>visible.find(n=>n.type===tag&&n.props['aria-label']===label);
+ function change(n:Node|undefined,value:string){assert.ok(n);(n.props.onChange as (e:unknown)=>void)({target:{value}});render();}
+ function submitCurrent(){const form=visible.find(n=>n.type==='form');assert.ok(form);(form.props.onSubmit as (e:unknown)=>void)({preventDefault(){}});}
+ async function saved(){await until(()=>has('Запись сохранена на устройстве.')&&!!button('Изменить: QA Клиент А'));}
+ try{
+  const before=await real.exportBackup(3);await until(()=>!!button('Изменить: QA Клиент А'));
+  click('Изменить: QA Клиент А');await until(()=>has('Изменить клиента'));
+  const retired=control('select','Условие предоплаты');assert.equal(retired?.props.value,'inherit');
+  change(retired,'percent');change(control('input','Значение предоплаты'),'100,01');submitCurrent();await until(()=>has('предоплат')&&visible.some(n=>n.props.role==='alert'));assert.deepEqual(await real.exportBackup(3),before);
+  change(control('input','Значение предоплаты'),'33,33');submitCurrent();await saved();assert.deepEqual((await real.readLocalClient('a'))?.prepaymentRule,{kind:'percent',basisPoints:3333});
+  click('Изменить: QA Клиент А');await until(()=>control('select','Условие предоплаты')?.props.value==='percent');
+  assert.equal(control('input','Значение предоплаты')?.props.value,'33,33');const oldForm=visible.find(n=>n.type==='form')!,oldMode=control('select','Условие предоплаты')!;
+  click('Назад');await until(()=>!!button('Изменить: QA Клиент Б'));click('Изменить: QA Клиент Б');await until(()=>control('select','Условие предоплаты')?.props.value==='inherit');
+  (oldMode.props.onChange as (e:unknown)=>void)({target:{value:'none'}});(oldForm.props.onSubmit as (e:unknown)=>void)({preventDefault(){}});render();assert.equal(control('select','Условие предоплаты')?.props.value,'inherit');assert.equal((await real.readLocalClient('b'))?.revision,0);click('Назад');await until(()=>!!button('Изменить: QA Клиент А'));
+  click('Изменить: QA Клиент А');await until(()=>control('select','Условие предоплаты')?.props.value==='percent');change(control('select','Условие предоплаты'),'none');submitCurrent();await saved();assert.deepEqual((await real.readLocalClient('a'))?.prepaymentRule,{kind:'none'});
+  click('Изменить: QA Клиент А');await until(()=>control('select','Условие предоплаты')?.props.value==='none');change(control('select','Условие предоплаты'),'inherit');submitCurrent();await saved();assert.equal('prepaymentRule'in (await real.readLocalClient('a'))!,false);assert.equal((await real.readLocalClient('a'))?.revision,3);
+  h.context(biz,false,'catalog');await until(()=>!!button('Изменить: QA Товар'));click('Изменить: QA Товар');await until(()=>control('select','Условие предоплаты')?.props.value==='none');
+  change(control('select','Условие предоплаты'),'fixed');change(control('input','Значение предоплаты'),'12,50');submitCurrent();await until(()=>has('Запись сохранена на устройстве.')&&!!button('Изменить: QA Товар'));const sku=(await real.readLocalCatalogItem('sku'))!;assert.deepEqual(sku.prepaymentRule,{kind:'fixed',amount:1250});assert.equal(sku.unitPrice,1000);assert.equal(sku.unitCost,500);
+  click('Изменить: QA Товар');await until(()=>control('select','Условие предоплаты')?.props.value==='fixed');assert.equal(control('input','Значение предоплаты')?.props.value,'12,50');
+  click('Назад');await until(()=>!!button('Изменить: QA Товар'));
+  const after=await real.exportBackup(3);assert.deepEqual(after.orders,before.orders);assert.deepEqual(after.orderOperations,before.orderOperations);assert.deepEqual(after.stockLedgers,before.stockLedgers);assert.equal(after.directoryOperations.length,before.directoryOperations.length+4);
+ }finally{h.close();real.close();}
+});

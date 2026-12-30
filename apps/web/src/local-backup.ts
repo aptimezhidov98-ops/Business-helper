@@ -1,3 +1,4 @@
+import {quotePrepayment} from '../../../packages/domain/src/prepayment.ts';
 import {initialState,PROFILES,validateSnapshot,type ProfileId,type WorkspaceState} from '../../../packages/domain/src/workspace.ts';
 import {snapshotClient} from '../../../packages/domain/src/clients.ts';
 import {snapshotCatalogItem,type CatalogItem} from '../../../packages/domain/src/catalog.ts';
@@ -284,10 +285,11 @@ function projectQuickSale(value:FullBackup,input:OrderInput,opId:string,received
  if(total===null)throw new Error('Укажите цену каждой позиции быстрой продажи.');
  nonNegativeInteger(received,'Полученная сумма');if(received>total)throw new Error('Полученная сумма превышает стоимость продажи.');
  // Deterministic sub-operation IDs are bounded by the existing ID format.
- // No extra receipt, event format, or persistent quick-sale flag is needed.
+ // A configured advance is inapplicable to an already completed sale.
+ // Keep legacy sub-event bytes when no prepayment rule exists.
  if(opId.length>112)throw new Error('Слишком длинный идентификатор операции продажи.');
  const paymentId=opId+'-qs-pay';
- const actions:{opId:string;action:OrderAction}[]=[{opId:opId+'-qs-confirm',action:{type:'confirm'}},
+ const actions:{opId:string;action:OrderAction}[]=[{opId:opId+'-qs-confirm',action:{type:'confirm',...(quotePrepayment(initial)?{prepayment:{kind:'quick_sale' as const}}:{})}},
   ...initial.lines.map((l,i)=>({opId:opId+'-qs-line-'+i,action:{type:'fulfill_line' as const,lineId:l.id,quantityMilli:l.quantityMilli}})),
   ...(received>0?[{opId:paymentId,action:{type:'receive' as const,amount:received}}]:[])];
  const commands=actions.map(({opId,action},expectedRevision):OrderCommand=>({businessId:initial.businessId,orderId:initial.id,opId,expectedRevision,action}));
