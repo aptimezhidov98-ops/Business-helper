@@ -86,11 +86,13 @@ export function EstimatePanel({store,businessId,businessName,demo,parentBusy,isP
  function exportSelection(s:EstimateSnapshot){
   return current()&&ctx.current.businessName===businessName&&selectedRef.current===s.id&&revisionRef.current===s.revision&&!formRef.current&&!!listRef.current&&historyRef.current?.find(v=>v.revision===s.revision)===s;
  }
- async function exportXlsx(s:EstimateSnapshot){
+ async function exportDocument(s:EstimateSnapshot,format:'XLSX'|'PDF'){
   if(!idle()||!exportSelection(s))return;const request=begin();if(request===null)return;let reload=false;
   try{
    if(!store)throw new Error('Локальные данные недоступны.');
-   const {exportEstimateXlsx}=await import('./directory-xlsx.ts');
+   let encode:(snapshot:EstimateSnapshot,name:string)=>Uint8Array;
+   if(format==='XLSX'){const {exportEstimateXlsx}=await import('./directory-xlsx.ts');encode=exportEstimateXlsx;}
+   else{const {exportEstimatePdf,loadEstimatePdfFont}=await import('./estimate-pdf.ts');const font=await loadEstimatePdfFont();encode=(snapshot,name)=>exportEstimatePdf(snapshot,name,font);}
    if(!running(request))return;
    if(!exportSelection(s)||isParentBusy()){setNotice('Скачивание отменено: выбранная версия или название бизнеса изменились.');return;}
    // Observe the exact saved version and current seller together, once,
@@ -101,11 +103,11 @@ export function EstimatePanel({store,businessId,businessName,demo,parentBusy,isP
    if(observed.businessId!==businessId||observed.businessName!==businessName||!sameEstimate(observed.estimate,s)){
     reload=true;setNotice('Актуальность сметы не подтверждена. Откройте актуальную версию перед скачиванием.');return;
    }
-   const bytes=exportEstimateXlsx(s,observed.businessName),name=s.name.replace(/[\\/:*?"<>|\u0000-\u001f]/g,'_').trim().slice(0,80)||'Смета';
-   const url=URL.createObjectURL(new Blob([new Uint8Array(bytes).buffer],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
-   try{const link=document.createElement('a');link.href=url;link.download=name+' — версия '+s.revision+'.xlsx';document.body.append(link);try{link.click();}finally{link.remove();}}
+   const bytes=encode(s,observed.businessName),name=s.name.replace(/[\\/:*?"<>|\u0000-\u001f]/g,'_').trim().slice(0,80)||'Смета';
+   const url=URL.createObjectURL(new Blob([new Uint8Array(bytes).buffer],{type:format==='PDF'?'application/pdf':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
+   try{const link=document.createElement('a');link.href=url;link.download=name+' — версия '+s.revision+'.'+format.toLowerCase();document.body.append(link);try{link.click();}finally{link.remove();}}
    finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}
-   setNotice('XLSX сформирован: версия '+s.revision+'. Проверьте загрузки браузера.');
+   setNotice(format+' сформирован: версия '+s.revision+'. Проверьте загрузки браузера.');
   }catch(e){if(running(request))setError(err(e));}finally{end(request,reload);}
  }
  function submit(e:FormEvent,f:EstimateForm){e.preventDefault();if(!idle()||formRef.current!==f)return;try{void execute(captureEstimate(f,listRef.current,businessId,crypto.randomUUID()));}catch(e){setError(err(e));}}
@@ -134,7 +136,7 @@ export function EstimatePanel({store,businessId,businessName,demo,parentBusy,isP
    </form></section></>;
  }
  if(selected)return <><div className="heading"><div><h1>{shown?.name??'Смета'}</h1>{shown&&<p className="muted">Версия {shown.revision} · Смета материалов и работ</p>}</div><button className="btn secondary" disabled={locked} onClick={()=>back(selected)}>К списку</button></div>{alerts}
-  {list&&shown&&latest&&<><section className="card"><label>Версия сметы<select disabled={locked} value={String(shown.revision)} onChange={e=>{if(idle()&&selectedRef.current===selected&&historyRef.current?.some(s=>s.revision===Number(e.target.value))){revisionRef.current=Number(e.target.value);setRevision(revisionRef.current);setNotice('');setError('');}}}>{history?.map(s=><option key={s.revision} value={s.revision}>{s.revision}{s.revision===latest.revision?' — последняя':''}</option>)}</select></label><p>{shown.revision===latest.revision?'Сохранённая версия неизменна. Изменения создают новую версию.':'Историческая версия · только просмотр.'}</p><button className="btn" disabled={locked||loading||shown.revision!==latest.revision} onClick={()=>newVersion(shown)}>Новая версия из последней</button><button className="btn secondary" disabled={locked||loading} onClick={()=>void exportXlsx(shown)}>Скачать XLSX</button></section>
+  {list&&shown&&latest&&<><section className="card"><label>Версия сметы<select disabled={locked} value={String(shown.revision)} onChange={e=>{if(idle()&&selectedRef.current===selected&&historyRef.current?.some(s=>s.revision===Number(e.target.value))){revisionRef.current=Number(e.target.value);setRevision(revisionRef.current);setNotice('');setError('');}}}>{history?.map(s=><option key={s.revision} value={s.revision}>{s.revision}{s.revision===latest.revision?' — последняя':''}</option>)}</select></label><p>{shown.revision===latest.revision?'Сохранённая версия неизменна. Изменения создают новую версию.':'Историческая версия · только просмотр.'}</p><button className="btn" disabled={locked||loading||shown.revision!==latest.revision} onClick={()=>newVersion(shown)}>Новая версия из последней</button><button className="btn secondary" disabled={locked||loading} onClick={()=>void exportDocument(shown,'XLSX')}>Скачать XLSX</button><button className="btn secondary" disabled={locked||loading} onClick={()=>void exportDocument(shown,'PDF')}>Скачать PDF</button></section>
   <section className="card"><h2>Итог сметы</h2>{totals(shown)}</section><section className="card"><h2>Материалы и работы</h2>{shown.lines.map(row=><div key={row.id} className="order-line-view"><strong>{row.zone} · {row.label}</strong>{lineResult(row)}<p className="muted">Ставка: {money(row.rate.amount)} за {qty(row.rate.basisQuantityMilli,row.unit)}.</p></div>)}</section></>}
  </>;
  return <><div className="heading"><div><h1>Документы</h1><p className="muted">Сметы материалов и работ</p></div><div className="actions"><button className="btn secondary" disabled={locked||loading} onClick={()=>void refresh()}>Обновить</button><button className="btn" disabled={locked||loading||!list} onClick={newForm}>Новая смета</button></div></div>{alerts}

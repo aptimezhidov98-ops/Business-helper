@@ -14,6 +14,7 @@
     "test:browser": "node tests/browser/a1-smoke.cjs"
   },
   "dependencies": {
+    "jspdf": "4.2.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"

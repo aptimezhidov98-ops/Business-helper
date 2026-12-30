@@ -141,3 +141,33 @@ test('actual estimate export downloads the selected historical XLSX once; retire
   assert.deepEqual(await real.exportBackup(4),renamed);
  }finally{URL.createObjectURL=oldCreate;URL.revokeObjectURL=oldRevoke;for(const s of slots)s.cleanup?.();Reflect.deleteProperty(globalThis,'window');Reflect.deleteProperty(globalThis,'document');real.close();}
 });
+
+test('actual estimate PDF exports verified historical version, rejects retired selection and stale restored document',async()=>{
+ const Panel=await loadPanel(),factory=new IDBFactory(),real=await openLocalStore(factory,'estimate-pdf');
+ await real.updateState(s=>createWorkspace(s,'biz','QA Мастерская','repair'));
+ const line={id:'w',kind:'labor',zone:'Кухня',label:'Укладка',unit:'hour',quantityMilli:1000,rate:{amount:1201,basisQuantityMilli:1000}} as const;
+ const initial={businessId:'biz',id:'estimate',revision:0,name:'QA Старая смета',lines:[line]},first=await real.saveLocalEstimate(initial,null,'e0');await real.saveLocalEstimate({...initial,revision:1,name:'QA Последняя',lines:[{...line,rate:{...line.rate,amount:null}}]},first,'e1');
+ const other=await openLocalStore(new IDBFactory(),'pdf-other');await other.updateState(s=>createWorkspace(s,'biz','QA Мастерская','repair'));
+ const alternate=await other.saveLocalEstimate({...initial,name:'QA Подмена'},null,'e0');await other.saveLocalEstimate({...initial,revision:1,name:'QA Последняя',lines:[{...line,rate:{...line.rate,amount:null}}]},alternate,'e1');const replacement=await other.exportBackup(4);other.close();
+ const baseline=await real.exportBackup(4);let reads=0,release:()=>void=()=>{},gate=Promise.resolve(),hold=false,businessName='QA Мастерская';
+ const proxy:LocalStore={...real,readLocalEstimateDocumentSnapshot:async(id,revision)=>{reads++;if(hold)await gate;return real.readLocalEstimateDocumentSnapshot(id,revision);}};
+ component=()=>Panel({store:proxy,businessId:'biz',businessName,demo:false,parentBusy:false,isParentBusy:()=>false,onInteractionState(){}});
+ const blobs:Blob[]=[],downloads:{name:string;href:string}[]=[],oldCreate=URL.createObjectURL,oldRevoke=URL.revokeObjectURL,oldFetch=globalThis.fetch;
+ URL.createObjectURL=(blob:Blob)=>{blobs.push(blob);return 'blob:qa-'+blobs.length;};URL.revokeObjectURL=()=>{};
+ globalThis.fetch=async input=>{assert.match(String(input),/NotoSans-Regular\.ttf$/);return new Response(await readFile(new URL('../apps/web/src/assets/NotoSans-Regular.ttf',import.meta.url)));};
+ Object.assign(globalThis,{window:{atob:globalThis.atob,btoa:globalThis.btoa,addEventListener(){},removeEventListener(){},confirm(){return true;}},document:{body:{append(){}},createElement(tag:string){assert.equal(tag,'a');return {href:'',download:'',click(){downloads.push({name:this.download,href:this.href});},remove(){}};}}});slots=[];
+ try{
+  await until(()=>has('QA Последняя')&&!!button('Открыть'));click('Открыть');await until(()=>!!button('Скачать XLSX')&&!button('Скачать XLSX')!.props.disabled);
+  assert.ok(button('Скачать PDF'),'Separate real PDF download must be present in saved estimate panel.');
+  change('Версия сметы','0','select');const stale=button('Скачать PDF')!;
+  change('Версия сметы','1','select');(stale.props.onClick as ()=>void)();await tick();assert.equal(reads,0);assert.equal(downloads.length,0);
+  change('Версия сметы','0','select');hold=true;gate=new Promise<void>(ok=>{release=ok;});const trigger=button('Скачать PDF')!.props.onClick as ()=>void;
+  trigger();trigger();await until(()=>reads===1);assert.equal(downloads.length,0);release();
+  await until(()=>has('PDF сформирован: версия 0')&&downloads.length===1);assert.equal(reads,1);assert.equal(downloads[0].name,'QA Старая смета — версия 0.pdf');assert.equal(blobs[0].type,'application/pdf');assert.match(Buffer.from(await blobs[0].arrayBuffer()).toString('latin1'),/^%PDF-/);
+  assert.deepEqual(await real.exportBackup(4),baseline);
+  gate=new Promise<void>(ok=>{release=ok;});click('Скачать PDF');await until(()=>reads===2);await real.restoreBackup(replacement,await real.previewBackup(replacement));const restored=await real.exportBackup(4);release();
+  await until(()=>has('Актуальность сметы не подтверждена')&&has('QA Подмена'));assert.equal(downloads.length,1);assert.deepEqual(await real.exportBackup(4),restored);
+  gate=new Promise<void>(ok=>{release=ok;});click('Скачать PDF');await until(()=>reads===3);await real.updateState(s=>({...s,workspace:{...s.workspace!,name:'QA Изменённое имя'}}));businessName='QA Изменённое имя';render();const renamed=await real.exportBackup(4);release();
+  await until(()=>has('Скачивание отменено')&&!button('Скачать PDF')?.props.disabled);assert.equal(downloads.length,1);assert.deepEqual(await real.exportBackup(4),renamed);
+ }finally{URL.createObjectURL=oldCreate;URL.revokeObjectURL=oldRevoke;globalThis.fetch=oldFetch;for(const s of slots)s.cleanup?.();Reflect.deleteProperty(globalThis,'window');Reflect.deleteProperty(globalThis,'document');real.close();}
+});
