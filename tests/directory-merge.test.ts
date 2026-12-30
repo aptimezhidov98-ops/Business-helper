@@ -127,7 +127,7 @@ test('abort on second receipt rolls back the merge and add together; concurrent 
  const f=new IDBFactory(),s=await seed(f),peer=await open(f);
  await s.createLocalClient({businessId:'biz',id:'target',name:'Старый',phone:'001'},'old-target');
  const p=previewDirectoryImport(await s.readDirectorySnapshot('client'),parse('Имя;Телефон;Заметка\nНовый;001;новая\nОтдельный;002;'),clientConfig),plan=createAppendPlan(p,{2:merge('target')});
- const before=await s.exportBackup(2),request=f.open(dbName,6),raw=await new Promise<IDBDatabase>((resolve,reject)=>{request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
+ const before=await s.exportBackup(2),request=f.open(dbName),raw=await new Promise<IDBDatabase>((resolve,reject)=>{request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
  const proto=Object.getPrototypeOf(raw.transaction('directory_operations').objectStore('directory_operations')) as IDBObjectStore,add=proto.add;let receipts=0;
  proto.add=function(this:IDBObjectStore,...args:Parameters<IDBObjectStore['add']>){const result=add.apply(this,args);if(this.name==='directory_operations'&&++receipts===2)this.transaction.abort();return result;};
  try{await assert.rejects(s.appendDirectoryImport(plan));}finally{proto.add=add;raw.close();}

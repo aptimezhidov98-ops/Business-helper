@@ -3,12 +3,12 @@ import {snapshotClient} from '../../../packages/domain/src/clients.ts';
 import {snapshotCatalogItem,type CatalogItem} from '../../../packages/domain/src/catalog.ts';
 import {createStockLedger,applyStockCommand,stockSummary,type StockCommand,type StockLedger,type StockReservation} from '../../../packages/domain/src/stock.ts';
 import {STOCK_STORE,assertManualStockAction,validateStockArchive,type StockReturnCommand} from './stock-store.ts';
-import {COSTING_STORE,costingId,planCostingVersion,validateCostingArchive,type CostingVersion} from './costing-store.ts';
+import {COSTING_STORE,costingId,planCostingVersion,validateCostingArchive,planCostingApplication,assertAppliedCost,effectiveCostRef,type CostingVersion,type CostingApplication,type CostingRef,type CostingApplicationView} from './costing-store.ts';
 import type {CostingInput,CostingSnapshot} from '../../../packages/domain/src/costing.ts';
 import {nonNegativeInteger} from '../../../packages/domain/src/money.ts';
 import {createOrder,applyOrderCommand,type Order} from '../../../packages/domain/src/orders.ts';
 import {stockDirectoryRows,draftStockPreview,type StockDirectorySnapshot,type OrderStockSnapshot} from './stock-view.ts';
-import {DIRECTORY_STORES,validateDirectoryArchive,DirectoryIntegrityError} from './directory-store.ts';
+import {DIRECTORY_STORES,validateDirectoryArchive,DirectoryIntegrityError,applicationHistory,applicationProjection,hasCostingReceipt} from './directory-store.ts';
 import {ORDER_STORE,OPERATION_STORE,validateOrderArchive,appendOrderEvent,type OrderStockAccess,type RecordEnvelope} from './order-store.ts';
 import {chooseConfirmStockScope,unknownConfirmStockScope,stockActionsFor,type OrderStockMetadata,type OrderStockView,type StoredOrderEvent} from './order-stock.ts';
 import type {StateRecord,SetupDraft,JournalEntry} from './local-store.ts';
@@ -103,13 +103,28 @@ export function validateBackup(input:unknown):LocalBackup{
  const draft=draftValue(input.draft);if(state.workspace&&draft)throw fail();
  const journal=checkedJournal(input.journal,input.revision,businessId);
  const orders=rows(input.orders),orderOperations=rows(input.orderOperations),directoryRecords=rows(input.directoryRecords),directoryOperations=rows(input.directoryOperations);
- const history=validateDirectoryArchive(businessId,directoryRecords,directoryOperations);
+ const applications:{item:CatalogItem;ref:CostingRef}[]=[];
+ const history=validateDirectoryArchive(businessId,directoryRecords,directoryOperations,input.formatVersion===4?(item,ref)=>applications.push({item,ref}):undefined);
  const catalogHistory=(id:string,revision:number)=>{const item=history.get(JSON.stringify(['catalog',id,revision]));return item&&'priceRule'in item?item:undefined;};
  const evidence=validateOrderArchive(businessId,orders,orderOperations,order=>checkSources(order,history),(id,revision)=>catalogHistory(id,revision)??null);
  const base={state,revision:input.revision,draft,journal,orders,orderOperations,directoryRecords,directoryOperations};
  if(input.formatVersion===2){if(evidence.hasScope)throw new Error('Формат 2 не поддерживает новые подтверждения складских связей.');return {formatVersion:2,...base};}
  const stockLedgers=validateStockArchive(businessId,rows(input.stockLedgers),catalogMap(directoryRecords),MAX_ROWS,evidence.effects,evidence.orderRevisions);
- if(input.formatVersion===4){const costingVersions=validateCostingArchive(businessId,rows(input.costingVersions),catalogHistory);if(!costingVersions.length)throw fail();return {formatVersion:4,...base,stockLedgers,costingVersions};}
+ if(input.formatVersion===4){const costingVersions=validateCostingArchive(businessId,rows(input.costingVersions),catalogHistory);if(!costingVersions.length)throw fail();
+  if(applications.length){
+   const byVersion=new Map(costingVersions.map(v=>[JSON.stringify([v.snapshot.id,v.snapshot.revision]),v.snapshot]));
+   // Catalogue revisions prove order on one card, even across a manual
+   // detachment or another calculation. Receipt array order proves nothing.
+   applications.sort((a,b)=>a.item.id<b.item.id?-1:a.item.id>b.item.id?1:a.item.revision-b.item.revision);
+   let card:string|null=null;const observed=new Map<string,number>();
+   for(const {item,ref} of applications){
+    if(item.id!==card){card=item.id;observed.clear();}
+    if(ref.costingRevision<(observed.get(ref.costingId)??0))throw fail();
+    assertAppliedCost(item,byVersion.get(JSON.stringify([ref.costingId,ref.costingRevision])),catalogHistory(item.id,item.revision-1)??null);
+    observed.set(ref.costingId,ref.costingRevision);
+   }
+  }
+  return {formatVersion:4,...base,stockLedgers,costingVersions};}
  return {formatVersion:3,...base,stockLedgers};
 }
 function full(input:unknown):FullBackup{const value=validateBackup(input);if(value.formatVersion===1)throw fail();return value;}
@@ -281,7 +296,7 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    // Preserve the established ability to confirm an unchanged historical
    // order despite incomplete directory history, but only on a stockless
    // database. No other validation errors or tracked attempts are relaxed.
-   if(request.command.action.type!=='confirm'||raw.costingRows.length||raw.value.stockLedgers.length||request.scope?.some(binding=>binding.mode==='tracked'))throw error;
+   if(request.command.action.type!=='confirm'||raw.costingRows.length||hasCostingReceipt(raw.value.directoryOperations)||raw.value.stockLedgers.length||request.scope?.some(binding=>binding.mode==='tracked'))throw error;
    currentGeneration(raw.generation,generation());assertSize(raw.value);
    // Directory validation normally precedes order validation. In this one
    // fallback the directory failure cannot hide already recorded stock
@@ -309,8 +324,27 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    });
   }),
  };
+ async function costingApplication(original:CostingApplication,write:boolean):Promise<CostingApplicationView>{
+  const command=structuredClone(original);
+  return run(write,(tx,current,finish)=>{
+   currentGeneration(current.generation,command.generation);
+   const v=current.value,history=applicationHistory(v.directoryOperations,command.catalogId);
+   const allocated=v.directoryOperations.some(row=>obj(row)&&row.opId===command.opId);
+   const {replayed,...view}=planCostingApplication(command,v.state.workspace?.id??null,costingVersions(v),catalogMap(v.directoryRecords),history,allocated);
+   if(!replayed){const {receipt,envelope}=applicationProjection(v.directoryRecords,view.after,view.ref,command.opId);
+    validateReplacementProjection(v,{records:[envelope],receipts:[receipt]});
+    if(write){const records=tx.objectStore(DIRECTORY_STORES[0]);if(view.before)records.put(envelope);else records.add(envelope);tx.objectStore(DIRECTORY_STORES[1]).add(receipt);}
+   }
+   finish(view);
+  });
+ }
  return {
   replacementAccess,stockOrderAccess,
+  previewLocalCostingApplication:(command:CostingApplication)=>costingApplication(command,false),
+  applyLocalCostingToCatalog:async(command:CostingApplication)=>(await costingApplication(command,true)).after,
+  readLocalCatalogCosting:(id:string,revision:number)=>run<CostingRef|null>(false,(_tx,current,finish)=>{
+   finish(effectiveCostRef(applicationHistory(current.value.directoryOperations,costingId(id)),nonNegativeInteger(revision,'Версия карточки')));
+  }),
   exportFullBackup:()=>run<FullBackup>(false,(_tx,current,finish)=>finish(current.value)),
   saveLocalCosting:async(original:CostingInput,expectedRevision:number|null,opId:string)=>{
    const input=structuredClone(original);

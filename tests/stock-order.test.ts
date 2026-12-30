@@ -18,7 +18,7 @@ const confirm=(s:LocalStore,o:Order)=>s.applyLocalOrder(command(o,`confirm-${o.i
 async function seed(f=new IDBFactory()){const s=await open(f);await s.updateState(w=>createWorkspace(w,'biz','QA','universal'));const item=await s.createLocalCatalogItem(sku(),'catalog-create');return {s,item};}
 const summary=async(s:LocalStore,id='sku')=>stockSummary((await s.readLocalStock(id))!);
 const balance=async(s:LocalStore,id='sku')=>{const x=await summary(s,id);return [x.physicalMilli,x.reservedMilli,x.availableMilli,x.shortMilli];};
-function rawOpen(f:IDBFactory):Promise<IDBDatabase>{const r=f.open(DB,6);return new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});}
+function rawOpen(f:IDBFactory):Promise<IDBDatabase>{const r=f.open(DB);return new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});}
 
 test('10×100, receive500, fulfill4 and cancel6 atomically reserve/debit/release; cash refund does not return stock',async()=>{
  const {s,item}=await seed();await start(s);const draft=await order(s,'one',[line('line',item)]);

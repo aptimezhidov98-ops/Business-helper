@@ -20,7 +20,7 @@ const ledger=(s:LocalStore,id='sku')=>s.readLocalStock(id) as Promise<StockLedge
 const ret=(o:Order,l:StockLedger,opId:string,quantityMilli:number,lineId='line')=>({...l.scope,opId,expectedRevision:l.events.length,expectedOrderRevision:o.revision,orderId:o.id,lineId,quantityMilli});
 async function seed(f=new IDBFactory()){const s=await open(f);await s.updateState(w=>createWorkspace(w,'biz','QA','universal'));const item=await s.createLocalCatalogItem(sku(),'catalog-create');return {s,item};}
 const balance=async(s:LocalStore,id='sku')=>{const x=stockSummary(await ledger(s,id));return [x.physicalMilli,x.reservedMilli,x.availableMilli,x.shortMilli];};
-function rawOpen(f:IDBFactory):Promise<IDBDatabase>{const r=f.open(DB,6);return new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});}
+function rawOpen(f:IDBFactory):Promise<IDBDatabase>{const r=f.open(DB);return new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});}
 
 test('physical return after partial issue/cancel replenishes FIFO shortage, without financial refund, reopening or modifying order receipts',async()=>{
  const {s,item}=await seed();await start(s);let o=await confirm(s,await order(s,'first',[line('line',item)]));o=await s.applyLocalOrder(command(o,'pay',{type:'receive',amount:50000}));

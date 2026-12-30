@@ -1,11 +1,18 @@
 import {calculateCosting,type CostingInput,type CostingLineInput,type CostingSnapshot} from '../../../packages/domain/src/costing.ts';
-import type {CatalogItem} from '../../../packages/domain/src/catalog.ts';
+import {createCatalogItem,type CatalogItem} from '../../../packages/domain/src/catalog.ts';
 import {nonNegativeInteger} from '../../../packages/domain/src/money.ts';
 
 // One immutable row is both the version and its operation identity. No duplicate head or receipt.
 export const COSTING_STORE='costing_versions';
 export type CostingVersion={readonly opId:string;readonly snapshot:CostingSnapshot};
+export type CostingRef={readonly costingId:string;readonly costingRevision:number};
+export type CostingApplication=CostingRef & {readonly businessId:string;readonly generation:number;readonly catalogId:string;readonly opId:string} & (
+ {readonly expectedRevision:null;readonly newName:string}|{readonly expectedRevision:number;readonly newName?:never});
+export type CostingApplicationView={readonly before:CatalogItem|null;readonly after:CatalogItem;readonly ref:CostingRef};
 export interface LocalCostingStore{
+ previewLocalCostingApplication(command:CostingApplication):Promise<CostingApplicationView>;
+ applyLocalCostingToCatalog(command:CostingApplication):Promise<CatalogItem>;
+ readLocalCatalogCosting(id:string,revision:number):Promise<CostingRef|null>;
  saveLocalCosting(input:CostingInput,expectedRevision:number|null,opId:string):Promise<CostingSnapshot>;
  readLocalCosting(id:string,revision?:number):Promise<CostingSnapshot|null>;
  readLocalCostingVersions(id:string):Promise<readonly CostingSnapshot[]>;
@@ -65,4 +72,42 @@ export function planCostingVersion(versions:readonly CostingVersion[],businessId
  // New version only: validate against actual current catalog items. Historical replay above uses the already validated stored evidence.
  let verified:CostingSnapshot;try{verified=recompute(snapshot,(id,revision)=>{const item=catalog.get(id);return item?.revision===revision?item:undefined;});}catch{throw new Error('Источник каталога изменился или недоступен. Выберите актуальную карточку.');}
  return {row:Object.freeze({opId,snapshot:verified}),replayed:false};
+}
+
+export function sameCostFields(a:CatalogItem,b:CatalogItem):boolean{
+ return a.kind===b.kind&&a.unit===b.unit&&a.unitCost===b.unitCost&&a.unitPrice===b.unitPrice&&equal(a.priceRule,b.priceRule);
+}
+export function assertAppliedCost(item:CatalogItem,snapshot:CostingSnapshot|undefined,previous:CatalogItem|null):void{
+ if(!snapshot||item.businessId!==snapshot.businessId||item.kind!==snapshot.kind||item.unit!==snapshot.output.unit||!item.active||
+ item.unitCost!==snapshot.result.unitCost||item.unitPrice!==snapshot.result.unitPrice||!equal(item.priceRule,snapshot.priceRule)||
+ (previous&&(!previous.active||previous.kind!==item.kind||previous.unit!==item.unit||previous.name!==item.name)))throw invalid();
+}
+type AppliedHistory=readonly {entry:CatalogItem;ref:CostingRef|null;opId:string}[];
+export function effectiveCostRef(history:AppliedHistory,revision:number):CostingRef|null{
+ let ref:CostingRef|null=null,previous:CatalogItem|null=null;
+ for(const row of history){if(row.ref)ref=row.ref;else if(!previous||!sameCostFields(row.entry,previous))ref=null;
+  if(row.entry.revision===revision)return ref;previous=row.entry;
+ }
+ return null;
+}
+export function planCostingApplication(command:CostingApplication,businessId:string|null,versions:readonly CostingVersion[],catalog:ReadonlyMap<string,CatalogItem>,history:AppliedHistory,allocated:boolean):CostingApplicationView & {replayed:boolean}{
+ const c=command;if(!c||!exact(c,['businessId','generation','costingId','costingRevision','catalogId','expectedRevision','opId',...(c.expectedRevision===null?['newName']:[])]))throw invalid();
+ if(costingId(c.businessId)!==businessId)throw new Error('Расчёт относится к другому бизнесу.');
+ costingId(c.opId);costingId(c.costingId);costingId(c.catalogId);nonNegativeInteger(c.costingRevision,'Версия расчёта');
+ if(c.expectedRevision!==null)nonNegativeInteger(c.expectedRevision,'Версия карточки');
+ if(c.expectedRevision===null&&(typeof c.newName!=='string'||!c.newName||c.newName!==c.newName.trim()||c.newName.length>200))throw new Error('Укажите название новой карточки.');
+ const ref={costingId:c.costingId,costingRevision:c.costingRevision};
+ // An old, exact retry is acknowledged from the stored revision, not the current price or latest source.
+ if(allocated){const old=history.find(r=>r.opId===c.opId);
+  if(!old||!equal(old.ref,ref)||old.entry.revision!==(c.expectedRevision===null?0:c.expectedRevision+1)||(c.expectedRevision===null&&old.entry.name!==c.newName))throw new Error('Идентификатор операции уже занят другими данными.');
+  return {before:history[old.entry.revision-1]?.entry??null,after:old.entry,ref,replayed:true};
+ }
+ const latest=versions.filter(v=>v.snapshot.id===c.costingId).at(-1)?.snapshot;
+ if(!latest||latest.revision!==c.costingRevision)throw new Error('Версия расчёта изменилась. Выберите последний сохранённый расчёт.');
+ for(const {rate} of latest.lines)if(rate.kind==='catalog'){const source=catalog.get(rate.source.catalogId);if(!source?.active||source.revision!==rate.source.catalogVersion)throw new Error('Источник каталога изменился. Сохраните новую версию расчёта.');}
+ const before=catalog.get(c.catalogId)??null;
+ if((before?.revision??null)!==c.expectedRevision)throw new Error('Версия карточки изменилась. Проверьте текущие данные.');
+ if(before&&(!before.active||before.kind!==latest.kind||before.unit!==latest.output.unit))throw new Error('Выберите активную карточку того же вида с той же единицей измерения.');
+ const after={...createCatalogItem({businessId:c.businessId,id:c.catalogId,name:before?.name??c.newName!,kind:latest.kind,unit:latest.output.unit,unitCost:latest.result.unitCost,priceRule:latest.priceRule}),revision:nonNegativeInteger((before?.revision??-1)+1,'Версия карточки')};
+ assertAppliedCost(after,latest,before);return {before,after,ref,replayed:false};
 }

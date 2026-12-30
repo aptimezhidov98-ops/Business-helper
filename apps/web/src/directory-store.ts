@@ -1,4 +1,5 @@
 import type {TransactionGuard,DirectoryReplacementPin,DirectoryReplacementBackupAccess} from './local-backup.ts';
+import type {CostingRef} from './costing-store.ts';
 import { createClient,type Client,type ClientInput } from '../../../packages/domain/src/clients.ts';
 import { createCatalogItem,type CatalogItem,type CatalogInput,type PriceRule } from '../../../packages/domain/src/catalog.ts';
 import { nonNegativeInteger,positiveInteger } from '../../../packages/domain/src/money.ts';
@@ -66,29 +67,33 @@ function priceTuple(rule:PriceRule):readonly unknown[]{
   case 'fixed_profit':return [rule.kind,rule.profit];
  }
 }
-function fingerprint(kind:Kind,entry:Entry):string{
+function fingerprint(kind:Kind,entry:Entry,ref:CostingRef|null=null):string{
  const root=[kind,entry.businessId,entry.id,entry.revision,entry.name];
  if(kind==='client'&&'phone'in entry)return JSON.stringify([...root,entry.phone,entry.contact,entry.note]);
- if(kind==='catalog'&&'priceRule'in entry)return JSON.stringify([...root,entry.kind,entry.unit,entry.active,entry.unitCost,entry.unitPrice,priceTuple(entry.priceRule)]);
+ if(kind==='catalog'&&'priceRule'in entry)return JSON.stringify([...root,entry.kind,entry.unit,entry.active,entry.unitCost,entry.unitPrice,priceTuple(entry.priceRule),...(ref?[['costing_apply_v1',ref.costingId,ref.costingRevision]]:[])]);
  throw integrity();
 }
-function decodeFingerprint(kind:Kind,value:string):Entry{
+function decodeFingerprint(kind:Kind,value:string):{entry:Entry;ref:CostingRef|null}{
  try{
   const row:unknown=JSON.parse(value);
   if(!Array.isArray(row)||row[0]!==kind)throw integrity();
-  const [,businessId,id,revision,name]=row;
-  let entry:Entry;
+  const [,businessId,entityId,revision,name]=row;
+  let entry:Entry,ref:CostingRef|null=null;
   if(kind==='client'&&row.length===8){
-   entry=canonical(kind,{businessId,id,revision,name,phone:row[5],contact:row[6],note:row[7]});
-  }else if(kind==='catalog'&&row.length===11){
+   entry=canonical(kind,{businessId,id:entityId,revision,name,phone:row[5],contact:row[6],note:row[7]});
+  }else if(kind==='catalog'&&(row.length===11||row.length===12)){
+   if(row.length===12){
+    const tag:unknown=row[11];if(!Array.isArray(tag)||tag.length!==3||tag[0]!=='costing_apply_v1')throw integrity();
+    ref={costingId:id(tag[1]),costingRevision:nonNegativeInteger(tag[2],'Версия расчёта')};
+   }
    const rule:unknown=row[10];
    if(!Array.isArray(rule)||rule.length!==2)throw integrity();
    const priceRule=rule[0]==='manual'?{kind:rule[0],unitPrice:rule[1]}:rule[0]==='markup'?{kind:rule[0],basisPoints:rule[1]}:rule[0]==='fixed_profit'?{kind:rule[0],profit:rule[1]}:null;
    if(!priceRule)throw integrity();
-   entry=canonical(kind,{businessId,id,revision,name,kind:row[5],unit:row[6],active:row[7],unitCost:row[8],unitPrice:row[9],priceRule});
+   entry=canonical(kind,{businessId,id:entityId,revision,name,kind:row[5],unit:row[6],active:row[7],unitCost:row[8],unitPrice:row[9],priceRule});
   }else throw integrity();
-  if(fingerprint(kind,entry)!==value)throw integrity();
-  return entry;
+  if(fingerprint(kind,entry,ref)!==value)throw integrity();
+  return {entry,ref};
  }catch{throw integrity();}
 }
 function validateEnvelope<K extends Kind>(kind:K,businessId:string,entityId:string,value:unknown,receipts:readonly unknown[]):{envelope:Envelope;entry:EntryByKind[K]}{
@@ -101,7 +106,8 @@ function validateEnvelope<K extends Kind>(kind:K,businessId:string,entityId:stri
   let revision:number,opId:string;
   try{revision=nonNegativeInteger(row.revision,'Версия');opId=id(row.opId);}catch{throw integrity();}
   if(revision>entry.revision||history.has(revision)||ids.has(opId))throw integrity();
-  const historical=decodeFingerprint(kind,row.fingerprint);
+  const historical=decodeFingerprint(kind,row.fingerprint).entry;
+  if(revision===entry.revision&&!sameShape(historical,entry))throw integrity();
   if(historical.businessId!==businessId||historical.id!==entityId||historical.revision!==revision)throw integrity();
   history.set(revision,{businessId,kind,entityId,opId,revision,fingerprint:row.fingerprint});ids.add(opId);
  }
@@ -111,7 +117,6 @@ function validateEnvelope<K extends Kind>(kind:K,businessId:string,entityId:stri
   if(!receipt||value.operationKeys[revision]!==operationKey(businessId,receipt.opId))throw integrity();
   operationKeys.push(operationKey(businessId,receipt.opId));
  }
- if(history.get(entry.revision)?.fingerprint!==fingerprint(kind,entry))throw integrity();
  return {envelope:{businessId,kind,entityId,operationKeys,record:entry},entry};
 }
 function wantedEntry<K extends Kind>(kind:K,input:InputByKind[K],expected:number|null):EntryByKind[K]{
@@ -128,7 +133,7 @@ function wantedEntry<K extends Kind>(kind:K,input:InputByKind[K],expected:number
 }
 
 /** Full archives use the existing record/receipt validation, including historical source versions. */
-export function validateDirectoryArchive(businessId:string|null,records:readonly unknown[],receipts:readonly unknown[]):ReadonlyMap<string,Entry>{
+export function validateDirectoryArchive(businessId:string|null,records:readonly unknown[],receipts:readonly unknown[],applied?:(item:CatalogItem,ref:CostingRef)=>void):ReadonlyMap<string,Entry>{
  const history=new Map<string,Entry>(),groups=new Map<string,unknown[]>(),opIds=new Set<string>(),entities=new Set<string>();
  const entityKey=(kind:Kind,entityId:string)=>JSON.stringify([kind,entityId]);
  for(const row of receipts){
@@ -143,10 +148,31 @@ export function validateDirectoryArchive(businessId:string|null,records:readonly
   if(entities.has(key))throw integrity();entities.add(key);
   const own=groups.get(key)??[];groups.delete(key);
   validateEnvelope(row.kind,businessId,entityId,row,own);
-  for(const raw of own){const receipt=raw as Receipt;const entry=decodeFingerprint(row.kind,receipt.fingerprint);history.set(JSON.stringify([row.kind,entityId,entry.revision]),entry);}
+  for(const raw of own){const receipt=raw as Receipt;const {entry,ref}=decodeFingerprint(row.kind,receipt.fingerprint);if(ref){if(!applied||!('priceRule'in entry))throw integrity();applied(entry,ref);}history.set(JSON.stringify([row.kind,entityId,entry.revision]),entry);}
  }
  if(groups.size)throw integrity();
  return history;
+}
+
+// Only used after full archive validation. Ordinary directory inputs cannot manufacture a costing tag.
+// The legacy stockless fallback cannot ignore a positive witness of costing, even if its store was damaged.
+export function hasCostingReceipt(rows:readonly unknown[]):boolean{
+ return rows.some(raw=>{
+  if(!obj(raw)||raw.kind!=='catalog'||typeof raw.fingerprint!=='string')return false;
+  try{const row:unknown=JSON.parse(raw.fingerprint);return Array.isArray(row)&&row.length>11;}catch{return false;}
+ });
+}
+export function applicationHistory(receipts:readonly unknown[],entityId:string){
+ return (receipts as readonly Receipt[]).filter(r=>r.kind==='catalog'&&r.entityId===entityId).sort((a,b)=>a.revision-b.revision).map(r=>{
+  const decoded=decodeFingerprint('catalog',r.fingerprint);return {entry:decoded.entry as CatalogItem,ref:decoded.ref,opId:r.opId};
+ });
+}
+export function applicationProjection(records:readonly unknown[],next:CatalogItem,ref:CostingRef,opId:string){
+ const key=operationKey(next.businessId,id(opId));
+ const previous=(records as readonly Envelope[]).find(e=>e.kind==='catalog'&&e.entityId===next.id);
+ const envelope:Envelope={businessId:next.businessId,kind:'catalog',entityId:next.id,operationKeys:[...(previous?.operationKeys??[]),key],record:next};
+ const receipt:Receipt={businessId:next.businessId,kind:'catalog',entityId:next.id,opId,revision:next.revision,fingerprint:fingerprint('catalog',next,ref)};
+ return {envelope,receipt};
 }
 
 export interface LocalDirectoryStore{
