@@ -1,5 +1,5 @@
 import { useEffect,useLayoutEffect,useRef,useState,type FormEvent } from 'react';
-import { applyOrderCommand,createOrder,orderActionFingerprint,orderSummary,type Order,type OrderAction,type OrderCommand,type Unit } from '../../../packages/domain/src/orders.ts';
+import { applyOrderCommand,createOrder,orderActionFingerprint,orderSummary,canArchiveOrder,archiveObligations,type Order,type OrderAction,type OrderCommand,type Unit } from '../../../packages/domain/src/orders.ts';
 import type {CostingSnapshot} from '../../../packages/domain/src/costing.ts';
 import {demandQuantityDisplay,type DemandAmount,type DemandSource,type UnresolvedDemand,type DraftComponentDemand} from './component-demand.ts';
 import {approveMaterialPlan,materialProductionNorm,prepareMaterialMovement} from './material-order.ts';
@@ -35,6 +35,11 @@ const errorText=(e:unknown)=>e instanceof Error?e.message:'Не удалось �
 const unitEntries=Object.entries(UNITS) as [Unit,string][];
 
 const clientCaption=(value:Pick<OrderForm,'clientId'|'clientSnapshot'>)=>value.clientSnapshot?`${value.clientSnapshot.name} · данные на момент выбора (версия ${value.clientSnapshot.clientRevision})`:value.clientId?`Имя не сохранено (старая ссылка ${value.clientId})`:'Не указан';
+function archivedBalance(order:Order):string{
+ const due=archiveObligations(order);if(!due)return '';
+ if(due.remainingDue===null||due.refundDue===null)return 'Сумма задолженности или возврата не определена.';
+ return [due.remainingDue>0?'Осталось получить: '+formatMoney(due.remainingDue)+'.':'',due.refundDue>0?'Нужно вернуть: '+formatMoney(due.refundDue)+'.':''].filter(Boolean).join(' ');
+}
 function costingAmount(amount:number|null){return amount===null?'Неизвестно':formatMoney(amount);}
 function savedCostingDetails(snapshot:CostingSnapshot){return <div className="notice"><p>Выход партии: {formatQuantity(snapshot.output.quantityMilli)} {UNITS[snapshot.output.unit]}.</p><p>Себестоимость единицы расчёта: {costingAmount(snapshot.result.unitCost)} · Цена единицы расчёта: {costingAmount(snapshot.result.unitPrice)}.</p><p>Накладные затраты: {costingAmount(snapshot.result.overheadCost)}.</p>{snapshot.lines.map(row=><p key={row.id}><strong>{row.label}</strong> · {formatQuantity(row.consumed.quantityMilli)} {UNITS[row.consumed.unit]} · Затраты: {costingAmount(row.cost)}</p>)}<p className="muted">Это сохранённый состав партии при выборе карточки, не расход по заказу. Цена и себестоимость самого заказа остаются сохранёнными отдельно.</p></div>;}
 function demandText(value:DemandAmount,unit:Unit){return demandQuantityDisplay(value)+' '+UNITS[unit];}
@@ -98,7 +103,9 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
  const snapshotStore=useRef<LocalStore|null>(null);
  const returnPending=useRef<StockReturnCommand|null>(null),stockRef=useRef<OrderStockSnapshot|null>(null),stockSeq=useRef(0);
  const [stockSnapshot,setStockSnapshot]=useState<OrderStockSnapshot|null>(null),[stockLoading,setStockLoading]=useState(false),[stockError,setStockError]=useState(''),[stockEpoch,setStockEpoch]=useState(0);
- const [failedCommand,setFailedCommand]=useState<OrderCommand|null>(null);
+ const [failedCommand,setFailedCommandState]=useState<OrderCommand|null>(null);
+ const failedCommandRef=useRef<OrderCommand|null>(null);
+ function setFailedCommand(next:OrderCommand|null){failedCommandRef.current=next;setFailedCommandState(next);}
  const [failedCreate,setFailedCreateState]=useState<CreateAttempt|null>(null);
  // A retry is authorized only while its exact unresolved attempt is current.
  // Retire it synchronously on rejection, confirmed success or scope change.
@@ -144,7 +151,7 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   }
   void refresh();
   const focus=()=>void refresh();window.addEventListener('focus',focus);
-  return ()=>{loadSeq.current++;failedCreateRef.current=null;channel.current?.close();channel.current=null;window.removeEventListener('focus',focus);};
+  return ()=>{loadSeq.current++;failedCreateRef.current=null;failedCommandRef.current=null;channel.current?.close();channel.current=null;window.removeEventListener('focus',focus);};
  },[scope]);
  async function refreshSources(){
   if(!scopeCurrent()||demo)return;
@@ -186,8 +193,8 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   setSourceConflict(error);setSourceConflictLines(error.sourceKind==='catalog'?(error.affectedLineIds!==undefined?[...error.affectedLineIds]:editing?affectedCatalogLineIds(editing.form,editing.existing,error.sourceId):[]):[]);setFailedCommand(null);setFailedCreate(null);
   setError(error.message+' Заказ не изменён. Обновите справочник, явно выберите источник заново или отвяжите его.');
  }
- async function runCommand(command:OrderCommand):Promise<boolean>{
-  if(returnPending.current||returnForm||!begin())return false;
+ async function runCommand(command:OrderCommand,retry=false):Promise<boolean>{
+  if((retry?failedCommandRef.current!==command:failedCommandRef.current!==null)||failedCreateRef.current||returnPending.current||returnForm||!begin())return false;
   try{
    let next:Order;
    if(demo){
@@ -207,7 +214,7 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   return {businessId,orderId:o.id,opId,expectedRevision:o.revision,action};
  }
  async function reviewFailed(){
-  if(!failedCommand||!store||busyRef.current||isParentBusy())return;
+  if(!failedCommand||failedCommandRef.current!==failedCommand||!store||busyRef.current||isParentBusy())return;
   if(!begin())return;
   try{
    const actual=await store.readLocalOrder(failedCommand.orderId);
@@ -234,7 +241,7 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   }catch(e){if(scopeCurrent())setError(errorText(e));}
   finally{end();}
  }
- function formEditable(){return scopeCurrent()&&listCurrent&&!isParentBusy()&&!busyRef.current&&!returnPending.current&&!failedCommand&&!failedCreateRef.current;}
+ function formEditable(){return scopeCurrent()&&listCurrent&&!isParentBusy()&&!busyRef.current&&!returnPending.current&&!failedCommandRef.current&&!failedCreateRef.current;}
  function actionEditable(form:ActionForm){return actionFormRef.current===form&&formEditable();}
  function cancelAction(form:ActionForm){if(actionEditable(form))setActionForm(null);}
  function changeActionValue(form:ActionForm,value:string,resetEntries=false){if(actionEditable(form))setActionForm({...form,value,...(resetEntries?{entries:{}}:{})});}
@@ -334,6 +341,13 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   }catch(e){setError(errorText(e));}
  }
  const selected=orders.find(o=>o.id===selectedId)??null;
+ function changeArchive(value:boolean){
+  if(!selected||!formEditable()||editingRef.current||actionFormRef.current||returnForm||selectedIdRef.current!==selected.id)return;
+  if(value?!canArchiveOrder(selected):!selected.archived)return;
+  const obligations=value?archiveObligations(selected):null;
+  if(obligations&&!window.confirm(archivedBalance(selected)+' Архив не удаляет задолженность, оплату или возврат. Переместить заказ в архив?'))return;
+  void runCommand(commandFor(selected,{type:'set_archived',archived:value,...(obligations?{acknowledgedObligations:obligations}:{})}));
+ }
  useEffect(()=>{
   invalidateStock();setStockError('');
   if(!listCurrent||!selected||editingSources||demo||!store){setStockLoading(false);return;}
@@ -361,7 +375,7 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
  }
  function clearPhysicalReturn(){returnPending.current=null;setFailedReturn(null);setReturnForm(null);}
  async function runPhysicalReturn(command:StockReturnCommand){
-  if(failedCommand||failedCreateRef.current||returnPending.current&&returnPending.current!==command||!begin())return;
+  if(failedCommandRef.current||failedCreateRef.current||returnPending.current&&returnPending.current!==command||!begin())return;
   returnPending.current=command;setFailedReturn(command);
   try{
    if(!store||demo)throw new Error('Локальные данные склада недоступны.');
@@ -446,12 +460,12 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
  }
  function orderCard(o:Order){
   const summary=orderSummary(o);
-  return <article className="card order-card" key={o.id}><div className="order-top"><div><h2>{o.title}</h2><p className="muted">{o.dueDate?'Срок: '+o.dueDate:'Срок не установлен'}</p>{o.clientId!==null&&<p className="muted">Клиент: {clientCaption(o)}</p>}</div><span className="status">{STATUS_LABEL[o.status]}</span></div><strong>{displayAmount(summary.total)}</strong><p className="muted">Получено: {formatMoney(summary.received)}{summary.refunded>0?' · Возвращено '+formatMoney(summary.refunded):''}</p><button className="btn secondary" onClick={()=>openOrder(o)} aria-label={'Открыть заказ: '+o.title}>Подробнее</button></article>;
+  return <article className="card order-card" key={o.id}><div className="order-top"><div><h2>{o.title}</h2><p className="muted">{o.dueDate?'Срок: '+o.dueDate:'Срок не установлен'}</p>{o.clientId!==null&&<p className="muted">Клиент: {clientCaption(o)}</p>}</div><span className="status">{STATUS_LABEL[o.status]}{o.archived?' · Архив':''}</span></div><strong>{displayAmount(summary.total)}</strong><p className="muted">Получено: {formatMoney(summary.received)}{summary.refunded>0?' · Возвращено '+formatMoney(summary.refunded):''}</p><button className="btn secondary" onClick={()=>openOrder(o)} aria-label={'Открыть заказ: '+o.title}>Подробнее</button></article>;
  }
  if(!listCurrent)return <><div className="heading"><h1>Заказы</h1></div>{activeScope.current===scope&&!loading&&loadError?<div className="notice error" role="alert">{loadError}<button className="btn secondary" onClick={()=>void refresh()}>Повторить загрузку</button></div>:<p role="status">Загружаем заказы…</p>}</>;
  const affectedPositions=editing?.form.lines.flatMap((line,index)=>sourceConflictLines.includes(line.id)?[`${index+1}: ${line.catalogSnapshot?.name??line.label}`]:[])??[];
  const sourceConflictCaption=sourceConflict?.sourceKind==='client'?`Клиент: ${editing?.form.clientSnapshot?.name??'выбранная запись'}`:affectedPositions.length?`Позиции: ${affectedPositions.join(', ')}`:'';
- const alerts=<>{error&&<div className="notice error" role="alert">{error}</div>}{success&&<div className="notice" role="status">{success}</div>}{sourceConflict&&<div className="notice"><strong>Источник требует проверки</strong>{sourceConflictCaption&&<p>{sourceConflictCaption}</p>}<p>Обновление списка не меняет выбранный снимок и согласованную цену. Выберите источник заново или явно отвяжите его.</p><button type="button" className="btn secondary" disabled={parentBusy||busy||choices.loading} onClick={()=>void refreshSources()}>Обновить справочники</button></div>}{failedCommand&&<section className="card"><h2>Проверьте сохранение</h2><p className="muted">Не отправляйте новую операцию, пока не проверена предыдущая.</p><div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void runCommand(failedCommand)}>Повторить ту же операцию</button>{!demo&&<button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void reviewFailed()}>Сверить с базой</button>}</div></section>}{failedCreate&&<section className="card"><h2>{failedCreate.received!==undefined?'Проверьте сохранение быстрой продажи':'Проверьте создание заказа'}</h2><p className="muted">Результат не подтверждён. Повтор с теми же данными не создаст второй заказ.</p><button type="button" className="btn secondary" disabled={parentBusy||busy} onClick={()=>void executeCreate(failedCreate,true)}>Повторить ту же операцию</button></section>}{failedReturn&&busy&&<p role="status">Проверяем или сохраняем физический возврат…</p>}{failedReturn&&!busy&&<section className="card"><h2>Проверьте физический возврат</h2><p>Результат записи склада не подтверждён. Не создавайте другой возврат до проверки.</p><div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void runPhysicalReturn(failedReturn)}>Повторить тот же физический возврат</button><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void reviewPhysicalReturn()}>Сверить возврат с базой</button></div></section>}</>;
+ const alerts=<>{error&&<div className="notice error" role="alert">{error}</div>}{success&&<div className="notice" role="status">{success}</div>}{sourceConflict&&<div className="notice"><strong>Источник требует проверки</strong>{sourceConflictCaption&&<p>{sourceConflictCaption}</p>}<p>Обновление списка не меняет выбранный снимок и согласованную цену. Выберите источник заново или явно отвяжите его.</p><button type="button" className="btn secondary" disabled={parentBusy||busy||choices.loading} onClick={()=>void refreshSources()}>Обновить справочники</button></div>}{failedCommand&&<section className="card"><h2>Проверьте сохранение</h2><p className="muted">Не отправляйте новую операцию, пока не проверена предыдущая.</p><div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void runCommand(failedCommand,true)}>Повторить ту же операцию</button>{!demo&&<button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void reviewFailed()}>Сверить с базой</button>}</div></section>}{failedCreate&&<section className="card"><h2>{failedCreate.received!==undefined?'Проверьте сохранение быстрой продажи':'Проверьте создание заказа'}</h2><p className="muted">Результат не подтверждён. Повтор с теми же данными не создаст второй заказ.</p><button type="button" className="btn secondary" disabled={parentBusy||busy} onClick={()=>void executeCreate(failedCreate,true)}>Повторить ту же операцию</button></section>}{failedReturn&&busy&&<p role="status">Проверяем или сохраняем физический возврат…</p>}{failedReturn&&!busy&&<section className="card"><h2>Проверьте физический возврат</h2><p>Результат записи склада не подтверждён. Не создавайте другой возврат до проверки.</p><div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void runPhysicalReturn(failedReturn)}>Повторить тот же физический возврат</button><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void reviewPhysicalReturn()}>Сверить возврат с базой</button></div></section>}</>;
  const locked=parentBusy||busy||!!failedCommand||!!failedCreate||!!failedReturn;
 
  if(editConflict){
@@ -510,13 +524,15 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
  }
  if(selected){
   const s=orderSummary(selected);
-  return <><div className="heading"><div><p className="eyebrow">{STATUS_LABEL[selected.status]}</p><h1>{selected.title}</h1><p className="muted">{selected.dueDate?'Срок: '+selected.dueDate:'Срок не установлен'}</p>{selected.clientId!==null&&<p className="muted">Клиент: {clientCaption(selected)}</p>}</div><button className="btn secondary" disabled={locked} onClick={()=>{if(!formEditable()||editingRef.current||selectedIdRef.current!==selected.id)return;if((actionFormRef.current||returnForm)&&!window.confirm('Отменить заполненное действие?'))return;invalidateStock();setSelectedId(null);setActionForm(null);setReturnForm(null);}}>К списку</button></div>{alerts}
+  return <><div className="heading"><div><p className="eyebrow">{STATUS_LABEL[selected.status]}{selected.archived?' · Архив':''}</p><h1>{selected.title}</h1><p className="muted">{selected.dueDate?'Срок: '+selected.dueDate:'Срок не установлен'}</p>{selected.clientId!==null&&<p className="muted">Клиент: {clientCaption(selected)}</p>}</div><button className="btn secondary" disabled={locked} onClick={()=>{if(!formEditable()||editingRef.current||selectedIdRef.current!==selected.id)return;if((actionFormRef.current||returnForm)&&!window.confirm('Отменить заполненное действие?'))return;invalidateStock();setSelectedId(null);setActionForm(null);setReturnForm(null);}}>К списку</button></div>{alerts}
   <section className="card"><h2>Расчёты</h2><div className="order-metrics"><div><span>{selected.confirmed?'Стоимость':'Предварительная стоимость'}</span><strong>{displayAmount(s.total)}</strong></div>{selected.confirmed&&<><div><span>Получено</span><strong>{formatMoney(s.received)}</strong></div><div><span>Возвращено</span><strong>{formatMoney(s.refunded)}</strong></div><div><span>Осталось получить</span><strong>{s.remainingDue===null?'Неизвестно':formatMoney(s.remainingDue)}</strong></div>{s.refundDue!==null&&s.refundDue>0&&<div className="refund"><span>Нужно вернуть</span><strong>{formatMoney(s.refundDue)}</strong></div>}<div><span>Прибыль по выполненному</span><strong>{!selected.lines.some(l=>l.fulfilledMilli>0)?'Нет выполнения':s.recognizedProfit===null?'Неизвестна':formatMoney(s.recognizedProfit)}</strong></div></>}</div>
   <div className="actions">{selected.status==='draft'?<><button className="btn" disabled={locked||!!actionForm||!!returnForm||stockLoading} onClick={confirmSelected}>Подтвердить заказ</button><button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>openEdit(selected,false)}>Изменить черновик</button></>:<>
     {s.remainingDue!==null&&s.remainingDue>0&&<button className="btn" disabled={locked||!!actionForm||!!returnForm} onClick={()=>openAction('receive',formatMoney(s.remainingDue!).replace(' ₽',''))}>Записать полученную оплату</button>}
     {s.refundDue!==null&&s.refundDue>0&&<button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>openAction('refund',formatMoney(s.refundDue!).replace(' ₽',''))}>Записать возврат денег</button>}
     <button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>openEdit(selected,true)}>Изменить детали</button>
-  </>}<button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>void openRepeat(selected)}>Повторить заказ</button></div></section>
+  </>}<button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>void openRepeat(selected)}>Повторить заказ</button>{selected.archived?<button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>changeArchive(false)}>Вернуть в список</button>:canArchiveOrder(selected)?<button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>changeArchive(true)}>Переместить в архив</button>:null}</div>
+  {selected.archived?<p className="muted">Заказ в архиве. Данные, оплаты и складские движения сохранены.</p>:canArchiveOrder(selected)?<p className="muted">Архив скрывает заказ из обычного списка и доски, не удаляя данные.</p>:null}
+  {(selected.archived||canArchiveOrder(selected))&&archivedBalance(selected)&&<p className="notice">{archivedBalance(selected)} Заказ учитывается в финансах, оплату и возврат можно записать из архивной карточки.</p>}</section>
   {actionForm&&<section className="card order-action" ref={actionRef}><h2 tabIndex={-1}>{actionLabels[actionForm.kind]}</h2>{actionForm.intent.expectedRevision!==selected.revision&&<div className="notice error" role="alert">Заказ изменился. Действие не будет применено к новой версии, пока не откроете его заново.</div>}{actionForm.lineId&&<p><strong>{selected.lines.find(l=>l.id===actionForm.lineId)?.label}</strong> · {selected.lines.find(l=>l.id===actionForm.lineId)?UNITS[selected.lines.find(l=>l.id===actionForm.lineId)!.unit]:''} · Остаток: {formatQuantity(selected.lines.filter(l=>l.id===actionForm.lineId).reduce((sum,l)=>sum+l.quantityMilli-l.fulfilledMilli-l.cancelledMilli,0))}</p>}<form className="form" onSubmit={submitAction}>
    {staleMaterial&&<p className="notice error">Заказ или склад изменился. Закройте действие и откройте его заново.</p>}
    {actionForm.kind==='confirm_materials'?<>
@@ -562,7 +578,7 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
  return <><div className="heading"><div><h1>Заказы</h1><p className="muted">{demo?'Демо-заказы не затрагивают реальный бизнес.':'Локальный журнал заказов и оплат'}</p></div><div className="actions">{orders.length>0&&<button className="btn" disabled={parentBusy||loading||!!loadError||busy} onClick={openNew}>+ Новый заказ</button>}{!demo&&<button className="btn secondary" disabled={parentBusy||loading||!!loadError||busy} onClick={openQuickSale}>+ Быстрая продажа</button>}</div></div>{alerts}
  {loadError&&<div className="notice error" role="alert">{loadError}<button className="btn secondary" onClick={()=>void refresh()}>Повторить загрузку</button></div>}
  {loading&&<p role="status">Загружаем заказы…</p>}
- {!loading&&!loadError&&<><section className="card order-filter"><div className="actions"><button className="btn secondary" aria-pressed={mode==='list'} onClick={()=>setMode('list')}>Список</button><button className="btn secondary" aria-pressed={mode==='board'} onClick={()=>setMode('board')}>Доска</button></div><label>Поиск<input type="search" value={search} onChange={e=>setSearch(e.target.value)} placeholder="Название или позиция"/></label><label>Статус<select value={filter} onChange={e=>setFilter(e.target.value as OrderFilter)}><option value="all">Все заказы</option>{ORDER_STATUSES.map(s=><option key={s.id} value={s.id}>{s.label}</option>)}</select></label></section>
+ {!loading&&!loadError&&<><section className="card order-filter"><div className="actions"><button className="btn secondary" aria-pressed={mode==='list'} onClick={()=>setMode('list')}>Список</button><button className="btn secondary" aria-pressed={mode==='board'} onClick={()=>setMode('board')}>Доска</button></div><label>Поиск<input type="search" value={search} onChange={e=>setSearch(e.target.value)} placeholder="Название или позиция"/></label><label>Статус<select value={filter} onChange={e=>setFilter(e.target.value as OrderFilter)}><option value="all">Все заказы (кроме архива)</option>{ORDER_STATUSES.map(s=><option key={s.id} value={s.id}>{s.label}</option>)}<option value="archive">Архив</option></select></label></section>
  {orders.length===0?<section className="card"><h2>Заказов ещё нет</h2><p className="muted">Создайте первый вручную, даже если у вас пока нет каталога и клиента.</p><button className="btn" disabled={parentBusy||busy} onClick={openNew}>Создать первый заказ</button></section>:!viewOrders.length?<section className="card"><h2>Нет заказов по фильтру</h2></section>:mode==='list'?<div className="grid card-grid">{viewOrders.map(orderCard)}</div>:<div className="order-board">{orderBoard(orders,filter,search).map(col=><section className="order-column" key={col.id}><h2>{col.label} ({col.orders.length})</h2>{col.orders.map(orderCard)}</section>)}</div>}
  </>}</>;
 }

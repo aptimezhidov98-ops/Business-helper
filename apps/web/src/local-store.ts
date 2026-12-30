@@ -32,7 +32,7 @@ const KEY = 'current';
 const DRAFT_KEY = 'setup_draft';
 const journalKey = (revision: number) => 'journal:' + String(revision).padStart(16,'0');
 // Material confirmations retire v7 writers. No rows or stores are rewritten.
-const DB_VERSION = 8;
+const DB_VERSION = 9; // New order archive event; old v8 writers cannot replay it.
 const initialRecord = (): StateRecord => ({ revision: 0, state: initialState() });
 function validateRecord(value: unknown): StateRecord {
   if (typeof value !== 'object' || value === null || !('revision' in value) || !('state' in value) ||

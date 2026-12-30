@@ -50,7 +50,7 @@ test('fixed original v3 envelopes and receipts reopen without new keys or change
  assert.deepEqual(await restored.readLocalOrder(orderId),reopened);
  assert.deepEqual((await restored.exportBackup(2)).orderOperations,archived.orderOperations);
  assert.deepEqual(await restored.createLocalOrder(initial,'create'),reopened);restored.close();
- a.close();const raw=await rawOpen(f,8);assert.deepEqual((await receiptRows(raw)).sort((a:any,b:any)=>a.opId.localeCompare(b.opId)),receipts.sort((a,b)=>a.opId.localeCompare(b.opId)));raw.close();
+ a.close();const raw=await rawOpen(f,9);assert.deepEqual((await receiptRows(raw)).sort((a:any,b:any)=>a.opId.localeCompare(b.opId)),receipts.sort((a,b)=>a.opId.localeCompare(b.opId)));raw.close();
 });
 test('provenance survives canonical local replay and exact retries without repricing',async()=>{
  const f=new IDBFactory(),a=await open(f);await a.updateState(()=>state);
@@ -79,7 +79,7 @@ async function seededSources(f:IDBFactory){
 }
 const linkedInput=(customer:ClientSnapshot,snapshot:CatalogLineSnapshot,id='linked')=>({businessId,id,clientId:customer.clientId,clientSnapshot:customer,lines:[{...line,catalogSnapshot:snapshot}]});
 async function assertNoOrderWrites(f:IDBFactory,a:Awaited<ReturnType<typeof open>>){
- assert.deepEqual(await a.listLocalOrders(),[]);const raw=await rawOpen(f,8);
+ assert.deepEqual(await a.listLocalOrders(),[]);const raw=await rawOpen(f,9);
  try{assert.deepEqual(await receiptRows(raw),[]);}finally{raw.close();}
 }
 test('new links require the current canonical client and active catalog snapshot exactly; failed selections write nothing',async()=>{
@@ -101,7 +101,7 @@ test('new links require the current canonical client and active catalog snapshot
  const valid=await a.createLocalOrder(linkedInput(currentClient,currentCatalog),'try-create');assert.equal(valid.revision,0);assert.equal(orderSummary(valid).total,90000);
  const inactive=await a.updateLocalCatalogItem({...catalogInput,unitCost:60000,priceRule:{kind:'manual',unitPrice:120000},active:false},1,'inactive');
  await assert.rejects(a.createLocalOrder(linkedInput(currentClient,{...currentCatalog,catalogVersion:inactive.revision},'inactive-order'),'inactive-create'));
- assert.deepEqual(await a.listLocalOrders(),[valid]);const raw=await rawOpen(f,8);assert.equal((await receiptRows(raw)).length,1);raw.close();a.close();
+ assert.deepEqual(await a.listLocalOrders(),[valid]);const raw=await rawOpen(f,9);assert.equal((await receiptRows(raw)).length,1);raw.close();a.close();
 });
 test('unchanged stored provenance needs no re-attestation; new line or reselection does, exact retries still return the saved order',async()=>{
  const f=new IDBFactory(),{a,customer,snapshot}=await seededSources(f);
@@ -116,7 +116,7 @@ test('unchanged stored provenance needs no re-attestation; new line or reselecti
  const chosen=await a.applyLocalOrder(reselect);assert.deepEqual(chosen.clientSnapshot,newerClient);assert.deepEqual(chosen.lines[0].catalogSnapshot,newerCatalog);assert.equal(orderSummary(chosen).total,85000);
  await a.updateLocalCatalogItem({...catalogInput,name:'Торт 2',unitCost:60000,priceRule:{kind:'manual',unitPrice:120000},active:false},1,'inactive');
  await a.updateLocalClient({...clientInput,name:'Анна 3'},1,'client-edit-later');
- const raw=await rawOpen(f,8),proto=Object.getPrototypeOf(raw.transaction('directory_records').objectStore('directory_records')) as IDBObjectStore;
+ const raw=await rawOpen(f,9),proto=Object.getPrototypeOf(raw.transaction('directory_records').objectStore('directory_records')) as IDBObjectStore;
  await new Promise<void>((resolve,reject)=>{const tx=raw.transaction('directory_operations','readwrite');tx.objectStore('directory_operations').delete([businessId,'source-catalog']);tx.oncomplete=()=>resolve();tx.onabort=()=>reject(tx.error);});
  await assert.rejects(a.readLocalCatalogItem('catalog'));
  const get=proto.get;let sourceReads=0;
@@ -131,7 +131,7 @@ test('unchanged stored provenance needs no re-attestation; new line or reselecti
 });
 test('actual linked source reads and order/receipt writes share one transaction; interrupted source read rolls back and same ID retries',async()=>{
  const f=new IDBFactory(),{a,customer,snapshot}=await seededSources(f),input=linkedInput(customer,snapshot);
- const raw=await rawOpen(f,8),proto=Object.getPrototypeOf(raw.transaction('directory_records').objectStore('directory_records')) as IDBObjectStore;
+ const raw=await rawOpen(f,9),proto=Object.getPrototypeOf(raw.transaction('directory_records').objectStore('directory_records')) as IDBObjectStore;
  const get=proto.get,add=proto.add;
  proto.get=function(this:IDBObjectStore,...args:Parameters<IDBObjectStore['get']>){const req=get.apply(this,args);if(this.name==='directory_records')this.transaction.abort();return req;};
  try{await assert.rejects(a.createLocalOrder(input,'same-id'),/прервано|abort/i);}finally{proto.get=get;}
@@ -147,7 +147,7 @@ test('actual linked source reads and order/receipt writes share one transaction;
  try{const saved=await a.createLocalOrder(input,'same-id');assert.equal(saved.revision,0);assert.equal(sourceReads,2);assert.equal(writes,2);}finally{proto.get=get;proto.add=add;raw.close();a.close();}
 });
 test('a source with an incomplete directory receipt history cannot attest a new order',async()=>{
- const f=new IDBFactory(),{a,customer,snapshot}=await seededSources(f),raw=await rawOpen(f,8);
+ const f=new IDBFactory(),{a,customer,snapshot}=await seededSources(f),raw=await rawOpen(f,9);
  await new Promise<void>((resolve,reject)=>{const tx=raw.transaction('directory_operations','readwrite');tx.objectStore('directory_operations').delete([businessId,'source-catalog']);tx.oncomplete=()=>resolve();tx.onabort=()=>reject(tx.error);});
  raw.close();await assert.rejects(a.createLocalOrder(linkedInput(customer,snapshot),'create'));
  await assertNoOrderWrites(f,a);a.close();
@@ -170,7 +170,7 @@ test('deterministic directory history inconsistency after selection permits expl
  for(const damaged of ['missing','bad-revision']){
   const f=new IDBFactory(),{a,customer,snapshot}=await seededSources(f);
   const form={...makeOrderForm('selected','attempt'),title:'Торт',clientId:customer.clientId,clientSnapshot:customer,lines:[{id:'one',label:'Торт',unit:'piece' as const,quantity:'1',price:'900',cost:'450',catalogSnapshot:snapshot}]};
-  const attempt=captureOrderCreation(form,businessId),raw=await rawOpen(f,8);
+  const attempt=captureOrderCreation(form,businessId),raw=await rawOpen(f,9);
   await new Promise<void>((resolve,reject)=>{
    const tx=raw.transaction('directory_operations','readwrite'),store=tx.objectStore('directory_operations');
    if(damaged==='missing')store.delete([businessId,'source-catalog']);
@@ -183,12 +183,12 @@ test('deterministic directory history inconsistency after selection permits expl
   const detached=captureOrderCreation({...form,opId:'explicit-detach',lines:[detachCatalogLine(form.lines[0])]},businessId);
   const saved=await a.createLocalOrder(detached.input,detached.opId);
   assert.equal(Object.hasOwn(saved.lines[0],'catalogSnapshot'),false);assert.equal(saved.lines[0].unitPrice,90000);assert.equal(saved.lines[0].unitCost,45000);assert.deepEqual(saved.clientSnapshot,customer);
-  const check=await rawOpen(f,8);assert.equal((await receiptRows(check)).length,1);check.close();a.close();
+  const check=await rawOpen(f,9);assert.equal((await receiptRows(check)).length,1);check.close();a.close();
  }
 });
 test('unknown source request failure is not classified as a deterministic selection conflict',async()=>{
  const {OrderSourceConflictError}=await import('../apps/web/src/order-store.ts');
- const f=new IDBFactory(),{a,customer,snapshot}=await seededSources(f),input=linkedInput(customer,snapshot),raw=await rawOpen(f,8);
+ const f=new IDBFactory(),{a,customer,snapshot}=await seededSources(f),input=linkedInput(customer,snapshot),raw=await rawOpen(f,9);
  const proto=Object.getPrototypeOf(raw.transaction('directory_records').objectStore('directory_records')) as IDBObjectStore,get=proto.get;
  proto.get=function(this:IDBObjectStore,...args:Parameters<IDBObjectStore['get']>){if(this.name==='directory_records')throw new DOMException('Temporary request failure','UnknownError');return get.apply(this,args);};
  try{await assert.rejects(a.createLocalOrder(input,'same-id'),e=>e instanceof DOMException&&e.name==='UnknownError'&&!(e instanceof OrderSourceConflictError));}finally{proto.get=get;raw.close();}

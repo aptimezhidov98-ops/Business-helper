@@ -20,19 +20,21 @@ export type OrderStatus='draft'|'confirmed'|'in_progress'|'completed'|'cancelled
 export type PaymentEntry={readonly operationId:string;readonly kind:'received'|'refunded';readonly amount:number};
 export type OrderDetails={readonly title:string;readonly dueDate:string|null;readonly notes:string;readonly clientId:string|null;readonly clientSnapshot?:ClientSnapshot|null};
 type StoredDetails=Omit<OrderDetails,'clientSnapshot'>&{readonly clientSnapshot?:ClientSnapshot};
+export type ArchiveObligations={readonly remainingDue:number|null;readonly refundDue:number|null};
 export type OrderAction=
  | {readonly type:'confirm';readonly materialPlan?:MaterialPlan}
  | {readonly type:'receive'|'refund';readonly amount:number}
  | {readonly type:'fulfill_line'|'cancel_line'|'manufacture_line';readonly lineId:string;readonly quantityMilli:number;readonly material?:MaterialMovement}
  | {readonly type:'cancel_all';readonly material?:MaterialMovement}
  | {readonly type:'set_price';readonly lineId:string;readonly unitPrice:number|null}
+ | {readonly type:'set_archived';readonly archived:boolean;readonly acknowledgedObligations?:ArchiveObligations}
  | ({readonly type:'set_details'} & OrderDetails)
  | ({readonly type:'replace_draft';readonly lines:readonly OrderLineInput[]} & OrderDetails);
 export type OrderCommand={readonly businessId:string;readonly orderId:string;readonly opId:string;readonly expectedRevision:number;readonly action:OrderAction};
 export type OperationEntry={readonly id:string;readonly fingerprint:string;readonly revision:number};
 export type Order = {
  readonly businessId:string;readonly id:string;readonly clientId:string|null;readonly clientSnapshot?:ClientSnapshot;readonly title:string;readonly dueDate:string|null;readonly notes:string;readonly createdAt:string|null;readonly lines:readonly OrderLine[];
- readonly materialPlan?:MaterialPlan;readonly materialClosed?:readonly {readonly catalogId:string;readonly quantityMilli:number}[];readonly status:OrderStatus;readonly confirmed:boolean;readonly revision:number;readonly payments:readonly PaymentEntry[];readonly operations:readonly OperationEntry[];
+ readonly archived?:true;readonly materialPlan?:MaterialPlan;readonly materialClosed?:readonly {readonly catalogId:string;readonly quantityMilli:number}[];readonly status:OrderStatus;readonly confirmed:boolean;readonly revision:number;readonly payments:readonly PaymentEntry[];readonly operations:readonly OperationEntry[];
 };
 export type OrderSummary={
  readonly total:number|null;readonly received:number;readonly refunded:number;readonly netReceived:number;
@@ -167,6 +169,14 @@ function statusFor(lines:readonly OrderLine[],confirmed:boolean):OrderStatus{
  if(finished)return !delivered?'cancelled':cancelled?'partially_completed':'completed';
  return delivered||cancelled?'in_progress':'confirmed';
 }
+/** Archiving is only a reversible visibility choice for closed orders. */
+export function canArchiveOrder(order:Order):boolean{
+ return !order.archived&&['completed','cancelled','partially_completed'].includes(order.status);
+}
+export function archiveObligations(order:Order):ArchiveObligations|null{
+ const {remainingDue,refundDue}=orderSummary(order);
+ return remainingDue===0&&refundDue===0?null:{remainingDue,refundDue};
+}
 export function normalizeOrderAction(action:OrderAction):OrderAction{
  switch(action.type){
   case 'confirm':return {type:action.type,...(action.materialPlan!==undefined?{materialPlan:normalizeMaterialPlan(action.materialPlan)}:{})};
@@ -174,6 +184,12 @@ export function normalizeOrderAction(action:OrderAction):OrderAction{
   case 'receive':case 'refund':return {type:action.type,amount:positiveInteger(action.amount,'Сумма')};
   case 'fulfill_line':case 'cancel_line':case 'manufacture_line':return {type:action.type,lineId:checkedId(action.lineId,'позиция'),quantityMilli:positiveInteger(action.quantityMilli,'Количество'),...(action.material!==undefined?{material:normalizeMaterialMovement(action.material)}:{})};
   case 'set_price':return {type:action.type,lineId:checkedId(action.lineId,'позиция'),unitPrice:optionalMoney(action.unitPrice,'Цена')};
+  case 'set_archived':{
+   if(typeof action.archived!=='boolean')throw new Error('Некорректная отметка архива.');
+   const ack=action.acknowledgedObligations;
+   if(ack!==undefined&&(!action.archived||!exactObject(ack,['remainingDue','refundDue'])))throw new Error('Некорректное подтверждение задолженности и возврата.');
+   return {type:action.type,archived:action.archived,...(ack===undefined?{}:{acknowledgedObligations:{remainingDue:optionalMoney(ack.remainingDue,'Задолженность'),refundDue:optionalMoney(ack.refundDue,'Возврат')}})};
+  }
   case 'set_details':return {type:action.type,...details(action)};
   case 'replace_draft':return {type:action.type,...details(action),lines:normalizedDraftLines(action.lines)};
   default:throw new Error('Неизвестная операция.');
@@ -187,6 +203,7 @@ function fingerprintNormalized(normalized:OrderAction):string{
   case 'receive':case 'refund':return JSON.stringify([normalized.type,normalized.amount]);
   case 'fulfill_line':case 'cancel_line':case 'manufacture_line':return JSON.stringify(normalized.material===undefined?[normalized.type,normalized.lineId,normalized.quantityMilli]:[normalized.type,normalized.lineId,normalized.quantityMilli,normalized.material]);
   case 'set_price':return JSON.stringify([normalized.type,normalized.lineId,normalized.unitPrice]);
+  case 'set_archived':return JSON.stringify(normalized.acknowledgedObligations===undefined?[normalized.type,normalized.archived]:[normalized.type,normalized.archived,normalized.acknowledgedObligations]);
   case 'set_details':{
    const legacy=[normalized.type,normalized.title,normalized.dueDate,normalized.notes,normalized.clientId];
    return JSON.stringify(normalized.clientSnapshot===undefined?legacy:[...legacy,normalized.clientSnapshot]);
@@ -224,7 +241,7 @@ export function applyOrderCommand(order:Order,command:OrderCommand):Order{
  if(command.expectedRevision!==order.revision)throw new Error('Версия заказа изменилась. Проверьте текущие данные.');
  const revision=positiveInteger(order.revision+1,'Версия');
  let materialPlan=order.materialPlan;
- let confirmed=order.confirmed,lines=order.lines,payments=order.payments;
+ let confirmed=order.confirmed,lines=order.lines,payments=order.payments,archived=order.archived===true;
  let currentDetails:StoredDetails={title:order.title,dueDate:order.dueDate,notes:order.notes,clientId:order.clientId,...(order.clientSnapshot?{clientSnapshot:order.clientSnapshot}:{})};
  switch(action.type){
   case 'confirm':
@@ -265,6 +282,14 @@ export function applyOrderCommand(order:Order,command:OrderCommand):Order{
    if((materialPlan!==undefined)!==(action.material!==undefined))throw new Error('Подтвердите отмену материалов.');
    lines=lines.map(l=>({...l,cancelledMilli:l.cancelledMilli+outstanding(l),...(isProductionLine(l)?{unmadeCancelledMilli:l.unmadeCancelledMilli!+unmade(l)}:{})}));
    break;
+  case 'set_archived':
+   if(archived===action.archived)throw new Error(archived?'Заказ уже в архиве.':'Заказ уже в обычном списке.');
+   if(action.archived){
+    if(!canArchiveOrder(order))throw new Error('В архив можно переместить только закрытый заказ.');
+    const current=archiveObligations(order),ack=action.acknowledgedObligations;
+    if(current===null?ack!==undefined:!ack||ack.remainingDue!==current.remainingDue||ack.refundDue!==current.refundDue)throw new Error('Подтвердите актуальную задолженность или ожидаемый возврат перед архивированием.');
+   }
+   archived=action.archived;break;
   case 'set_details':currentDetails=resolveDetails(order,action);break;
   case 'replace_draft':
    if(confirmed)throw new Error('Подтверждённый заказ нельзя заменить как черновик.');
@@ -282,8 +307,8 @@ export function applyOrderCommand(order:Order,command:OrderCommand):Order{
    break;
  }
  const status=statusFor(lines,confirmed);
- const {clientSnapshot:_oldClientSnapshot,...withoutClientSnapshot}=order;
- let next:Order={...withoutClientSnapshot,...currentDetails,confirmed,lines,payments,status,revision,...(materialPlan!==undefined?{materialPlan}:{}),operations:[...order.operations,{id:opId,fingerprint:key,revision}]};
+ const {clientSnapshot:_oldClientSnapshot,archived:_oldArchived,...withoutClientSnapshot}=order;
+ let next:Order={...withoutClientSnapshot,...currentDetails,confirmed,lines,payments,status,revision,...(archived?{archived:true as const}:{}),...(materialPlan!==undefined?{materialPlan}:{}),operations:[...order.operations,{id:opId,fingerprint:key,revision}]};
  if(materialPlan&&action.type==='confirm')next={...next,materialClosed:materialPlan.groups.map(g=>({catalogId:g.catalogId,quantityMilli:0}))};
  else if(materialPlan&&'material'in action&&action.material){
   const actual=new Map(action.material.actual.map(row=>[row.catalogId,row.quantityMilli]));

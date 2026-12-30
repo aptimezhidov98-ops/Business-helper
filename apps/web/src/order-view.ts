@@ -94,15 +94,15 @@ export function createOrderPreview(form:OrderForm,businessId:string){
  try{return orderSummary(createOrder(toOrderInput(form,businessId)));}catch{return null;}
 }
 export function displayAmount(value:number|null):string{return value===null?'Цена уточняется':formatMoney(value);}
-export type OrderFilter='all'|OrderStatus;
+export type OrderFilter='all'|'archive'|OrderStatus;
 export function filterOrders(orders:readonly Order[],filter:OrderFilter,search:string):Order[]{
  const term=search.trim().toLocaleLowerCase('ru-RU');
- return orders.filter(o=>(filter==='all'||o.status===filter)&&(!term||[o.title,o.notes,o.id,...o.lines.map(l=>l.label)].some(v=>v.toLocaleLowerCase('ru-RU').includes(term))))
+ return orders.filter(o=>(filter==='archive'?o.archived===true:!o.archived&&(filter==='all'||o.status===filter))&&(!term||[o.title,o.notes,o.id,...o.lines.map(l=>l.label)].some(v=>v.toLocaleLowerCase('ru-RU').includes(term))))
   .sort((a,b)=>(b.createdAt??'').localeCompare(a.createdAt??'')||a.id.localeCompare(b.id));
 }
 export function orderBoard(orders:readonly Order[],filter:OrderFilter,search:string){
  const visible=filterOrders(orders,filter,search);
- return ORDER_STATUSES.filter(s=>filter==='all'||s.id===filter).map(s=>({...s,orders:visible.filter(o=>o.status===s.id)}));
+ return ORDER_STATUSES.filter(s=>filter==='archive'?['completed','partially_completed','cancelled'].includes(s.id):filter==='all'||s.id===filter).map(s=>({...s,orders:visible.filter(o=>o.status===s.id)}));
 }
 export const isOpenOrder=(o:Pick<Order,'status'>)=>o.status==='confirmed'||o.status==='in_progress';
 export function localOrderDate(now=new Date()):string{return [String(now.getFullYear()).padStart(4,'0'),String(now.getMonth()+1).padStart(2,'0'),String(now.getDate()).padStart(2,'0')].join('-');}

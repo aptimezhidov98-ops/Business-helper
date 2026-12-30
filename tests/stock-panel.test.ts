@@ -453,3 +453,84 @@ test('retired quick sale retry cannot complete an explicitly rejected and cancel
   click(current);await latest.catch(()=>{});await tick();assert.equal(calls.length,4);assert.deepEqual(await real.exportBackup(3),sold);
  }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
 });
+
+test('actual archive screen keeps closed orders in separate list and board, can repeat or return, never changes stock or cash',async()=>{
+ const OrdersPanel=await loadOrdersPanel(),real=await openLocalStore(new IDBFactory(),'order-archive-ui');await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));
+ const item=await real.createLocalCatalogItem({businessId:'biz',id:'sku',name:'QA товар',kind:'product',unit:'piece',active:true,unitCost:500,priceRule:{kind:'manual',unitPrice:1000}},'sku');
+ await real.applyLocalStock({businessId:'biz',catalogId:'sku',unit:'piece',opId:'open',expectedRevision:0,action:{type:'opening',quantityMilli:5000}});
+ const sale=await real.completeLocalQuickSale({businessId:'biz',id:'sale',title:'QA Архивный заказ',lines:[{id:'a',label:item.name,unit:'piece',quantityMilli:1000,unitPrice:1000,unitCost:500,catalogSnapshot:snapshotCatalogItem(item,'biz')}]},'sale',1000);
+ await real.createLocalOrder({businessId:'biz',id:'draft',title:'QA Открытый черновик',lines:[{id:'d',label:'QA',unit:'piece',quantityMilli:1000,unitPrice:1000,unitCost:500}]},'draft');
+ store=real;component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ const before=await real.exportBackup(3);
+ function details(title:string){const card=find('article',p=>text(p.children).includes(title));const b=nodes(card.props.children).find(n=>n.type==='button'&&text(n.props.children)==='Подробнее');assert.ok(b);click(b);}
+ try{
+  await until(()=>has('QA Архивный заказ')&&has('QA Открытый черновик'));details('QA Открытый черновик');await until(()=>has('Позиции заказа'));assert.ok(!visible.some(n=>n.type==='button'&&text(n.props.children)==='Переместить в архив'));click(button('К списку'));await until(()=>has('QA Архивный заказ'));
+  details('QA Архивный заказ');await until(()=>has('Позиции заказа')&&has('Переместить в архив'));click(button('Переместить в архив'));await until(()=>has('Заказ в архиве')&&has('Вернуть в список'));
+  const hidden=(await real.readLocalOrder(sale.id))!;assert.equal(hidden.archived,true);assert.equal(hidden.revision,sale.revision+1);
+  click(button('К списку'));await until(()=>has('QA Открытый черновик')&&!has('QA Архивный заказ'));change(find('select',p=>p.value==='all'),'archive');render();assert.ok(has('QA Архивный заказ'));assert.ok(!has('QA Открытый черновик'));
+  click(button('Доска'));render();assert.ok(has('QA Архивный заказ'));assert.ok(!has('QA Открытый черновик'));details('QA Архивный заказ');await until(()=>has('Заказ в архиве')&&has('Повторить заказ'));
+  click(button('Повторить заказ'));await until(()=>has('Повтор заказа: новый черновик'));click(button('Назад'));await until(()=>has('Заказ в архиве'));
+  click(button('Вернуть в список'));await until(()=>!has('Заказ в архиве')&&has('Переместить в архив'));click(button('К списку'));await until(()=>has('Нет заказов по фильтру'));
+  change(find('select',p=>p.value==='archive'),'all');render();assert.ok(has('QA Архивный заказ'));assert.ok(has('QA Открытый черновик'));
+  const after=await real.exportBackup(3);assert.deepEqual(after.stockLedgers,before.stockLedgers);assert.deepEqual(after.directoryRecords,before.directoryRecords);assert.deepEqual(after.directoryOperations,before.directoryOperations);assert.equal(after.orderOperations.length,before.orderOperations.length+2);assert.equal('archived'in (await real.readLocalOrder(sale.id))!,false);assert.deepEqual((await real.readLocalOrder(sale.id))!.payments,sale.payments);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
+
+test('obsolete archive retry cannot hide paid order after user reconciles the failed attempt; genuine lost acknowledgement replay works',async()=>{
+ const OrdersPanel=await loadOrdersPanel(),real=await openLocalStore(new IDBFactory(),'order-archive-stale-retry');await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));
+ const sale=await real.completeLocalQuickSale({businessId:'biz',id:'sale',title:'QA Архивный заказ',lines:[{id:'a',label:'QA',unit:'piece',quantityMilli:1000,unitPrice:1000,unitCost:500}]},'sale',1000);
+ let calls:Parameters<LocalStore['applyLocalOrder']>[0][]=[],latest:Promise<unknown>=Promise.resolve(),mode:'pre'|'lost'|'ok'='pre';
+ store={...real,applyLocalOrder:command=>{
+  calls.push(structuredClone(command));const result=(async()=>{
+   if(mode==='pre'){mode='ok';throw Error('QA unknown pretransaction failure');}
+   const saved=await real.applyLocalOrder(command);if(mode==='lost'){mode='ok';throw Error('QA lost acknowledgment');}return saved;
+  })();latest=result;return result;
+ }};
+ component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ try{
+  const before=await real.exportBackup(3);
+  await until(()=>has('QA Архивный заказ'));click(button('Подробнее'));await until(()=>has('Переместить в архив'));click(button('Переместить в архив'));
+  await until(()=>has('Проверьте сохранение')&&!button('Повторить ту же операцию').props.disabled);assert.equal(calls.length,1);const retired=button('Повторить ту же операцию');click(button('Сверить с базой'));await until(()=>has('Операция не записана')&&!button('Переместить в архив').props.disabled);
+  click(button('К списку'));await until(()=>has('QA Архивный заказ')&&has('Подробнее'));click(retired);await latest.catch(()=>{});await tick();render();
+  assert.deepEqual(await real.exportBackup(3),before,'После явной сверки без записи старый callback не вправе скрыть заказ.');assert.equal(calls.length,1);assert.deepEqual(await real.readLocalOrder(sale.id),sale);
+  click(button('Подробнее'));await until(()=>has('Переместить в архив'));mode='lost';click(button('Переместить в архив'));await until(()=>has('Проверьте сохранение')&&!button('Повторить ту же операцию').props.disabled);const current=button('Повторить ту же операцию');assert.equal(calls.length,2);
+  click(retired);assert.equal(calls.length,2);click(current);await until(()=>has('Заказ в архиве')&&has('Вернуть в список'));assert.equal(calls.length,3);assert.deepEqual(calls[1],calls[2]);
+  const stored=await real.exportBackup(3);click(current);await latest.catch(()=>{});await tick();assert.equal(calls.length,3);assert.deepEqual(await real.exportBackup(3),stored);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
+
+test('archive UI warns exact debt and refund, refuses stale warned amount after payment, and preserves archived payment actions',async()=>{
+ const OrdersPanel=await loadOrdersPanel(),real=await openLocalStore(new IDBFactory(),'order-archive-obligations-ui');await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));
+ const sale=await real.completeLocalQuickSale({businessId:'biz',id:'unpaid',title:'QA Долг',lines:[{id:'a',label:'QA',unit:'piece',quantityMilli:1000,unitPrice:1000,unitCost:500}]},'unpaid',0);
+ let refund=await real.createLocalOrder({businessId:'biz',id:'refund',title:'QA Возврат',lines:[{id:'a',label:'QA',unit:'piece',quantityMilli:2000,unitPrice:1000,unitCost:500}]},'ref-create');
+ for(const [opId,action] of [['ref-confirm',{type:'confirm'}],['ref-pay',{type:'receive',amount:2000}],['ref-issue',{type:'fulfill_line',lineId:'a',quantityMilli:1000}],['ref-cancel',{type:'cancel_all'}]] as [string,Parameters<LocalStore['applyLocalOrder']>[0]['action']][])refund=await real.applyLocalOrder({businessId:'biz',orderId:refund.id,opId,expectedRevision:refund.revision,action});
+ let unknown=await real.createLocalOrder({businessId:'biz',id:'unknown',title:'QA Неопределённая цена',lines:[{id:'a',label:'QA',unit:'piece',quantityMilli:1000,unitPrice:null,unitCost:500}]},'unknown-create');
+ for(const [opId,action] of [['unknown-confirm',{type:'confirm'}],['unknown-issue',{type:'fulfill_line',lineId:'a',quantityMilli:1000}]] as [string,Parameters<LocalStore['applyLocalOrder']>[0]['action']][])unknown=await real.applyLocalOrder({businessId:'biz',orderId:unknown.id,opId,expectedRevision:unknown.revision,action});
+ let calls:Parameters<LocalStore['applyLocalOrder']>[0][]=[],warnings:string[]=[],approve=false;
+ store={...real,applyLocalOrder:async command=>{calls.push(structuredClone(command));return real.applyLocalOrder(command);}};
+ component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(message:string){warnings.push(message);return approve;}}});slots=[];parentBusy=false;
+ function details(title:string){const card=find('article',p=>text(p.children).includes(title));const b=nodes(card.props.children).find(n=>n.type==='button'&&text(n.props.children)==='Подробнее');assert.ok(b);click(b);}
+ try{
+  const before=await real.exportBackup(3);
+  await until(()=>has('QA Долг'));details('QA Долг');await until(()=>has('Переместить в архив')&&has('Осталось получить: 10,00 ₽'));
+  click(button('Переместить в архив'));assert.ok(warnings.at(-1)?.includes('10,00 ₽'));assert.equal(calls.length,0);assert.deepEqual(await real.exportBackup(3),before);
+  await real.applyLocalOrder({businessId:'biz',orderId:sale.id,opId:'peer-pay',expectedRevision:sale.revision,action:{type:'receive',amount:400}});
+  const updated=await real.exportBackup(3);approve=true;click(button('Переместить в архив'));await until(()=>has('Проверьте сохранение')&&has('Версия заказа изменилась'));assert.ok(warnings.at(-1)?.includes('10,00 ₽'));assert.equal(calls.length,1);assert.deepEqual(await real.exportBackup(3),updated);
+  click(button('Сверить с базой'));await until(()=>has('Осталось получить: 6,00 ₽')&&!button('Переместить в архив').props.disabled);click(button('Переместить в архив'));await until(()=>has('Заказ в архиве')&&has('Записать полученную оплату'));assert.ok(warnings.at(-1)?.includes('6,00 ₽'));assert.equal(calls.length,2);
+  assert.deepEqual(calls[1].action,{type:'set_archived',archived:true,acknowledgedObligations:{remainingDue:600,refundDue:0}});
+  click(button('Записать полученную оплату'));await until(()=>has('Отметь только уже полученные'));submit(find('form'));await until(()=>has('Заказ в архиве')&&!visible.some(n=>n.type==='button'&&text(n.props.children)==='Записать полученную оплату'));
+  assert.equal((await real.readLocalOrder(sale.id))?.archived,true);assert.equal((await real.readLocalOrder(sale.id))?.payments.length,2);
+  click(button('К списку'));await until(()=>has('QA Возврат')&&!has('QA Долг'));details('QA Возврат');await until(()=>has('Переместить в архив')&&has('Нужно вернуть: 10,00 ₽'));
+  approve=false;click(button('Переместить в архив'));assert.ok(warnings.at(-1)?.includes('10,00 ₽'));assert.equal(calls.length,3);approve=true;click(button('Переместить в архив'));await until(()=>has('Заказ в архиве')&&has('Записать возврат денег'));
+  assert.deepEqual(calls[3].action,{type:'set_archived',archived:true,acknowledgedObligations:{remainingDue:0,refundDue:1000}});
+  click(button('Записать возврат денег'));await until(()=>has('Отметь только уже полученные'));submit(find('form'));await until(()=>has('Заказ в архиве')&&!visible.some(n=>n.type==='button'&&text(n.props.children)==='Записать возврат денег'));
+  assert.equal((await real.readLocalOrder(refund.id))?.archived,true);assert.equal((await real.readLocalOrder(refund.id))?.payments.at(-1)?.kind,'refunded');assert.deepEqual((await real.exportBackup(3)).stockLedgers,before.stockLedgers);
+  click(button('К списку'));await until(()=>has('QA Неопределённая цена'));details('QA Неопределённая цена');await until(()=>has('Переместить в архив')&&has('Сумма задолженности или возврата не определена.'));
+  click(button('Переместить в архив'));await until(()=>has('Заказ в архиве')&&has('Сумма задолженности или возврата не определена.'));
+  assert.ok(warnings.at(-1)?.includes('не определена')&&!warnings.at(-1)?.includes('₽'));assert.deepEqual(calls.at(-1)?.action,{type:'set_archived',archived:true,acknowledgedObligations:{remainingDue:null,refundDue:null}});
+  assert.equal((await real.readLocalOrder(unknown.id))?.archived,true);assert.deepEqual((await real.exportBackup(3)).stockLedgers,before.stockLedgers);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
