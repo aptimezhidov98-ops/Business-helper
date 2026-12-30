@@ -1,7 +1,8 @@
 import { createClient,phoneSuggestionKey,type Client,type ClientInput } from '../../../packages/domain/src/clients.ts';
 import { createCatalogItem,type CatalogItem,type CatalogInput,type CatalogKind,type PriceRule } from '../../../packages/domain/src/catalog.ts';
 import { formatMoney,nonNegativeInteger,parseMoney,positiveInteger } from '../../../packages/domain/src/money.ts';
-import type { Unit } from '../../../packages/domain/src/orders.ts';
+import {orderSummary,type Unit,type Order,type OrderSummary} from '../../../packages/domain/src/orders.ts';
+import type {LocalStore} from './local-store.ts';
 import { UNITS } from './order-view.ts';
 import type { ProfileId } from '../../../packages/domain/src/workspace.ts';
 
@@ -90,4 +91,26 @@ export function makeDirectoryConflict(original:DirectoryEntry,current:DirectoryE
 }
 export function resolveDirectoryConflict(conflict:DirectoryConflict,choice:'current'|'proposed',opId:string=crypto.randomUUID()):DirectoryEdit{
  return {original:conflict.current,form:formFromDirectory(choice==='current'?conflict.current:conflict.proposed,opId)};
+}
+
+export type ClientOrderHistory={readonly client:Client;readonly linked:readonly {readonly order:Order;readonly summary:OrderSummary}[];readonly unverified:readonly Order[]};
+/** One current workspace observation. Never match by phone/name; an old ID
+ * without a saved client snapshot is explicitly not an attested association. */
+export async function readClientOrderHistory(store:Pick<LocalStore,'readState'|'readLocalClient'|'listLocalOrders'>,businessId:string,clientId:string):Promise<ClientOrderHistory>{
+ const before=await store.readState();
+ if(before.state.workspace?.id!==businessId)throw new Error('История относится к другому бизнесу.');
+ const [client,orders]=await Promise.all([store.readLocalClient(clientId),store.listLocalOrders()]);
+ const after=await store.readState();
+ if(after.state.workspace?.id!==businessId||after.revision!==before.revision)throw new Error('Рабочее пространство изменилось. Обновите историю.');
+ if(!client||client.id!==clientId||client.businessId!==businessId)throw new Error('Карточка клиента больше недоступна.');
+ if(orders.some(order=>order.businessId!==businessId))throw new Error('Заказы относятся к другому бизнесу.');
+ const linked:ClientOrderHistory['linked'][number][]=[],unverified:Order[]=[];
+ const matches=orders.filter(order=>order.clientId===clientId).sort((a,b)=>(b.createdAt??'').localeCompare(a.createdAt??'')||a.id.localeCompare(b.id));
+ for(const order of matches){
+  const source=order.clientSnapshot;
+  if(!source){unverified.push(order);continue;}
+  if(source.businessId!==businessId||source.clientId!==client.id||source.clientRevision>client.revision||source.clientRevision===client.revision&&source.name!==client.name)throw new Error('Связь заказа с клиентом не подтверждена. Обновите историю.');
+  linked.push({order,summary:orderSummary(order)});
+ }
+ return {client,linked,unverified};
 }

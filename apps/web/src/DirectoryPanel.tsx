@@ -7,8 +7,8 @@ import type { Unit } from '../../../packages/domain/src/orders.ts';
 import { DirectoryRevisionConflictError } from './directory-store.ts';
 import { DirectoryCsvPanel } from './DirectoryCsvPanel.tsx';
 import type { LocalStore } from './local-store.ts';
-import { UNITS } from './order-view.ts';
-import { DIRECTORY_CHANNEL,CATALOG_KIND_LABELS,PRICE_MODE_LABELS,makeClientForm,makeCatalogForm,formFromDirectory,prepareDirectoryCommand,makeDirectoryConflict,resolveDirectoryConflict,previewCatalog,searchClients,filterCatalog,directoryFields,switchCatalogPriceMode,type PriceDrafts,type DirectoryEntry,type DirectoryEdit,type DirectoryCommand,type DirectoryConflict,type ClientForm,type CatalogForm,type CatalogFilter } from './directory-view.ts';
+import { ORDER_CHANNEL,STATUS_LABEL,UNITS } from './order-view.ts';
+import { readClientOrderHistory,type ClientOrderHistory,DIRECTORY_CHANNEL,CATALOG_KIND_LABELS,PRICE_MODE_LABELS,makeClientForm,makeCatalogForm,formFromDirectory,prepareDirectoryCommand,makeDirectoryConflict,resolveDirectoryConflict,previewCatalog,searchClients,filterCatalog,directoryFields,switchCatalogPriceMode,type PriceDrafts,type DirectoryEntry,type DirectoryEdit,type DirectoryCommand,type DirectoryConflict,type ClientForm,type CatalogForm,type CatalogFilter } from './directory-view.ts';
 
 type Kind='client'|'catalog';
 type Props={kind:Kind;profile:ProfileId;parentBusy:boolean;isParentBusy:()=>boolean;store:LocalStore|null;businessId:string;demo:boolean;demoEntries:readonly DirectoryEntry[];onDemoEntry:(entry:DirectoryEntry)=>void;onInteractionState:(dirty:boolean,busy:boolean)=>void};
@@ -17,9 +17,18 @@ const isCatalog=(entry:DirectoryEntry):entry is CatalogItem=>'priceRule'in entry
 const errorText=(error:unknown)=>error instanceof Error?error.message:'Не удалось сохранить запись.';
 const priceText=(value:number|null)=>value===null?'Цена уточняется':formatMoney(value);
 const kindOf=(entry:DirectoryEntry):Kind=>isClient(entry)?'client':'catalog';
+type DirectoryScope={store:LocalStore|null;businessId:string;kind:Kind;demo:boolean};
+type HistorySelection={scope:DirectoryScope;id:string};
+type HistoryState={selection:HistorySelection;loading:boolean;data?:ClientOrderHistory;error?:string};
+const historyAmount=(amount:number|null)=>amount===null?'Неизвестно':formatMoney(amount);
 
 export function DirectoryPanel({kind,profile,parentBusy,isParentBusy,store,businessId,demo,demoEntries,onDemoEntry,onInteractionState}:Props){
+ const scopeRef=useRef<DirectoryScope>({store,businessId,kind,demo});
+ if(scopeRef.current.store!==store||scopeRef.current.businessId!==businessId||scopeRef.current.kind!==kind||scopeRef.current.demo!==demo)scopeRef.current={store,businessId,kind,demo};
+ const scope=scopeRef.current,scopeCurrent=()=>scopeRef.current===scope;
  const [rows,setRows]=useState<DirectoryEntry[]>([]),[loading,setLoading]=useState(!demo),[loadError,setLoadError]=useState('');
+ const [listScope,setListScope]=useState<DirectoryScope|null>(null),[listSequence,setListSequence]=useState(0),listCurrent=demo||listScope===scope;
+ const [history,setHistory]=useState<HistoryState|null>(null),historyRef=useRef<HistorySelection|null>(null),historySeq=useRef(0);
  const [error,setError]=useState(''),[success,setSuccess]=useState(''),[busy,setBusy]=useState(false);
  const [csvOpen,setCsvOpen]=useState(false);
  const [lastSaved,setLastSaved]=useState<DirectoryEntry|null>(null);
@@ -27,38 +36,64 @@ export function DirectoryPanel({kind,profile,parentBusy,isParentBusy,store,busin
  const [search,setSearch]=useState(''),[filter,setFilter]=useState<CatalogFilter>('active');
  const [editing,setEditing]=useState<DirectoryEdit|null>(null),[pending,setPending]=useState<DirectoryCommand|null>(null),[conflict,setConflict]=useState<DirectoryConflict|null>(null),[missing,setMissing]=useState(false);
  const busyRef=useRef(false),loadSeq=useRef(0),channel=useRef<BroadcastChannel|null>(null);
- const source=demo?demoEntries:rows;
+ // A broadcast/refresh retires row callbacks immediately, not only after
+ // React rerenders or the replacement list resolves.
+ const listAuthorized=()=>scopeCurrent()&&listCurrent&&(demo||loadSeq.current===listSequence&&!loadError);
+ const source=demo?demoEntries:listCurrent?rows:[];
  const clients=source.filter(isClient),catalog=source.filter(isCatalog);
  const count=kind==='client'?clients.length:catalog.length;
  const title=kind==='client'?'Клиенты':'Товары и услуги';
  const newLabel=kind==='client'?'Добавить клиента':'Добавить позицию';
  function upsert(entry:DirectoryEntry){
+  if(!scopeCurrent()||entry.businessId!==businessId)return;
   setRows(current=>current.some(row=>row.id===entry.id)?current.map(row=>row.id===entry.id&&row.revision<=entry.revision?entry:row):[...current,entry]);
  }
  async function refresh(){
-  if(demo)return;
-  if(!store){setLoadError('Локальное хранилище недоступно.');setLoading(false);return;}
+  if(demo||!scopeCurrent())return;
+  const seq=++loadSeq.current;setLoading(true);
+  if(!store){setListScope(scope);setRows([]);setLoadError('Локальное хранилище недоступно.');setLoading(false);return;}
   if(busyRef.current)return;
-  const seq=++loadSeq.current;
   try{
    const next=kind==='client'?await store.listLocalClients():await store.listLocalCatalogItems();
-   if(seq===loadSeq.current){setRows(next);setLoadError('');}
-  }catch(e){if(seq===loadSeq.current)setLoadError(errorText(e));}
-  finally{if(seq===loadSeq.current)setLoading(false);}
+   if(next.some(row=>row.businessId!==businessId))throw new Error('Справочник относится к другому бизнесу.');
+   if(scopeCurrent()&&seq===loadSeq.current){setRows(next);setListScope(scope);setListSequence(seq);setLoadError('');}
+  }catch(e){if(scopeCurrent()&&seq===loadSeq.current){if(!listCurrent)setRows([]);setListScope(scope);setLoadError(errorText(e));}}
+  finally{if(scopeCurrent()&&seq===loadSeq.current)setLoading(false);}
+ }
+ async function refreshHistory(selection:HistorySelection){
+  if(!scopeCurrent()||selection.scope!==scope||historyRef.current!==selection||!store||demo||isParentBusy())return;
+  const seq=++historySeq.current,valid=()=>scopeCurrent()&&historyRef.current===selection&&seq===historySeq.current;
+  setHistory({selection,loading:true});
+  try{const data=await readClientOrderHistory(store,businessId,selection.id);if(valid()&&!isParentBusy())setHistory({selection,loading:false,data});}
+  catch(e){if(valid())setHistory({selection,loading:false,error:errorText(e)});}
+ }
+ function refreshOpenHistory(){const current=historyRef.current;if(current)void refreshHistory(current);}
+ function openHistory(entry:Client){
+  if(!listAuthorized()||demo||kind!=='client'||entry.businessId!==businessId||!store||isParentBusy()||busyRef.current||editing||pending||conflict||csvOpen||historyRef.current?.scope===scope)return;
+  const selection={scope,id:entry.id};historyRef.current=selection;void refreshHistory(selection);
+ }
+ function closeHistory(selection:HistorySelection){
+  if(!scopeCurrent()||historyRef.current!==selection)return;
+  historyRef.current=null;historySeq.current++;setHistory(null);
  }
  useEffect(()=>{
   if(demo){setLoading(false);return;}
-  if('BroadcastChannel'in window){const bc=new BroadcastChannel(DIRECTORY_CHANNEL);channel.current=bc;bc.onmessage=e=>{if(e.data?.businessId===businessId&&e.data?.kind===kind)void refresh();};}
-  void refresh();const focus=()=>void refresh();window.addEventListener('focus',focus);
-  return()=>{loadSeq.current++;channel.current?.close();channel.current=null;window.removeEventListener('focus',focus);};
- },[store,businessId,kind,demo]);
+  const orders=kind==='client'&&'BroadcastChannel'in window?new BroadcastChannel(ORDER_CHANNEL):null;
+  const workspace=kind==='client'&&'BroadcastChannel'in window?new BroadcastChannel('business-helper-local'):null;
+  if(orders)orders.onmessage=e=>{if(e.data?.businessId===businessId)refreshOpenHistory();};
+  if(workspace)workspace.onmessage=()=>{void refresh();refreshOpenHistory();};
+  if('BroadcastChannel'in window){const bc=new BroadcastChannel(DIRECTORY_CHANNEL);channel.current=bc;bc.onmessage=e=>{if(e.data?.businessId===businessId&&e.data?.kind===kind){void refresh();refreshOpenHistory();}};}
+  setLoading(true);void refresh();const focus=()=>{void refresh();refreshOpenHistory();};window.addEventListener('focus',focus);
+  return()=>{loadSeq.current++;historySeq.current++;historyRef.current=null;channel.current?.close();channel.current=null;orders?.close();workspace?.close();window.removeEventListener('focus',focus);};
+ },[scope]);
+ useEffect(()=>{if(!parentBusy)refreshOpenHistory();},[parentBusy]);
  useLayoutEffect(()=>{onInteractionState(Boolean(editing||pending||conflict||csvOpen),busy||Boolean(pending));return()=>onInteractionState(false,false);},[editing,pending,conflict,busy,csvOpen]);
  useEffect(()=>{
   const warn=(event:BeforeUnloadEvent)=>{if(editing||pending||conflict||csvOpen||busyRef.current){event.preventDefault();event.returnValue='';}};
   window.addEventListener('beforeunload',warn);return()=>window.removeEventListener('beforeunload',warn);
  },[editing,pending,conflict,csvOpen]);
  function open(entry:DirectoryEntry|null){
-  if(isParentBusy()||busyRef.current||pending)return;
+  if(!listAuthorized()||historyRef.current?.scope===scope||isParentBusy()||busyRef.current||pending)return;
   priceDrafts.current={};setLastSaved(null);
   setEditing({original:entry,form:entry?formFromDirectory(entry):kind==='client'?makeClientForm():makeCatalogForm(undefined,undefined,profile)});setMissing(false);setConflict(null);setError('');setSuccess('');
  }
@@ -126,7 +161,23 @@ export function DirectoryPanel({kind,profile,parentBusy,isParentBusy,store,busin
   priceDrafts.current={};setEditing(resolveDirectoryConflict(conflict,choice));setConflict(null);setError('');setSuccess('Версия выбрана. Проверьте поля и сохраните явно.');
  }
  useEffect(()=>{if(lastSaved)resultRef.current?.focus();},[lastSaved]);
- const alerts=<>{error&&<div className="notice error" role="alert">{error}</div>}{success&&<div className="notice" role="status" tabIndex={-1} ref={resultRef}>{success}{lastSaved&&<><p><strong>{lastSaved.name}</strong>{isCatalog(lastSaved)?' · '+(lastSaved.active?'Активна':'Неактивна'):''}</p><p className="muted">Запись может быть скрыта текущим поиском или фильтром.</p><button type="button" className="btn secondary" disabled={parentBusy} onClick={()=>open(source.find(row=>kindOf(row)===kindOf(lastSaved)&&row.id===lastSaved.id)??lastSaved)}>Открыть сохранённую запись</button></>}</div>}{loadError&&<div className="notice error" role="alert">Не удалось обновить справочник. {loadError}<button type="button" className="btn secondary" disabled={parentBusy||busy} onClick={()=>void refresh()}>Повторить загрузку</button></div>}{pending&&<section className="card"><h2>Проверьте сохранение</h2><p className="muted">Результат сохранения не подтверждён. Повтор той же операции не создаёт вторую запись.</p><button type="button" className="btn secondary" disabled={parentBusy||busy} onClick={()=>void execute(pending)}>Повторить ту же операцию</button></section>}</>;
+ const savedCurrent=lastSaved&&listAuthorized()&&source.some(row=>kindOf(row)===kindOf(lastSaved)&&JSON.stringify(row)===JSON.stringify(lastSaved))?lastSaved:null;
+ const alerts=<>{error&&<div className="notice error" role="alert">{error}</div>}{success&&<div className="notice" role="status" tabIndex={-1} ref={resultRef}>{success}{savedCurrent&&<><p><strong>{savedCurrent.name}</strong>{isCatalog(savedCurrent)?' · '+(savedCurrent.active?'Активна':'Неактивна'):''}</p><p className="muted">Запись может быть скрыта текущим поиском или фильтром.</p><button type="button" className="btn secondary" disabled={parentBusy} onClick={()=>open(savedCurrent)}>Открыть сохранённую запись</button></>}</div>}{loadError&&<div className="notice error" role="alert">Не удалось обновить справочник. {loadError}<button type="button" className="btn secondary" disabled={parentBusy||busy} onClick={()=>void refresh()}>Повторить загрузку</button></div>}{pending&&<section className="card"><h2>Проверьте сохранение</h2><p className="muted">Результат сохранения не подтверждён. Повтор той же операции не создаёт вторую запись.</p><button type="button" className="btn secondary" disabled={parentBusy||busy} onClick={()=>void execute(pending)}>Повторить ту же операцию</button></section>}</>;
+ if(!listCurrent)return <><div className="heading"><h1>{title}</h1></div><p role="status">Загрузка справочника…</p></>;
+ if(history&&history.selection.scope===scope&&historyRef.current===history.selection&&!demo){
+  const selection=history.selection,data=!parentBusy&&!history.loading?history.data:undefined;
+  return <><div className="heading"><div><h1>История заказов</h1>{data&&<p className="muted">Клиент: {data.client.name}</p>}</div><div className="actions"><button className="btn secondary" onClick={()=>closeHistory(selection)}>К клиентам</button><button className="btn secondary" disabled={parentBusy||history.loading} onClick={()=>void refreshHistory(selection)}>Обновить историю</button></div></div>
+   {(history.loading||parentBusy)&&<p role="status">Загружаем историю…</p>}{history.error&&!parentBusy&&<div className="notice error" role="alert">История заказов не подтверждена. {history.error}</div>}
+   {data&&<><section className="card"><h2>Связанные заказы ({data.linked.length})</h2><p className="muted">По сохранённому идентификатору клиента. Включены закрытые и архивные заказы; суммы из фактической истории.</p>{!data.linked.length&&<p>Связанных заказов пока нет.</p>}</section>
+    <div className="grid card-grid">{data.linked.map(({order,summary})=><article className="card order-card" key={order.id}><div className="order-top"><h2>{order.title}</h2><span className="status">{STATUS_LABEL[order.status]}{order.archived?' · Архив':''}</span></div>
+     <p className="muted">Создан: {order.createdAt?new Date(order.createdAt).toLocaleDateString('ru-RU'):'Не указано'} · Срок: {order.dueDate??'Не установлен'}</p><p className="muted">Имя в заказе: {order.clientSnapshot?.name}</p>
+     <strong>{order.confirmed?'Стоимость':'Предварительная стоимость'}: {historyAmount(summary.total)}</strong><p>Получено: {formatMoney(summary.received)} · Возвращено: {formatMoney(summary.refunded)}</p>
+     {order.confirmed?<p>Осталось получить: {historyAmount(summary.remainingDue)} · Нужно вернуть: {historyAmount(summary.refundDue)}</p>:<p className="muted">Черновик не является денежным обязательством.</p>}
+    </article>)}</div>
+    {!!data.unverified.length&&<section className="card"><h2>Неподтверждённые ссылки ({data.unverified.length})</h2><p className="muted">Старые заказы с тем же идентификатором, но без сохранённого снимка клиента. Не включены в связанную историю. Проверьте клиента в разделе «Заказы».</p>{data.unverified.map(order=><p key={order.id}>{order.title} · {STATUS_LABEL[order.status]}{order.archived?' · Архив':''}</p>)}</section>}
+   </>}
+  </>;
+ }
  function versionCard(label:string,entry:DirectoryEntry){return <section className="card"><h2>{label}</h2><dl className="directory-fields">{directoryFields(entry).map(field=><div key={field.label}><dt>{field.label}</dt><dd>{field.value}</dd></div>)}</dl></section>;}
  if(conflict)return <><div className="heading"><div><h1>Запись изменена в другом окне</h1><p className="muted">Ничего не перезаписано. Сравните три версии.</p></div><button type="button" className="btn secondary" disabled={parentBusy||busy} onClick={discard}>Назад</button></div>{alerts}<div className="grid card-grid">{versionCard('При открытии',conflict.original)}{versionCard('Сейчас в базе',conflict.current)}{versionCard('Ваш вариант',conflict.proposed)}</div><div className="actions"><button type="button" className="btn secondary" disabled={parentBusy||busy} onClick={()=>choose('current')}>Загрузить актуальные данные</button><button type="button" className="btn" disabled={parentBusy||busy} onClick={()=>choose('proposed')}>Оставить мой вариант для проверки</button></div></>;
  if(editing){
@@ -161,10 +212,10 @@ export function DirectoryPanel({kind,profile,parentBusy,isParentBusy,store,busin
   onClose={()=>{setCsvOpen(false);void refresh();}}/>;
  const visible=kind==='client'?searchClients(clients,search):filterCatalog(catalog,filter,search);
  return <><div className="heading"><div><h1>{title}</h1><p className="muted">{demo?'Демо-записи не затрагивают реальный бизнес.':kind==='client'?'Локальный справочник клиентов':'Локальный каталог и цены'}</p></div>{count>0&&<button type="button" className="btn" disabled={parentBusy||loading||!!loadError||busy} onClick={()=>open(null)}>+ {newLabel}</button>}</div>{alerts}
-  {!demo&&store&&!loading&&!loadError&&<div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>{if(!isParentBusy()&&!busyRef.current){setCsvOpen(true);onInteractionState(true,false);}}}>Импорт и экспорт таблиц (CSV / XLSX)</button></div>}
+  {!demo&&store&&!loading&&!loadError&&<div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>{if(listAuthorized()&&historyRef.current?.scope!==scope&&!isParentBusy()&&!busyRef.current){setCsvOpen(true);onInteractionState(true,false);}}}>Импорт и экспорт таблиц (CSV / XLSX)</button></div>}
   {loading&&<p role="status">Загрузка справочника…</p>}
   {!loading&&!loadError&&<><section className="card order-filter"><label>Поиск<input type="search" value={search} onChange={e=>setSearch(e.target.value)} placeholder={kind==='client'?'Имя, телефон или контакт':'Название позиции'}/></label>{kind==='catalog'&&<label>Доступность<select value={filter} onChange={e=>setFilter(e.target.value as CatalogFilter)}><option value="active">Активные</option><option value="inactive">Неактивные</option><option value="all">Все позиции</option></select></label>}</section>
-  {count===0?<section className="card"><h2>{kind==='client'?'Клиентов ещё нет':'Каталог пока пуст'}</h2><p className="muted">{kind==='client'?'Добавьте клиента вручную, если нужно сохранить контакт.':'Добавьте товар, услугу, рецепт или комплект.'}</p><button type="button" className="btn" disabled={parentBusy} onClick={()=>open(null)}>{newLabel}</button></section>:!visible.length?<section className="card"><h2>Нет записей по фильтру</h2></section>:<div className="grid card-grid">{visible.map(entry=><article className="card directory-card" key={entry.id}><h2>{entry.name}</h2>{isClient(entry)?<><p>{entry.phone??'Телефон не указан'}</p>{entry.contact&&<p className="muted">{entry.contact}</p>}</>:<><p className="muted">{CATALOG_KIND_LABELS[entry.kind]} · {UNITS[entry.unit]} · {entry.active?'Активна':'Неактивна'}</p><strong>{priceText(entry.unitPrice)} за единицу</strong><p className="muted">Себестоимость: {entry.unitCost===null?'Неизвестна':formatMoney(entry.unitCost)} за единицу</p></>}<button type="button" className="btn secondary" aria-label={'Изменить: '+entry.name} disabled={parentBusy} onClick={()=>open(entry)}>Изменить</button></article>)}</div>}
+  {count===0?<section className="card"><h2>{kind==='client'?'Клиентов ещё нет':'Каталог пока пуст'}</h2><p className="muted">{kind==='client'?'Добавьте клиента вручную, если нужно сохранить контакт.':'Добавьте товар, услугу, рецепт или комплект.'}</p><button type="button" className="btn" disabled={parentBusy} onClick={()=>open(null)}>{newLabel}</button></section>:!visible.length?<section className="card"><h2>Нет записей по фильтру</h2></section>:<div className="grid card-grid">{visible.map(entry=><article className="card directory-card" key={entry.id}><h2>{entry.name}</h2>{isClient(entry)?<><p>{entry.phone??'Телефон не указан'}</p>{entry.contact&&<p className="muted">{entry.contact}</p>}</>:<><p className="muted">{CATALOG_KIND_LABELS[entry.kind]} · {UNITS[entry.unit]} · {entry.active?'Активна':'Неактивна'}</p><strong>{priceText(entry.unitPrice)} за единицу</strong><p className="muted">Себестоимость: {entry.unitCost===null?'Неизвестна':formatMoney(entry.unitCost)} за единицу</p></>}<button type="button" className="btn secondary" aria-label={'Изменить: '+entry.name} disabled={parentBusy} onClick={()=>open(entry)}>Изменить</button>{isClient(entry)&&!demo&&<button type="button" className="btn secondary" aria-label={'История заказов: '+entry.name} disabled={parentBusy||busy} onClick={()=>openHistory(entry)}>История заказов</button>}</article>)}</div>}
   </>}
  </>;
 }
