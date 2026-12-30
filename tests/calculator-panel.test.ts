@@ -10,6 +10,7 @@ import {IDBFactory} from 'fake-indexeddb';
 import {openLocalStore,type LocalStore} from '../apps/web/src/local-store.ts';
 import {createWorkspace} from '../packages/domain/src/workspace.ts';
 import {DIRECTORY_CHANNEL} from '../apps/web/src/directory-view.ts';
+import type {CostingApplication} from '../apps/web/src/costing-store.ts';
 import type {CostingInput} from '../packages/domain/src/costing.ts';
 
 // Real TSX handlers, lightweight hook host; fake-IDB, not native browser.
@@ -37,11 +38,11 @@ const sku={businessId:'biz',id:'sku',name:'QA мука',kind:'product' as const,
 async function fixture(existing=false){const Panel=await loadPanel(),factory=new IDBFactory(),real=await openLocalStore(factory,'calculator-panel'),peer=await openLocalStore(factory,'calculator-panel');await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));const item=await real.createLocalCatalogItem(sku,'sku-new');
  const priorInput:CostingInput={businessId:'biz',id:'existing',revision:0,name:'QA Рецепт',kind:'recipe',output:{quantityMilli:1000,unit:'piece'},lines:[{id:'one',label:'QA мука',category:'material',consumed:{quantityMilli:250000,unit:'g'},rate:{kind:'catalog',item}}],overhead:{kind:'fixed',amount:0},priceRule:{kind:'manual',unitPrice:10000}};
  if(existing)await real.saveLocalCosting(priorInput,null,'prior');
- let calls:readonly [CostingInput,number|null,string][]=[],mode:'normal'|'wait'|'lost'='normal',release=()=>{},gate=Promise.resolve(),reads=0,store:LocalStore,parentBusy=false,businessId='biz',demo=false,interaction={dirty:false,busy:false};
- store={...real,listLocalCostings:async()=>{reads++;return real.listLocalCostings();},saveLocalCosting:async(input,expected,op)=>{calls=[...calls,[structuredClone(input),expected,op]];if(mode==='wait')await gate;const result=await real.saveLocalCosting(input,expected,op);if(mode==='lost')throw Error('QA lost acknowledgment');return result;}};
- const channels=new Map<string,(event:{data:unknown})=>void>();class Channel{onmessage:((event:{data:unknown})=>void)|null=null;private name:string;constructor(name:string){this.name=name;channels.set(name,e=>this.onmessage?.(e));}close(){channels.delete(this.name);}}
+ let applications:CostingApplication[]=[],calls:readonly [CostingInput,number|null,string][]=[],mode:'normal'|'wait'|'lost'='normal',release=()=>{},gate=Promise.resolve(),reads=0,store:LocalStore,parentBusy=false,businessId='biz',demo=false,interaction={dirty:false,busy:false};
+ store={...real,applyLocalCostingToCatalog:async(command)=>{applications.push(structuredClone(command));if(mode==='wait')await gate;const value=await real.applyLocalCostingToCatalog(command);if(mode==='lost')throw Error('QA lost application acknowledgment');return value;},listLocalCostings:async()=>{reads++;return real.listLocalCostings();},saveLocalCosting:async(input,expected,op)=>{calls=[...calls,[structuredClone(input),expected,op]];if(mode==='wait')await gate;const result=await real.saveLocalCosting(input,expected,op);if(mode==='lost')throw Error('QA lost acknowledgment');return result;}};
+ const channels=new Map<string,(event:{data:unknown})=>void>();class Channel{onmessage:((event:{data:unknown})=>void)|null=null;private name:string;constructor(name:string){this.name=name;channels.set(name,e=>this.onmessage?.(e));}postMessage(_value:unknown){}close(){channels.delete(this.name);}}
  const original=globalThis.BroadcastChannel;Object.assign(globalThis,{BroadcastChannel:Channel,window:{BroadcastChannel:Channel,addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];component=()=>Panel({store,businessId,demo,parentBusy,isParentBusy:()=>parentBusy,onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
- return {real,peer,factory,item,priorInput,reads:()=>reads,calls:()=>calls,interaction:()=>interaction,mode:(next:typeof mode)=>{mode=next;if(next==='wait')gate=new Promise<void>(ok=>{release=ok;});},release:()=>release(),busy:(next:boolean)=>{parentBusy=next;},notify:(name:string,data:unknown)=>channels.get(name)?.({data}),context:(id:string,isDemo=false)=>{businessId=id;demo=isDemo;},setStore:(value:LocalStore)=>{store=value;},close(){for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');globalThis.BroadcastChannel=original;real.close();peer.close();}};
+ return {real,peer,factory,item,priorInput,applications:()=>applications,reads:()=>reads,calls:()=>calls,interaction:()=>interaction,mode:(next:typeof mode)=>{mode=next;if(next==='wait')gate=new Promise<void>(ok=>{release=ok;});},release:()=>release(),busy:(next:boolean)=>{parentBusy=next;},notify:(name:string,data:unknown)=>channels.get(name)?.({data}),context:(id:string,isDemo=false)=>{businessId=id;demo=isDemo;},setStore:(value:LocalStore)=>{store=value;},close(){for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');globalThis.BroadcastChannel=original;real.close();peer.close();}};
 }
 test('actual calculator editor preserves three price-mode fields, validates input and locks stale/double submits until real commit',async()=>{
  const f=await fixture();try{
@@ -113,5 +114,57 @@ test('actual kit editor adds distinct material, packaging and labor rows, explic
   click('+ Добавить строку');render();change('Категория','packaging','select',1);change('Название позиции','Упаковка','input',1);change('Стоимость ставки','20','input',1);
   click('+ Добавить строку');render();change('Категория','labor','select',2);change('Название позиции','Труд','input',2);change('Единица потребления','hour','select',2);change('Количество потребления','0,5','input',2);change('Единица ставки','hour','select',2);change('Стоимость ставки','200','input',2);change('Фиксированная сумма','20');change('Ручная цена','160');assert.ok(has('240,00 ₽'));assert.ok(has('120,00 ₽'));assert.equal(button('Сохранить версию')?.props.disabled,false);submit();await until(()=>has('Версия 0 сохранена')&&has('240,00 ₽'));
   const archive=await f.real.exportBackup(4),snapshot=archive.costingVersions[0].snapshot;assert.equal(snapshot.kind,'kit');assert.equal(snapshot.output.quantityMilli,2000);assert.deepEqual(snapshot.lines.map(l=>[l.category,l.cost]),[['material',10000],['packaging',2000],['labor',10000]]);assert.equal(new Set(snapshot.lines.map(l=>l.id)).size,3);assert.deepEqual([snapshot.result.batch.amount,snapshot.result.unitCost,snapshot.result.unitPrice,snapshot.result.marginBasisPoints],[24000,12000,16000,2500]);assert.equal(archive.directoryRecords.length,1);assert.equal(archive.orders.length,0);assert.equal(archive.stockLedgers.length,0);
+ }finally{f.close();}
+});
+
+const output={businessId:'biz',id:'output',name:'QA карточка',kind:'recipe',unit:'piece',active:true,unitCost:5000,priceRule:{kind:'manual',unitPrice:12000}} as const;
+async function openSaved(){await until(()=>button('Открыть')?.props.disabled===false);click('Открыть');await until(()=>button('Новая версия из последней')?.props.disabled===false);}
+async function openApply(){click('Применить в каталог');render();assert.ok(field('Карточка каталога','select'));}
+async function prepareApply(token:string){change('Карточка каталога',token,'select');click('Предпросмотр');await until(()=>has('Было')&&has('Станет')&&button('Подтвердить применение')?.props.disabled===false);}
+test('actual catalogue application chooses compatible exact target, previews and cancels without writes, then locked single commit and unchanged order/stock',async()=>{
+ const f=await fixture(true);try{
+  await f.real.createLocalCatalogItem(output,'out');await f.real.createLocalCatalogItem({...output,id:'wrong',name:'wrong unit',unit:'kg'},'out-wrong');await f.real.createLocalCatalogItem({...output,id:'inactive',name:'hidden card',active:false},'out-off');
+  await openSaved();const before=await f.real.exportBackup(4);await openApply();assert.equal(f.interaction().dirty,true);assert.ok(!has('wrong unit'));assert.ok(!has('hidden card'));assert.ok(!nodes(field('Карточка каталога','select')).some(n=>n.props.value==='sku@0'));
+  await prepareApply('output@0');assert.ok(has('50,00 ₽'));assert.ok(has('20,00 ₽'));assert.ok(has('120,00 ₽'));assert.ok(has('100,00 ₽'));assert.deepEqual(await f.real.exportBackup(4),before);
+  click('Отмена');render();assert.equal(f.applications().length,0);assert.equal(f.interaction().dirty,false);assert.deepEqual(await f.real.exportBackup(4),before);
+  await openApply();await prepareApply('output@0');const confirm=button('Подтвердить применение')!;f.busy(true);(confirm.props.onClick as ()=>void)();assert.equal(f.applications().length,0);f.busy(false);f.mode('wait');(confirm.props.onClick as ()=>void)();(confirm.props.onClick as ()=>void)();assert.equal(f.applications().length,1);assert.equal(f.interaction().busy,true);assert.deepEqual(await f.real.exportBackup(4),before);
+  f.release();await until(()=>has('записана версия 1')&&button('Применить в каталог')?.props.disabled===false);assert.equal(f.interaction().busy,false);const after=await f.real.exportBackup(4);assert.deepEqual(after.costingVersions,before.costingVersions);assert.deepEqual(after.orders,before.orders);assert.deepEqual(after.stockLedgers,before.stockLedgers);assert.deepEqual(await f.real.readLocalCatalogCosting('output',1),{costingId:'existing',costingRevision:0});
+  await f.peer.saveLocalCosting({...f.priorInput,revision:1},0,'newer');f.notify('bh-costing-v1',{businessId:'biz'});await until(()=>has('версия 1')&&button('Применить в каталог')?.props.disabled===false);change('Версия расчёта','0','select');assert.ok(has('Историческая версия'));assert.equal(button('Применить в каталог')?.props.disabled??true,true);(confirm.props.onClick as ()=>void)();assert.equal(f.applications().length,1);
+ }finally{f.close();}
+});
+test('unknown output clearing requires explicit checkbox; creation starts with recipe name and exact lost acknowledgment retry does not duplicate',async()=>{
+ const f=await fixture(true);try{
+  await f.real.createLocalCatalogItem(output,'out');await f.real.saveLocalCosting({...f.priorInput,revision:1,overhead:{kind:'fixed',amount:null},priceRule:{kind:'markup',basisPoints:2000}},0,'unknown');
+  await openSaved();await openApply();change('Карточка каталога','output@0','select');click('Предпросмотр');await until(()=>has('Станет')&&button('Подтвердить применение')!==undefined);assert.ok(has('Неизвестно'));assert.ok(has('будут очищены'));assert.equal(button('Подтвердить применение')?.props.disabled,true);
+  (button('Подтвердить применение')!.props.onClick as ()=>void)();assert.equal(f.applications().length,0);click('Отмена');render();await openApply();change('Карточка каталога','new','select');assert.equal(field('Название новой карточки').props.value,'QA Рецепт');change('Название новой карточки','QA новый товар');click('Предпросмотр');await until(()=>button('Подтвердить применение')!==undefined&&has('Неизвестно'));
+  const check=visible.find(n=>n.type==='input'&&n.props.type==='checkbox');assert.ok(check);(check.props.onChange as (e:{target:{checked:boolean}})=>void)({target:{checked:true}});render();
+  f.mode('lost');click('Подтвердить применение');await until(()=>button('Повторить ту же операцию')?.props.disabled===false);assert.equal(f.applications().length,1);const original=f.applications()[0],stored=(await f.real.readLocalCatalogItem(original.catalogId))!;assert.equal(stored.name,'QA новый товар');assert.equal(stored.unitCost,null);assert.equal(stored.unitPrice,null);assert.equal(f.interaction().busy,true);
+  f.mode('normal');click('Повторить ту же операцию');await until(()=>has('записана версия 0')&&button('Применить в каталог')?.props.disabled===false);assert.deepEqual(f.applications(),[original,original]);assert.equal((await f.real.exportBackup(4)).directoryRecords.length,3);assert.equal(f.interaction().busy,false);
+ }finally{f.close();}
+});
+test('stale target after preview never applies; stale ingredient blocks new preview and failed result reconciliation leaves no success',async()=>{
+ const f=await fixture(true);try{
+  await f.real.createLocalCatalogItem(output,'out');await openSaved();await openApply();await prepareApply('output@0');
+  // No notification: the transaction still rejects a target changed after preview.
+  await f.peer.updateLocalCatalogItem({...output,name:'QA updated'},0,'changed');const changed=await f.real.exportBackup(4);
+  click('Подтвердить применение');await until(()=>button('Сверить с базой')?.props.disabled===false);assert.equal(f.applications().length,1);assert.equal(has('записана версия'),false);assert.deepEqual(await f.real.exportBackup(4),changed);
+  click('Сверить с базой');await until(()=>has('Операция не записана')&&button('Предпросмотр')!==undefined);assert.equal(f.interaction().busy,false);assert.ok(!has('записана версия'));assert.equal(button('Подтвердить применение'),undefined);
+  await f.peer.updateLocalCatalogItem({...sku,unitCost:15000},0,'changed-ingredient');f.notify(DIRECTORY_CHANNEL,{businessId:'biz',kind:'catalog'});await until(()=>has('Сохраните новую версию'));assert.equal(button('Предпросмотр')?.props.disabled,true);click('Отмена');render();assert.equal(button('Применить в каталог')?.props.disabled,true);assert.deepEqual(await f.real.readLocalCatalogCosting('output',1),null);
+ }finally{f.close();}
+});
+test('lost apply acknowledgement is checked against original tagged receipt after another edit; old buttons cannot commit again',async()=>{
+ const f=await fixture(true);try{
+  await f.real.createLocalCatalogItem(output,'out');await openSaved();await openApply();await prepareApply('output@0');
+  f.mode('lost');click('Подтвердить применение');await until(()=>button('Сверить с базой')?.props.disabled===false);const old=button('Повторить ту же операцию')!;
+  const applied=(await f.peer.readLocalCatalogItem('output'))!;assert.equal(applied.revision,1);await f.peer.updateLocalCatalogItem({...output,name:'QA changed'},1,'later');const before=await f.real.exportBackup(4);
+  click('Сверить с базой');await until(()=>has('уже записана версия 1')&&button('Применить в каталог')?.props.disabled===false);assert.equal(f.applications().length,1);assert.deepEqual(await f.real.exportBackup(4),before);(old.props.onClick as ()=>void)();assert.equal(f.applications().length,1);
+ }finally{f.close();}
+});
+test('restore and changed UI context reject a stale confirmation and never show success in demo',async()=>{
+ const f=await fixture(true);try{
+  await f.real.createLocalCatalogItem(output,'out');await openSaved();await openApply();await prepareApply('output@0');const old=button('Подтвердить применение')!;
+  f.context('other',true);render();(old.props.onClick as ()=>void)();assert.equal(f.applications().length,0);assert.ok(has('Демонстрационный режим'));assert.ok(!has('QA карточка'));
+  f.context('biz');await openSaved();await openApply();await prepareApply('output@0');(old.props.onClick as ()=>void)();assert.equal(f.applications().length,0);
+  const stale=button('Подтвердить применение')!;const backup=await f.peer.exportBackup(4);await f.peer.restoreBackup(backup,await f.peer.previewBackup(backup));f.notify('business-helper-local',{revision:backup.revision+1});await until(()=>has('Данные расчётов не подтверждены'));(stale.props.onClick as ()=>void)();assert.equal(f.applications().length,0);assert.equal(button('Подтвердить применение')?.props.disabled,true);assert.ok(!has('записана версия'));assert.equal(await f.peer.readLocalCatalogCosting('output',0),null);
  }finally{f.close();}
 });

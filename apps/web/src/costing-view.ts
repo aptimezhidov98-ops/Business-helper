@@ -1,8 +1,10 @@
 import {calculateCosting,type CatalogCostRate,type CostCategory,type CostingInput,type CostingLineInput,type CostingSnapshot} from '../../../packages/domain/src/costing.ts';
-import {snapshotCatalogItem,type CatalogItem,type PriceRule} from '../../../packages/domain/src/catalog.ts';
+import {createCatalogItem,snapshotCatalogItem,type CatalogItem,type PriceRule} from '../../../packages/domain/src/catalog.ts';
 import {formatMoney,parseMoney,parseQuantity} from '../../../packages/domain/src/money.ts';
 import type {Unit} from '../../../packages/domain/src/orders.ts';
 import type {FullBackup,LocalStore} from './local-store.ts';
+import {applicationProjection} from './directory-store.ts';
+import type {CostingApplication,CostingApplicationView} from './costing-store.ts';
 import {parseMarkupPercent} from './directory-view.ts';
 import {formatQuantity} from './order-view.ts';
 export const COSTING_CHANNEL='bh-costing-v1';
@@ -59,4 +61,39 @@ export function captureCostingAttempt(form:CostingForm,businessId:string,data:Co
 export function costingReceiptStatus(archive:FullBackup,attempt:CostingAttempt):'committed'|'absent'|'conflict'{
  if(archive.state.workspace?.id!==attempt.input.businessId)throw new Error('Расчёт относится к другому бизнесу.');
  const row=archive.formatVersion===4?archive.costingVersions.find(v=>v.opId===attempt.opId):undefined;return row?sameCosting(row.snapshot,attempt.snapshot)?'committed':'conflict':'absent';
+}
+
+export type CatalogApplicationDraft={readonly snapshot:CostingSnapshot;readonly generation:number;readonly catalogId:string;readonly target:string;readonly name:string;readonly attempt:CatalogApplicationAttempt|null;readonly unknownConfirmed:boolean};
+export type CatalogApplicationAttempt={readonly command:CostingApplication;readonly view:CostingApplicationView};
+export function compatibleCostingTarget(item:CatalogItem,source:CostingSnapshot):boolean{return item.businessId===source.businessId&&item.active&&item.kind===source.kind&&item.unit===source.output.unit;}
+export const catalogToken=(item:CatalogItem)=>item.id+'@'+item.revision;
+export function applicationSourceCurrent(source:CostingSnapshot,data:CostingViewData|null):boolean{
+ if(!data||data.businessId!==source.businessId)return false;
+ const latest=data.latest.find(s=>s.id===source.id);if(!latest||!sameCosting(source,latest))return false;
+ const byId=new Map(data.catalog.map(item=>[item.id,item]));return source.lines.every(line=>line.rate.kind==='manual'||sourceMatches(line.rate,byId.get(line.rate.source.catalogId),source.businessId));
+}
+export function applicationTarget(draft:CatalogApplicationDraft,data:CostingViewData|null):CatalogItem|null{
+ return data?.catalog.find(item=>compatibleCostingTarget(item,draft.snapshot)&&catalogToken(item)===draft.target)??null;
+}
+export function applicationCurrent(draft:CatalogApplicationDraft,data:CostingViewData|null):boolean{
+ return applicationSourceCurrent(draft.snapshot,data)&&draft.generation===data?.generation&&
+ (draft.target==='new'?!data.catalog.some(item=>item.id===draft.catalogId)&&!!draft.name.trim():!!applicationTarget(draft,data));
+}
+export function sameCatalog(a:CatalogItem|null,b:CatalogItem|null):boolean{return JSON.stringify(a)===JSON.stringify(b);}
+export function captureCatalogApplication(draft:CatalogApplicationDraft,data:CostingViewData,opId:string):CatalogApplicationAttempt{
+ if(!applicationCurrent(draft,data))throw new Error('Расчёт или карточка изменились. Обновите данные и выберите заново.');
+ const s=draft.snapshot,before=applicationTarget(draft,data),base={businessId:s.businessId,generation:draft.generation,costingId:s.id,costingRevision:s.revision,catalogId:before?.id??draft.catalogId,opId};
+ const command:CostingApplication=before?{...base,expectedRevision:before.revision}:{...base,expectedRevision:null,newName:draft.name.trim()};
+ const after={...createCatalogItem({businessId:s.businessId,id:command.catalogId,name:before?.name??draft.name.trim(),kind:s.kind,unit:s.output.unit,unitCost:s.result.unitCost,priceRule:s.priceRule}),revision:before?before.revision+1:0};
+ return {command,view:{before,after,ref:{costingId:s.id,costingRevision:s.revision}}};
+}
+export function sameApplicationView(a:CostingApplicationView,b:CostingApplicationView):boolean{
+ return sameCatalog(a.before,b.before)&&sameCatalog(a.after,b.after)&&a.ref.costingId===b.ref.costingId&&a.ref.costingRevision===b.ref.costingRevision;
+}
+export function applicationReceiptStatus(archive:FullBackup,attempt:CatalogApplicationAttempt):'committed'|'absent'|'conflict'{
+ const {command,view}=attempt;if(archive.state.workspace?.id!==command.businessId)throw new Error('Карточка относится к другому бизнесу.');
+ const found=archive.directoryOperations.find(row=>!!row&&typeof row==='object'&&'opId'in row&&row.opId===command.opId);
+ if(!found)return 'absent';
+ const {receipt}=applicationProjection(archive.directoryRecords,view.after,view.ref,command.opId);
+ return Object.entries(receipt).every(([key,value])=>(found as Record<string,unknown>)[key]===value)?'committed':'conflict';
 }
