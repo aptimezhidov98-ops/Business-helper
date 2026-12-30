@@ -46,3 +46,25 @@ test('edit conflict retains the original, actual and proposed values until expli
  const restricted=resolveOrderEdit(makeEditConflict(draft,confirmed,proposed),'proposed','new');
  assert.equal(restricted.detailsOnly,true);assert.equal(restricted.form.lines[0].quantity,'6');assert.equal(restricted.form.notes,'Мой комментарий');
 });
+
+test('repeat order prepares new identities and current prices, never historical obligations or unavailable links',async()=>{
+ const {repeatOrderForm,toOrderInput}=await import('../apps/web/src/order-view.ts');
+ const {createCatalogItem,updateCatalogItem,snapshotCatalogItem}=await import('../packages/domain/src/catalog.ts');
+ const {createClient,updateClient,snapshotClient}=await import('../packages/domain/src/clients.ts');
+ const sku=(id:string)=>createCatalogItem({businessId:'biz',id,name:'Old '+id,kind:'product',unit:'piece',unitCost:100,priceRule:{kind:'manual',unitPrice:200}});
+ const active=sku('active'),inactive=sku('inactive'),changed=sku('changed'),missing=sku('missing'),client=createClient({businessId:'biz',id:'customer',name:'Old client'});
+ const line=(id:string,item:ReturnType<typeof sku>)=>({id,label:item.name,unit:item.unit,quantityMilli:2000,unitPrice:123,unitCost:45,catalogSnapshot:snapshotCatalogItem(item,'biz')});
+ let old=createOrder({businessId:'biz',id:'old',clientId:client.id,clientSnapshot:snapshotClient(client,'biz'),title:'Old order',dueDate:'2027-01-03',notes:'Old delivery arrangement',createdAt:'2026-12-28T18:00:00.000Z',lines:[line('a',active),line('b',inactive),line('c',changed),line('d',missing),{id:'m',label:'Manual',unit:'piece',quantityMilli:1000,unitPrice:800,unitCost:300}]});
+ const command=(opId:string,action:Parameters<typeof applyOrderCommand>[1]['action'])=>{old=applyOrderCommand(old,{businessId:'biz',orderId:old.id,opId,expectedRevision:old.revision,action});};
+ command('confirm',{type:'confirm'});command('pay',{type:'receive',amount:100});command('issue',{type:'fulfill_line',lineId:'a',quantityMilli:1000});command('cancel',{type:'cancel_all'});
+ const original=structuredClone(old),fresh=updateCatalogItem(active,0,{name:'Current',unitCost:321,priceRule:{kind:'manual',unitPrice:654}}),off=updateCatalogItem(inactive,0,{active:false}),kg=updateCatalogItem(changed,0,{unit:'kg'}),customer=updateClient(client,0,{name:'Current client'});
+ const {form,lineIssues,clientIssue}=repeatOrderForm(old,'biz',[customer],[fresh,off,kg]);
+ assert.notEqual(form.id,old.id);assert.notEqual(form.createdAt,old.createdAt);assert.equal(form.dueDate,'');assert.equal(form.notes,'');assert.equal(form.title,old.title);assert.equal(form.clientSnapshot?.name,'Current client');assert.equal(form.clientSnapshot?.clientRevision,1);assert.equal(clientIssue,null);
+ assert.equal(new Set(form.lines.map(l=>l.id)).size,5);assert.ok(form.lines.every(l=>!old.lines.some(x=>x.id===l.id)));
+ assert.deepEqual([form.lines[0].label,form.lines[0].quantity,form.lines[0].price,form.lines[0].cost,form.lines[0].catalogSnapshot?.catalogVersion],['Current','2','6,54','3,21',1]);
+ assert.deepEqual(form.lines.slice(1).map(l=>[l.quantity,l.unit,l.price,l.cost,l.catalogSnapshot,lineIssues[l.id]]),[['2','piece','','',null,'inactive'],['2','piece','','',null,'unit_changed'],['2','piece','','',null,'missing'],['1','piece','','',null,'manual']]);
+ const draft=createOrder(toOrderInput(form,'biz'));assert.equal(draft.status,'draft');assert.equal(draft.revision,0);assert.deepEqual(draft.payments,[]);assert.ok(draft.lines.every(l=>l.fulfilledMilli===0&&l.cancelledMilli===0));assert.deepEqual(old,original);
+ const unknown=updateCatalogItem(fresh,1,{unitCost:null,priceRule:{kind:'manual',unitPrice:null}}),unknownPrice=repeatOrderForm(old,'biz',[customer],[unknown]);
+ assert.deepEqual([unknownPrice.form.lines[0].price,unknownPrice.form.lines[0].cost,unknownPrice.form.lines[0].catalogSnapshot?.catalogVersion,unknownPrice.lineIssues[unknownPrice.form.lines[0].id]],['','',2,undefined]);
+ const missingClient=repeatOrderForm(old,'biz',[],[fresh]);assert.equal(missingClient.form.clientId,null);assert.equal(missingClient.clientIssue,'missing');assert.throws(()=>repeatOrderForm(old,'other',[],[]));
+});

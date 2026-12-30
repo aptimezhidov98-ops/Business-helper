@@ -44,6 +44,37 @@ export function formFromOrder(order:Order,opId:string=crypto.randomUUID()):Order
  return {id:order.id,opId,createdAt:order.createdAt,title:order.title,dueDate:order.dueDate??'',notes:order.notes,clientId:order.clientId,...(order.clientSnapshot?{clientSnapshot:{...order.clientSnapshot}}:{}),
  lines:order.lines.map(l=>({id:l.id,label:l.label,unit:l.unit,quantity:formatQuantity(l.quantityMilli),price:moneyField(l.unitPrice),cost:moneyField(l.unitCost),...(l.catalogSnapshot?{catalogSnapshot:{...l.catalogSnapshot}}:{})}))};
 }
+export type RepeatLineIssue='manual'|'missing'|'inactive'|'unit_changed';
+export type RepeatClientIssue='missing'|'unverified';
+/** A repeat is a new intent, not another event in the old order. Only
+ * current verified directory selections can supply a price or cost.
+ * Unknown/changed rows are detached and must be explicitly reviewed. */
+export function repeatOrderForm(order:Order,businessId:string,clients:readonly Client[],catalog:readonly CatalogItem[]){
+ if(order.businessId!==businessId||clients.some(row=>row.businessId!==businessId)||catalog.some(row=>row.businessId!==businessId))throw new Error('Данные относятся к другому бизнесу.');
+ const byCatalog=new Map(catalog.map(item=>[item.id,item])),lineIssues:Record<string,RepeatLineIssue>={};
+ let form:OrderForm={...makeOrderForm(),title:order.title,lines:order.lines.map(old=>{
+  const line:LineForm={...makeLineForm(),label:old.label,unit:old.unit,quantity:formatQuantity(old.quantityMilli),catalogSnapshot:null};
+  const source=old.catalogSnapshot,item=source?byCatalog.get(source.catalogId):undefined;
+  const issue:RepeatLineIssue|null=!source?'manual':!item?'missing':!item.active?'inactive':item.unit!==source.unit?'unit_changed':null;
+  if(issue){lineIssues[line.id]=issue;return line;}
+  if(!item||!source||item.revision<source.catalogVersion)throw new Error('Версия карточки каталога не подтверждена.');
+  const current=selectCatalogLine(line,item,businessId);
+  // A deliberately customised line label belongs to the order, not to the
+  // catalogue. Normal labels follow the current card name.
+  return old.label===source.name?current:{...current,label:old.label};
+ })};
+ let clientIssue:RepeatClientIssue|null=null;
+ if(order.clientId!==null){
+  const current=clients.find(row=>row.id===order.clientId);
+  if(!order.clientSnapshot)clientIssue='unverified';
+  else if(!current)clientIssue='missing';
+  else{
+   if(current.revision<order.clientSnapshot.clientRevision)throw new Error('Версия клиента не подтверждена.');
+   form=selectOrderClient(form,current,businessId);
+  }
+ }
+ return {form,lineIssues,clientIssue};
+}
 export function toOrderInput(form:OrderForm,businessId:string):OrderInput{
  const input:OrderInput={businessId,id:form.id,clientId:form.clientId,title:form.title.trim()||undefined,
   dueDate:form.dueDate||null,notes:form.notes,createdAt:form.createdAt,lines:form.lines.map(l=>({id:l.id,label:l.label,unit:l.unit,

@@ -263,3 +263,92 @@ test('old production form submit, quantity, actual and cancel controls cannot mu
   const ledger=(await qa.real.readLocalStock('flour'))!;assert.equal(ledger.events.length,3);assert.equal(ledger.events.at(-1)?.action.type,'material_settle');
  }finally{qa.close();}
 });
+
+test('actual repeat order prepares a reviewed draft with current prices and no old payments or stock, and cancelled form never saves',async()=>{
+ const OrdersPanel=await loadOrdersPanel(),real=await openLocalStore(new IDBFactory(),'repeat-order-ui');await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));
+ const {snapshotClient}=await import('../packages/domain/src/clients.ts');
+ const input=(id:string)=>({businessId:'biz',id,name:'QA '+id,kind:'product' as const,unit:'piece' as const,active:true,unitCost:500,priceRule:{kind:'manual' as const,unitPrice:1000}});
+ const sku=await real.createLocalCatalogItem(input('sku'),'sku'),off=await real.createLocalCatalogItem(input('off'),'off'),unit=await real.createLocalCatalogItem(input('unit'),'unit');
+ const client=await real.createLocalClient({businessId:'biz',id:'client',name:'QA Клиент старый',phone:null,contact:null,note:null},'client');
+ await real.applyLocalStock({businessId:'biz',catalogId:'sku',unit:'piece',opId:'open',expectedRevision:0,action:{type:'opening',quantityMilli:10000}});
+ const composed=(id:string,item:typeof sku)=>({id,label:item.name,unit:item.unit,quantityMilli:2000,unitPrice:item.unitPrice,unitCost:item.unitCost,catalogSnapshot:snapshotCatalogItem(item,'biz')});
+ let original=await real.createLocalOrder({businessId:'biz',id:'old',title:'QA Повтор заказа',dueDate:'2027-01-03',notes:'Старый срок и договорённость',createdAt:'2026-12-28T18:00:00.000Z',clientId:client.id,clientSnapshot:snapshotClient(client,'biz'),lines:[composed('a',sku),composed('b',off),composed('c',unit),{id:'d',label:'Ручная работа',unit:'piece',quantityMilli:1000,unitPrice:900,unitCost:300}]},'old-create');
+ const act=async(opId:string,action:Parameters<LocalStore['applyLocalOrder']>[0]['action'])=>{original=await real.applyLocalOrder({businessId:'biz',orderId:original.id,opId,expectedRevision:original.revision,action});};
+ await act('confirm',{type:'confirm'});await act('payment',{type:'receive',amount:1000});await act('issue',{type:'fulfill_line',lineId:'a',quantityMilli:1000});await act('cancel',{type:'cancel_all'});
+ const fresh=await real.updateLocalCatalogItem({...input('sku'),name:'QA Актуальный товар',unitCost:700,priceRule:{kind:'manual',unitPrice:2300}},0,'sku-update');
+ await real.updateLocalCatalogItem({...input('off'),active:false},0,'off-update');await real.updateLocalCatalogItem({...input('unit'),unit:'kg'},0,'unit-update');
+ const currentClient=await real.updateLocalClient({businessId:'biz',id:'client',name:'QA Клиент актуальный',phone:null,contact:null,note:null},0,'client-update');
+ let creates=0;store={...real,createLocalOrder:async(...a)=>{creates++;return real.createLocalOrder(...a);}};
+ component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ const before=await real.exportBackup(3);
+ try{
+  await until(()=>has('QA Повтор заказа'));click(button('Подробнее'));await until(()=>has('Позиции заказа')&&has('Выполнен частично'));
+  click(button('Повторить заказ'));await until(()=>has('Повтор заказа: новый черновик')&&has('QA Клиент актуальный')&&has('QA Актуальный товар'));
+  assert.ok(visible.some(n=>n.type==='input'&&n.props.value==='23,00'));assert.ok(visible.some(n=>n.type==='input'&&n.props.value==='7,00'));assert.equal(find('input',p=>p.type==='date').props.value,'');assert.equal(find('textarea').props.value,'');
+  assert.equal(visible.filter(n=>n.type==='button'&&text(n.props.children)==='Оставить ручной строкой').length,3);assert.equal(button('Сохранить заказ как черновик').props.disabled,true);
+  const stale=find('form');submit(stale);assert.equal(creates,0);click(button('Назад'));submit(stale);assert.equal(creates,0);render();
+  assert.deepEqual(await real.exportBackup(3),before);
+  click(button('Повторить заказ'));await until(()=>has('Повтор заказа: новый черновик')&&has('QA Клиент актуальный'));
+  click(button('Оставить ручной строкой'));render();change(find('select',p=>p['aria-label']==='Выбрать из каталога: позиция 3'),'unit');render();
+  click(button('Оставить ручной строкой'));render();assert.equal(button('Сохранить заказ как черновик').props.disabled,false);
+  const form=find('form');submit(form);submit(form);await until(()=>has('Черновик сохранён на устройстве.')&&has('Позиции заказа'));assert.equal(creates,1);
+  const orders=await real.listLocalOrders(),copy=orders.find(o=>o.id!=='old')!;assert.equal(orders.length,2);assert.equal(copy.status,'draft');assert.equal(copy.revision,0);assert.equal(copy.dueDate,null);assert.equal(copy.notes,'');assert.deepEqual(copy.payments,[]);assert.equal(copy.clientSnapshot?.clientRevision,currentClient.revision);
+  assert.deepEqual(copy.lines.map(l=>[l.quantityMilli,l.unit,l.unitPrice,l.unitCost,l.catalogSnapshot?.catalogVersion]),[[2000,'piece',2300,700,fresh.revision],[2000,'piece',null,null,undefined],[2000,'kg',1000,500,1],[1000,'piece',null,null,undefined]]);
+  assert.ok(copy.lines.every(l=>l.fulfilledMilli===0&&l.cancelledMilli===0&&!original.lines.some(old=>old.id===l.id)));assert.deepEqual(await real.readLocalOrder('old'),original);
+  const after=await real.exportBackup(3);assert.deepEqual(after.stockLedgers,before.stockLedgers);assert.deepEqual(after.directoryRecords,before.directoryRecords);assert.deepEqual(after.directoryOperations,before.directoryOperations);assert.equal(after.orderOperations.length,before.orderOperations.length+1);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
+
+test('repeat order rejects a valid retired draft callback, requires reselect on concurrent price change, and preserves an exact retry',async()=>{
+ const OrdersPanel=await loadOrdersPanel(),real=await openLocalStore(new IDBFactory(),'repeat-stale-price');await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));
+ const base={businessId:'biz',id:'sku',name:'QA Товар',kind:'product' as const,unit:'piece' as const,active:true,unitCost:500,priceRule:{kind:'manual' as const,unitPrice:1000}};
+ const sku=await real.createLocalCatalogItem(base,'sku');
+ await real.createLocalOrder({businessId:'biz',id:'old',clientId:'unverified-client',title:'QA Повтор актуальной цены',lines:[{id:'one',label:sku.name,unit:'piece',quantityMilli:1000,unitPrice:1000,unitCost:500,catalogSnapshot:snapshotCatalogItem(sku,'biz')}]},'old');
+ let calls=0,lost=false,recorded:{id:string;opId:string}[]=[];
+ store={...real,createLocalOrder:async(input,opId)=>{calls++;recorded.push({id:input.id,opId});const result=await real.createLocalOrder(input,opId);if(!lost){lost=true;throw Error('QA lost create acknowledgment');}return result;}};
+ component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ const initial=await real.exportBackup(3);
+ async function repeat(){
+  click(button('Повторить заказ'));await until(()=>has('Повтор заказа: новый черновик')&&has('Прежний клиент недоступен'));
+  assert.equal(button('Сохранить заказ как черновик').props.disabled,true);click(button('Продолжить без клиента'));render();assert.equal(button('Сохранить заказ как черновик').props.disabled,false);
+ }
+ try{
+  await until(()=>has('QA Повтор актуальной цены'));click(button('Подробнее'));await until(()=>has('Позиции заказа')&&!button('Подтвердить заказ').props.disabled);
+  const formerConfirm=button('Подтвердить заказ');await repeat();click(formerConfirm);await tick();assert.deepEqual(await real.exportBackup(3),initial,'hidden source order control may not confirm the original while reviewing the repeat');
+  const retired=find('form');click(button('Назад'));submit(retired);assert.equal(calls,0);render();
+  await repeat();submit(retired);assert.equal(calls,0);assert.deepEqual(await real.exportBackup(3),initial);
+  const updated=await real.updateLocalCatalogItem({...base,unitCost:800,priceRule:{kind:'manual',unitPrice:2400}},0,'new-price'),before=await real.exportBackup(3);
+  submit(find('form'));await until(()=>has('Источник требует проверки'));assert.equal(calls,1);assert.deepEqual(await real.exportBackup(3),before);assert.equal(button('Сохранить заказ как черновик').props.disabled,true);
+  click(button('Обновить справочники'));await until(()=>visible.some(n=>n.type==='option'&&text(n.props.children).includes('24,00 ₽')));
+  change(find('select',p=>p['aria-label']==='Выбрать из каталога: позиция 1'),'sku');render();assert.ok(visible.some(n=>n.type==='input'&&n.props.value==='24,00'));
+  submit(find('form'));await until(()=>has('Проверьте создание заказа')&&button('Повторить ту же операцию').props.disabled===false);assert.equal(calls,2);assert.equal((await real.listLocalOrders()).length,2);
+  click(button('Повторить ту же операцию'));await until(()=>has('Черновик сохранён на устройстве.')&&has('Позиции заказа'));assert.equal(calls,3);assert.deepEqual(recorded[1],recorded[2]);assert.equal(recorded[0].id,recorded[1].id);assert.notEqual(recorded[0].opId,recorded[1].opId);
+  const rows=await real.listLocalOrders(),copy=rows.find(o=>o.id!=='old')!;assert.equal(rows.length,2);assert.equal(copy.clientId,null);assert.equal(copy.lines[0].unitPrice,2400);assert.equal(copy.lines[0].unitCost,800);assert.equal(copy.lines[0].catalogSnapshot?.catalogVersion,updated.revision);assert.equal(copy.confirmed,false);
+  const final=await real.exportBackup(3);assert.deepEqual(final.stockLedgers,before.stockLedgers);assert.equal(final.orderOperations.length,before.orderOperations.length+1);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
+
+test('delayed repeat directory read from store A cannot overwrite a repeat preview in store B with the same IDs',async()=>{
+ const OrdersPanel=await loadOrdersPanel();
+ async function seed(name:string,price:number){
+  const real=await openLocalStore(new IDBFactory(),'repeat-context-'+name);await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));
+  const sku=await real.createLocalCatalogItem({businessId:'biz',id:'sku',name:'QA Card '+name,kind:'product',unit:'piece',active:true,unitCost:500,priceRule:{kind:'manual',unitPrice:price}},'sku');
+  await real.createLocalOrder({businessId:'biz',id:'same',title:'QA Order '+name,lines:[{id:'one',label:sku.name,unit:'piece',quantityMilli:1000,unitPrice:price,unitCost:500,catalogSnapshot:snapshotCatalogItem(sku,'biz')}]},'create');
+  let gate:Promise<void>|null=null,reads=0,finished=0;
+  const proxy:LocalStore={...real,listLocalCatalogItems:async()=>{reads++;const rows=await real.listLocalCatalogItems();if(gate)await gate;finished++;return rows;}};
+  return {real,proxy,reads:()=>reads,finished:()=>finished,hold(){let release!:()=>void;gate=new Promise<void>(ok=>release=ok);return ()=>{gate=null;release();};}};
+ }
+ const a=await seed('A',1000),b=await seed('B',2500),beforeA=await a.real.exportBackup(3),beforeB=await b.real.exportBackup(3);store=a.proxy;
+ component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ try{
+  await until(()=>has('QA Order A'));click(button('Подробнее'));await until(()=>has('Позиции заказа'));
+  const release=a.hold();click(button('Повторить заказ'));await until(()=>a.reads()===1);
+  store=b.proxy;render();await until(()=>has('QA Order B'));click(button('Подробнее'));await until(()=>has('Позиции заказа'));
+  click(button('Повторить заказ'));await until(()=>has('Повтор заказа: новый черновик')&&visible.some(n=>n.type==='input'&&n.props.value==='25,00'));const current=find('form');release();await until(()=>a.finished()===1);render();
+  assert.ok(visible.some(n=>n.type==='input'&&n.props.value==='25,00'));assert.equal(visible.some(n=>n.type==='input'&&n.props.value==='10,00'),false);
+  submit(current);await until(()=>has('Черновик сохранён на устройстве.'));assert.deepEqual(await a.real.exportBackup(3),beforeA);const after=await b.real.exportBackup(3);assert.equal(after.orders.length,2);assert.equal(after.orderOperations.length,beforeB.orderOperations.length+1);assert.deepEqual(after.stockLedgers,beforeB.stockLedgers);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');a.real.close();b.real.close();}
+});
