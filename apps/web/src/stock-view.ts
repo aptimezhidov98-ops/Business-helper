@@ -1,4 +1,5 @@
 import {applyStockCommand,createStockLedger,stockActionFingerprint,stockSummary,type StockAction,type StockCommand,type StockEvent,type StockLedger,type StockSummary,type StockUnit} from '../../../packages/domain/src/stock.ts';
+import type {DraftComponentDemand} from './component-demand.ts';
 import type {CostingSnapshot} from '../../../packages/domain/src/costing.ts';
 import type {CatalogItem} from '../../../packages/domain/src/catalog.ts';
 import type {Order,Unit} from '../../../packages/domain/src/orders.ts';
@@ -12,7 +13,7 @@ export type StockDirectorySnapshot={readonly businessId:string;readonly rows:rea
 export type DraftStockLine={readonly lineId:string;readonly mode:StockLineBinding['mode']|'unavailable';readonly reservedMilli:number|null;readonly shortMilli:number|null;readonly error?:string};
 export type OrderCostingSource={readonly lineId:string;readonly snapshot:CostingSnapshot};
 // The order detail view obtains these read-only sources in the same validated snapshot as stock.
-export type OrderStockSnapshot={readonly businessId:string;readonly orderId:string;readonly orderRevision:number;readonly view:OrderStockView;readonly costingSources:readonly OrderCostingSource[];readonly preview:readonly DraftStockLine[];readonly ledgerRevisions:readonly {readonly catalogId:string;readonly revision:number}[]};
+export type OrderStockSnapshot={readonly businessId:string;readonly orderId:string;readonly orderRevision:number;readonly view:OrderStockView;readonly costingSources:readonly OrderCostingSource[];readonly componentDemand:DraftComponentDemand|null;readonly preview:readonly DraftStockLine[];readonly ledgerRevisions:readonly {readonly catalogId:string;readonly revision:number}[]};
 const physical=(unit:Unit):unit is StockUnit=>unit==='piece'||unit==='kg'||unit==='g'||unit==='liter'||unit==='meter';
 const compare=(a:string,b:string)=>a<b?-1:a>b?1:0;
 export const stockQty=(n:number,unit:Unit)=>`${formatQuantity(n)} ${UNITS[unit]}`;
@@ -27,13 +28,19 @@ export function stockDirectoryRows(businessId:string,catalog:readonly CatalogIte
  if(byId.size)throw new Error('Не найдена карточка отслеживаемого товара.');
  return rows.sort((a,b)=>a.item.name.localeCompare(b.item.name,'ru')||compare(a.item.id,b.item.id));
 }
-export function draftStockPreview(order:Order,catalog:ReadonlyMap<string,CatalogItem>,ledgers:readonly StockLedger[]):DraftStockLine[]{
+// Shared within one draft snapshot: a direct sale and component demand for
+// the same SKU use the same available balance without replaying its ledger twice.
+export function stockAvailability(ledgers:readonly StockLedger[]):(id:string)=>number|null{
+ const byId=new Map(ledgers.map(ledger=>[ledger.scope.catalogId,ledger])),memo=new Map<string,number|null>();
+ return id=>{if(!memo.has(id)){const ledger=byId.get(id);memo.set(id,ledger?stockSummary(ledger).availableMilli:null);}return memo.get(id)??null;};
+}
+export function draftStockPreview(order:Order,catalog:ReadonlyMap<string,CatalogItem>,ledgers:readonly StockLedger[],availableFor=stockAvailability(ledgers)):DraftStockLine[]{
  const tracked=new Map(ledgers.map(l=>[l.scope.catalogId,l])),ids=new Set(tracked.keys()),available=new Map<string,number>();
  return [...order.lines].sort((a,b)=>compare(a.id,b.id)).map(line=>{
   try{
    const binding=chooseConfirmStockLine(line,catalog,ids);if(binding.mode!=='tracked')return {lineId:line.id,mode:binding.mode,reservedMilli:null,shortMilli:null};
-   const id=binding.source.catalogId,ledger=tracked.get(id)!;
-   const stock=available.get(id)??stockSummary(ledger).availableMilli,reservedMilli=Math.min(stock,line.quantityMilli);
+   const id=binding.source.catalogId,stock=available.get(id)??availableFor(id);if(stock===null)throw new Error('Складская связь не проверена.');
+   const reservedMilli=Math.min(stock,line.quantityMilli);
    available.set(id,stock-reservedMilli);return {lineId:line.id,mode:'tracked',reservedMilli,shortMilli:line.quantityMilli-reservedMilli};
   }catch(e){return {lineId:line.id,mode:'unavailable',reservedMilli:null,shortMilli:null,error:e instanceof Error?e.message:'Складская связь не проверена.'};}
  });

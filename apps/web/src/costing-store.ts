@@ -83,10 +83,10 @@ export function assertAppliedCost(item:CatalogItem,snapshot:CostingSnapshot|unde
  (previous&&(!previous.active||previous.kind!==item.kind||previous.unit!==item.unit||previous.name!==item.name)))throw invalid();
 }
 type AppliedHistory=readonly {entry:CatalogItem;ref:CostingRef|null;opId:string}[];
-export function* effectiveCostRefs(history:AppliedHistory):Generator<{revision:number;ref:CostingRef|null}>{
+export function* effectiveCostRefs(history:AppliedHistory):Generator<{revision:number;entry:CatalogItem;ref:CostingRef|null}>{
  let ref:CostingRef|null=null,previous:CatalogItem|null=null;
  for(const row of history){if(row.ref)ref=row.ref;else if(!previous||!sameCostFields(row.entry,previous))ref=null;
-  yield {revision:row.entry.revision,ref};previous=row.entry;
+  yield {revision:row.entry.revision,entry:row.entry,ref};previous=row.entry;
  }
 }
 export function effectiveCostRef(history:AppliedHistory,revision:number):CostingRef|null{

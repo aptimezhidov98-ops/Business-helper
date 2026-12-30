@@ -7,7 +7,8 @@ import {COSTING_STORE,costingId,planCostingVersion,validateCostingArchive,planCo
 import type {CostingInput,CostingSnapshot} from '../../../packages/domain/src/costing.ts';
 import {nonNegativeInteger} from '../../../packages/domain/src/money.ts';
 import {createOrder,applyOrderCommand,type Order} from '../../../packages/domain/src/orders.ts';
-import {stockDirectoryRows,draftStockPreview,type StockDirectorySnapshot,type OrderStockSnapshot,type OrderCostingSource} from './stock-view.ts';
+import {draftComponentDemand} from './component-demand.ts';
+import {stockDirectoryRows,draftStockPreview,stockAvailability,type StockDirectorySnapshot,type OrderStockSnapshot,type OrderCostingSource} from './stock-view.ts';
 import {DIRECTORY_STORES,validateDirectoryArchive,DirectoryIntegrityError,applicationHistory,applicationProjection,hasCostingReceipt} from './directory-store.ts';
 import {ORDER_STORE,OPERATION_STORE,validateOrderArchive,appendOrderEvent,type OrderStockAccess,type RecordEnvelope} from './order-store.ts';
 import {chooseConfirmStockScope,unknownConfirmStockScope,stockActionsFor,type OrderStockMetadata,type OrderStockView,type StoredOrderEvent} from './order-stock.ts';
@@ -130,24 +131,25 @@ export function validateBackup(input:unknown):LocalBackup{
 /** Resolve only the source versions in this already validated order/backup.
  * Do not consult a current catalog record, copy recipe data into the order,
  * or recheck each line by rereading the entire database. */
-function orderCostingSources(value:FullBackup,order:Order):OrderCostingSource[]{
- if(value.formatVersion!==4)return [];
- const groups=new Map<string,{receipts:unknown[];wanted:Map<number,CostingSnapshot|null>}>();
+function orderSources(value:FullBackup,order:Order):{costingSources:OrderCostingSource[];historical:Map<string,CatalogItem>}{
+ const groups=new Map<string,{receipts:unknown[];wanted:Map<number,{item:CatalogItem;snapshot:CostingSnapshot|null}|null>}>();
+ const historical=new Map<string,CatalogItem>(),costingSources:OrderCostingSource[]=[];
  for(const {catalogSnapshot:pin} of order.lines){if(!pin)continue;let group=groups.get(pin.catalogId);
   if(!group){group={receipts:[],wanted:new Map()};groups.set(pin.catalogId,group);}
   group.wanted.set(pin.catalogVersion,null);
  }
- if(!groups.size)return [];
+ if(!groups.size)return {historical,costingSources};
  for(const receipt of value.directoryOperations)if(obj(receipt)&&receipt.kind==='catalog'&&typeof receipt.entityId==='string')groups.get(receipt.entityId)?.receipts.push(receipt);
- const calculations=new Map(value.costingVersions.map(v=>[JSON.stringify([v.snapshot.id,v.snapshot.revision]),v.snapshot]));
- for(const [id,{receipts,wanted}] of groups)for(const {revision,ref} of effectiveCostRefs(applicationHistory(receipts,id))){
-  if(!ref||!wanted.has(revision))continue;
-  const snapshot=calculations.get(JSON.stringify([ref.costingId,ref.costingRevision]));if(!snapshot)throw fail();wanted.set(revision,snapshot);
+ const calculations=new Map(costingVersions(value).map(v=>[JSON.stringify([v.snapshot.id,v.snapshot.revision]),v.snapshot]));
+ for(const [id,{receipts,wanted}] of groups)for(const {revision,entry,ref} of effectiveCostRefs(applicationHistory(receipts,id))){
+  if(!wanted.has(revision))continue;
+  const snapshot=ref?calculations.get(JSON.stringify([ref.costingId,ref.costingRevision])):null;if(ref&&!snapshot)throw fail();wanted.set(revision,{item:entry,snapshot:snapshot??null});
  }
- return order.lines.flatMap(line=>{
-  const pin=line.catalogSnapshot,snapshot=pin&&groups.get(pin.catalogId)?.wanted.get(pin.catalogVersion);
-  return snapshot?[{lineId:line.id,snapshot}]:[];
- });
+ for(const line of order.lines){
+  const pin=line.catalogSnapshot;if(!pin)continue;const source=groups.get(pin.catalogId)?.wanted.get(pin.catalogVersion);if(!source)throw fail();
+  historical.set(line.id,source.item);if(source.snapshot)costingSources.push({lineId:line.id,snapshot:source.snapshot});
+ }
+ return {historical,costingSources};
 }
 function full(input:unknown):FullBackup{const value=validateBackup(input);if(value.formatVersion===1)throw fail();return value;}
 type FullWithStock=FullBackupV3|FullBackupV4;
@@ -402,14 +404,16 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
   readLocalOrderStockSnapshot:(orderId:string)=>run<OrderStockSnapshot|null>(false,(_tx,current,finish)=>{
    const record=stockOrderRecord(current.value,orderId);if(!record){finish(null);return;}
    const value=current.value,view=stockView(value,record),ledgers=withStock(value).stockLedgers;
-   let preview:OrderStockSnapshot['preview']=[],costingSources:OrderCostingSource[]=[];
+   let preview:OrderStockSnapshot['preview']=[],costingSources:OrderCostingSource[]=[],componentDemand:OrderStockSnapshot['componentDemand']=null;
    if(view.state==='draft'||value.formatVersion===4){
-    const order=record.events.reduce((previous,event)=>applyOrderCommand(previous,event),createOrder(record.initial));
-    if(view.state==='draft')preview=draftStockPreview(order,catalogMap(value.directoryRecords),ledgers);
-    costingSources=orderCostingSources(value,order);
+    const order=record.events.reduce((previous,event)=>applyOrderCommand(previous,event),createOrder(record.initial)),sources=orderSources(value,order);
+    costingSources=sources.costingSources;
+    if(view.state==='draft'){const catalog=catalogMap(value.directoryRecords),available=stockAvailability(ledgers);
+     preview=draftStockPreview(order,catalog,ledgers,available);componentDemand=draftComponentDemand(order,costingSources,sources.historical,catalog,available);
+    }
    }
    const relevant=new Set(view.lines.flatMap(row=>row.binding.mode==='tracked'?[row.binding.source.catalogId]:[]));
-   finish({businessId:record.businessId,orderId:record.orderId,orderRevision:record.events.length,view,preview,costingSources,ledgerRevisions:ledgers.filter(l=>relevant.has(l.scope.catalogId)).map(l=>({catalogId:l.scope.catalogId,revision:l.events.length}))});
+   finish({businessId:record.businessId,orderId:record.orderId,orderRevision:record.events.length,view,preview,costingSources,componentDemand,ledgerRevisions:ledgers.filter(l=>relevant.has(l.scope.catalogId)).map(l=>({catalogId:l.scope.catalogId,revision:l.events.length}))});
   }),
   applyLocalStock:async(original:StockCommand)=>{
    const command=structuredClone(original);

@@ -163,3 +163,18 @@ test('same business/order/revision in different stores never mixes order details
   assert.deepEqual(await a.real.exportBackup(4),beforeA);assert.deepEqual(await b.real.exportBackup(4),beforeB);
  }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');a.real.close();b.real.close();}
 });
+test('actual draft order shows combined material/direct shortage and exact manual need without writing stock or order',async()=>{
+ const OrdersPanel=await loadOrdersPanel(),real=await openLocalStore(new IDBFactory(),'component-demand-ui');await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));
+ const flour=await real.createLocalCatalogItem({businessId:'biz',id:'flour',name:'QA Мука',kind:'product',unit:'kg',unitCost:null,priceRule:{kind:'manual',unitPrice:null}},'flour');
+ await real.applyLocalStock({businessId:'biz',catalogId:'flour',unit:'kg',opId:'opening',expectedRevision:0,action:{type:'opening',quantityMilli:5000}});
+ const q={quantityMilli:1000,unit:'piece'} as const;await real.saveLocalCosting({businessId:'biz',id:'recipe',revision:0,name:'QA Рецепт',kind:'recipe',output:q,lines:[{id:'one',label:'QA Мука в рецепте',category:'material',consumed:{quantityMilli:4000,unit:'kg'},rate:{kind:'catalog',item:flour}},{id:'manual',label:'QA Упаковка',category:'packaging',consumed:q,rate:{kind:'manual',amount:null,basis:q}}],overhead:{kind:'fixed',amount:0},priceRule:{kind:'manual',unitPrice:null}},null,'recipe');
+ const item=await real.applyLocalCostingToCatalog({businessId:'biz',generation:0,costingId:'recipe',costingRevision:0,catalogId:'recipe-item',expectedRevision:null,newName:'QA Торт',opId:'apply'});
+ await real.createLocalOrder({businessId:'biz',id:'draft',title:'QA Потребность',lines:[{id:'cake',label:item.name,unit:'piece',quantityMilli:1000,unitPrice:null,unitCost:null,catalogSnapshot:snapshotCatalogItem(item,'biz')},{id:'sale',label:flour.name,unit:'kg',quantityMilli:2000,unitPrice:null,unitCost:null,catalogSnapshot:snapshotCatalogItem(flour,'biz')}]},'draft');
+ const before=await real.exportBackup(4);store=real;component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ try{
+  await until(()=>has('QA Потребность'));click(button('Подробнее'));await until(()=>has('Потребность материалов')&&has('Нужно: 6 кг')&&has('Доступно: 5 кг')&&has('Не хватает: 1 кг'));
+  assert.ok(has('не резерв и не фактический расход'));click(button('Из чего сложилась потребность'));render();assert.ok(has('QA Мука в рецепте'));assert.ok(has('4 кг'));assert.ok(has('Прямая позиция заказа'));assert.ok(has('2 кг'));
+  click(button('Строки без подтверждённого склада'));render();assert.ok(has('QA Упаковка'));assert.ok(has('1 шт.'));assert.ok(has('Без складской связи'));assert.deepEqual(await real.exportBackup(4),before);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
