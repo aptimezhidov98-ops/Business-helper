@@ -1,0 +1,109 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {registerHooks} from 'node:module';
+import {fileURLToPath} from 'node:url';
+import {setImmediate as tick} from 'node:timers/promises';
+import {transformWithOxc} from 'vite';
+import {isValidElement} from 'react';
+import {IDBFactory} from 'fake-indexeddb';
+import {openLocalStore,type LocalStore} from '../apps/web/src/local-store.ts';
+import {estimateReceiptStatus,type EstimateAttempt} from '../apps/web/src/estimate-view.ts';
+import {createWorkspace} from '../packages/domain/src/workspace.ts';
+
+
+// Real TSX handlers, lightweight hook host; fake-IDB, not native browser.
+async function loadPanel(){const url=new URL('../apps/web/src/EstimatePanel.tsx',import.meta.url),{code}=await transformWithOxc(await readFile(url,'utf8'),fileURLToPath(url),{jsx:{runtime:'automatic'}});
+ const hooks=registerHooks({resolve(specifier,context,next){return context.parentURL===url.href&&specifier==='react'?{url:import.meta.url,shortCircuit:true}:next(specifier,context);},load(u,context,next){return u===url.href?{format:'module',source:code,shortCircuit:true}:next(u,context);}});try{return (await import('../apps/web/src/EstimatePanel.tsx')).EstimatePanel;}finally{hooks.deregister();}}
+type Slot={value?:unknown;deps?:readonly unknown[];cleanup?:()=>void};let slots:Slot[]=[],index=0,effects:(()=>void)[]=[];
+function slot():Slot{return slots[index++]??(slots[index-1]={});}
+export function useState<T>(initial:T){const current=slot();if(!Object.hasOwn(current,'value'))current.value=initial;return [current.value,(next:T|((previous:T)=>T))=>{current.value=typeof next==='function'?(next as (previous:T)=>T)(current.value as T):next;}];}
+export function useRef<T>(initial:T){const current=slot();return current.value??(current.value={current:initial});}
+export function useEffect(effect:()=>void|(()=>void),deps:readonly unknown[]){const current=slot();if(!current.deps||deps.some((value,i)=>!Object.is(value,current.deps![i]))||deps.length!==current.deps.length){current.deps=deps;effects.push(()=>{current.cleanup?.();const cleanup=effect();current.cleanup=typeof cleanup==='function'?cleanup:undefined;});}}
+export const useLayoutEffect=useEffect;
+type Node={type:unknown;props:Record<string,unknown>};
+function nodes(value:unknown):Node[]{if(Array.isArray(value))return value.flatMap(nodes);if(!isValidElement<Record<string,unknown>>(value))return [];return [value,...nodes(value.props.children)];}
+function text(value:unknown):string{return typeof value==='string'?value:typeof value==='number'?String(value):Array.isArray(value)?value.map(text).join(''):isValidElement<Record<string,unknown>>(value)?text(value.props.children):'';}
+let visible:Node[]=[],component:()=>unknown;
+function render(){index=0;effects=[];visible=nodes(component());for(const effect of effects)effect();}
+function button(label:string){return visible.find(node=>node.type==='button'&&text(node.props.children).includes(label));}
+function click(label:string){const node=button(label);assert.ok(node,`missing ${label}`);assert.notEqual(node.props.disabled,true);(node.props.onClick as ()=>void)();}
+function has(label:string){return visible.some(node=>text(node.props.children).includes(label));}
+async function until(check:()=>boolean){const deadline=Date.now()+2000;do{render();if(check())return;await tick();}while(Date.now()<deadline);assert.fail('EstimatePanel predicate not reached: '+visible.filter(n=>['h1','h2','p','button','div'].includes(String(n.type))).map(n=>text(n.props.children)).join(' | ').slice(0,2000));}
+function field(label:string,tag='input',index=0){const found=visible.filter(node=>node.type==='label'&&text(node.props.children).startsWith(label))[index];const control=found&&nodes(found.props.children).find(node=>node.type===tag);assert.ok(control,`missing ${label} ${index}`);return control;}
+function change(label:string,value:string,tag='input',index=0){const node=field(label,tag,index);(node.props.onChange as (e:{target:{value:string}})=>void)({target:{value}});render();}
+function submit(node=visible.find(n=>n.type==='form')){assert.ok(node);(node.props.onSubmit as (e:{preventDefault:()=>void})=>void)({preventDefault(){}});}
+test('actual estimate UI creates and reviews material packaging/labor in zones, cancel and uncertain save reconcile exactly, historical read-only and no order/stock/cash writes',async()=>{
+ const Panel=await loadPanel(),factory=new IDBFactory(),real=await openLocalStore(factory,'estimate-panel');
+ await real.updateState(s=>createWorkspace(s,'biz','QA','repair'));const before=await real.exportBackup(3);
+ let calls=0,lost=true,dirty=false,busy=false;
+ const proxy:LocalStore={...real,saveLocalEstimate:async(input,expected,op)=>{calls++;const result=await real.saveLocalEstimate(input,expected,op);if(lost)throw Error('QA lost acknowledgment');return result;}};
+ component=()=>Panel({store:proxy,businessId:'biz',demo:false,parentBusy:false,isParentBusy:()=>false,onInteractionState:(d,b)=>{dirty=d;busy=b;}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];
+ try{
+  await until(()=>!!button('Новая смета')&&!button('Новая смета')!.props.disabled);
+  click('Новая смета');render();assert.equal(dirty,true);const old=visible.find(n=>n.type==='form')!;
+  click('Отмена');render();submit(old);assert.equal(calls,0);assert.deepEqual(await real.exportBackup(3),before);
+  click('Новая смета');render();change('Название сметы','QA Ремонт');change('Зона','Кухня');change('Название позиции','Плитка');change('Количество по норме','2,4');change('Единица','m2','select');change('Запас','10');change('Размер упаковки','1,5');change('Ставка, ₽','1500');change('Количество в ставке','1,5');
+  click('+ Добавить строку');render();change('Вид строки','labor','select',1);change('Зона','Кухня','input',1);change('Название позиции','Укладка','input',1);change('Количество по норме','2,4','input',1);change('Единица','m2','select',1);change('Ставка, ₽','700','input',1);
+  assert.ok(has('2,64 м²')&&has('3 м²')&&has('2 упак.')&&has('4 320,00 ₽')&&has('4 680,00 ₽'),'actual summary and per-line package labels');
+  assert.equal(visible.filter(n=>n.type==='label'&&text(n.props.children).startsWith('Размер упаковки')).length,1);
+  submit(old);assert.equal(calls,0);const form=visible.find(n=>n.type==='form');submit(form);submit(form);await until(()=>!!button('Сверить сохранение')&&!button('Сверить сохранение')!.props.disabled);
+  assert.equal(calls,1);assert.equal(busy,true);click('Сверить сохранение');await until(()=>has('Версия уже была сохранена')&&has('Итог сметы')&&!!button('Новая версия из последней'));assert.equal(calls,1);
+  const [saved]=await real.listLocalEstimates();assert.equal(saved.result.purchase.amount,468000);assert.equal(saved.result.consumption.amount,432000);assert.equal(saved.revision,0);
+  lost=false;click('Новая версия из последней');render();change('Ставка, ₽','');assert.ok(has('Неизвестно'));submit();await until(()=>has('Версия 1 сохранена')&&!!button('Новая версия из последней'));assert.equal(calls,2);
+  const versions=await real.readLocalEstimateVersions(saved.id);assert.equal(versions.length,2);assert.deepEqual(versions[0],saved);assert.equal(versions[1].result.purchase.amount,null);assert.equal(versions[1].result.purchase.knownSubtotal,168000);
+  change('Версия сметы','0','select');assert.ok(has('Историческая версия')&&has('4 680,00 ₽'));assert.equal(button('Новая версия из последней')?.props.disabled,true);
+  const final=await real.exportBackup(4);for(const k of ['orders','orderOperations','directoryRecords','directoryOperations','stockLedgers'] as const)assert.deepEqual(final[k],before[k]);assert.equal(final.costingVersions.length,2);
+ }finally{for(const s of slots)s.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
+test('actual estimate UI refreshes a replaced historical version even when the latest snapshot is byte-identical',async()=>{
+ const Panel=await loadPanel(),factory=new IDBFactory(),real=await openLocalStore(factory,'estimate-history-restore');
+ await real.updateState(s=>createWorkspace(s,'biz','QA','repair'));
+ const line={id:'w',kind:'labor',zone:'QA',label:'Работа',unit:'hour',quantityMilli:1000,rate:{amount:1000,basisQuantityMilli:1000}} as const;
+ const initial={businessId:'biz',id:'estimate',revision:0,name:'QA Старая',lines:[line]},first=await real.saveLocalEstimate(initial,null,'e0');await real.saveLocalEstimate({...initial,revision:1,name:'QA Последняя'},first,'e1');
+ const other=await openLocalStore(new IDBFactory(),'other');await other.updateState(s=>createWorkspace(s,'biz','QA','repair'));
+ const replacement=await other.saveLocalEstimate({...initial,name:'QA Замена истории'},null,'e0');await other.saveLocalEstimate({...initial,revision:1,name:'QA Последняя'},replacement,'e1');
+ const archive=await other.exportBackup(4);other.close();
+ let focus=()=>{};Object.assign(globalThis,{window:{addEventListener(type:string,handler:()=>void){if(type==='focus')focus=handler;},removeEventListener(){},confirm(){return true;}}});slots=[];
+ component=()=>Panel({store:real,businessId:'biz',demo:false,parentBusy:false,isParentBusy:()=>false,onInteractionState(){}});
+ try{
+  await until(()=>has('QA Последняя')&&!!button('Открыть'));click('Открыть');await until(()=>!!button('Новая версия из последней')&&!button('Новая версия из последней')!.props.disabled);
+  change('Версия сметы','0','select');assert.ok(has('QA Старая')&&has('Историческая версия'));
+  await real.restoreBackup(archive,await real.previewBackup(archive));focus();await until(()=>has('QA Замена истории')&&has('Историческая версия'));
+  assert.equal(has('QA Старая'),false);assert.equal(button('Новая версия из последней')?.props.disabled,true);
+  assert.deepEqual(await real.readLocalEstimateVersions('estimate'),[replacement,archive.costingVersions.find(v=>v.opId==='e1')?.snapshot]);
+  const peer=await openLocalStore(factory,'estimate-history-restore');try{await peer.restoreBackup(archive,await peer.previewBackup(archive));focus();await until(()=>has('Данные восстановлены в другом окне')&&!has('QA Замена истории'));assert.equal(has('QA Старая'),false);}finally{peer.close();}
+ }finally{for(const s of slots)s.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
+
+test('actual lost acknowledgement cannot be proved by same final estimate and operation with a different predecessor after restore',async()=>{
+ const Panel=await loadPanel(),factory=new IDBFactory(),real=await openLocalStore(factory,'estimate-ack-restore');
+ await real.updateState(s=>createWorkspace(s,'biz','QA','repair'));
+ const line={id:'w',kind:'labor',zone:'QA',label:'Работа',unit:'hour',quantityMilli:1000,rate:{amount:1000,basisQuantityMilli:1000}} as const;
+ const initial={businessId:'biz',id:'estimate',revision:0,name:'QA История A',lines:[line]},first=await real.saveLocalEstimate(initial,null,'e0');const captured:{attempt?:EstimateAttempt}={};let calls=0;
+ const proxy:LocalStore={...real,saveLocalEstimate:async(input,expected,opId)=>{calls++;const snapshot=await real.saveLocalEstimate(input,expected,opId);captured.attempt={input,expected,opId,snapshot};throw Error('QA lost acknowledgment');}};
+ component=()=>Panel({store:proxy,businessId:'biz',demo:false,parentBusy:false,isParentBusy:()=>false,onInteractionState(){}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];
+ try{
+  await until(()=>has('QA История A')&&!!button('Открыть'));click('Открыть');await until(()=>!!button('Новая версия из последней')&&!button('Новая версия из последней')!.props.disabled);
+  click('Новая версия из последней');render();change('Название сметы','QA Один результат');submit();await until(()=>!!button('Сверить сохранение')&&!button('Сверить сохранение')!.props.disabled);
+  const a=captured.attempt!;assert.ok(a);assert.deepEqual(a.expected,first);assert.equal(calls,1);
+  const original=await real.exportBackup(4);assert.equal(estimateReceiptStatus(original,a),'committed');
+  assert.equal(estimateReceiptStatus(original,{...a,expected:null}),'conflict');assert.equal(estimateReceiptStatus(original,{...a,opId:'missing'}),'absent');
+  assert.equal(estimateReceiptStatus(original,{input:initial,expected:null,opId:'e0',snapshot:first}),'committed');
+  assert.equal(estimateReceiptStatus(original,{input:initial,expected:first,opId:'e0',snapshot:first}),'conflict');
+  const other=await openLocalStore(new IDBFactory(),'estimate-ack-other');let replacement:typeof original;
+  try{
+   await other.updateState(s=>createWorkspace(s,'biz','QA','repair'));
+   const baseB=await other.saveLocalEstimate({...initial,name:'QA История B'},null,'e0');
+   assert.notDeepEqual(baseB,first);assert.deepEqual(await other.saveLocalEstimate(a.input,baseB,a.opId),a.snapshot);replacement=await other.exportBackup(4);
+  }finally{other.close();}
+  await real.restoreBackup(replacement!,await real.previewBackup(replacement!));const restored=await real.exportBackup(4);
+  await assert.rejects(real.saveLocalEstimate(a.input,a.expected,a.opId),/версия сметы изменилась/i);
+  click('Сверить сохранение');await until(()=>has('Версия уже была сохранена')||has('Сохранение не подтверждено'));
+  assert.equal(estimateReceiptStatus(restored,a),'conflict');assert.equal(has('Версия уже была сохранена'),false);assert.equal(has('Сохранение не подтверждено'),true);
+  await until(()=>has('Новая версия сметы')&&button('Сохранить версию')?.props.disabled===true&&has('Версия сметы изменилась'));
+  assert.equal(field('Название сметы').props.value,a.snapshot.name);submit();assert.equal(calls,1);assert.deepEqual(await real.exportBackup(4),restored);
+ }finally{for(const s of slots)s.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});

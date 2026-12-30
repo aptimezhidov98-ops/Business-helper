@@ -60,7 +60,7 @@ export function captureCostingAttempt(form:CostingForm,businessId:string,data:Co
 }
 export function costingReceiptStatus(archive:FullBackup,attempt:CostingAttempt):'committed'|'absent'|'conflict'{
  if(archive.state.workspace?.id!==attempt.input.businessId)throw new Error('Расчёт относится к другому бизнесу.');
- const row=archive.formatVersion===4?archive.costingVersions.find(v=>v.opId===attempt.opId):undefined;return row?sameCosting(row.snapshot,attempt.snapshot)?'committed':'conflict':'absent';
+ const row=archive.formatVersion===4?archive.costingVersions.find(v=>v.opId===attempt.opId):undefined;return row?row.snapshot.formatVersion===1&&sameCosting(row.snapshot,attempt.snapshot)?'committed':'conflict':'absent';
 }
 
 export type CatalogApplicationDraft={readonly snapshot:CostingSnapshot;readonly generation:number;readonly catalogId:string;readonly target:string;readonly name:string;readonly attempt:CatalogApplicationAttempt|null;readonly unknownConfirmed:boolean};

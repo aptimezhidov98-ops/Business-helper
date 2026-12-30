@@ -86,13 +86,13 @@ async function rawV9(factory:IDBFactory,name:string,old:FullBackupV3){
 }
 const rawOpen=(f:IDBFactory,name:string,version?:number)=>new Promise<IDBDatabase>((ok,no)=>{const r=version===undefined?f.open(name):f.open(name,version);r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});
 const snapshot=(base:IDBDatabase)=>new Promise<unknown[]>((ok,no)=>{const names=Array.from(base.objectStoreNames),tx=base.transaction(names),gets=names.map(name=>tx.objectStore(name).getAll());tx.oncomplete=()=>ok(gets.map(g=>g.result));tx.onabort=()=>no(tx.error);});
-test('V9 closed archive history upgrades to V11 with identical old archive bytes, blocked obsolete writer and no new object stores',async()=>{
+test('V9 closed archive history upgrades to V12 with identical old archive bytes, blocked obsolete writer and no new object stores',async()=>{
  const s=await openLocalStore(new IDBFactory(),db);await s.updateState(w=>workspace.createWorkspace(w,businessId,'QA','universal'));
  const sale=await s.completeLocalQuickSale(plain('sale'),'sale',1000);await s.applyLocalOrder(command(sale,'archive',{type:'set_archived',archived:true}));const draft=await s.createLocalOrder(plain('draft'),'draft'),before=await s.exportBackup(3);s.close();
  const target=new IDBFactory(),old=await rawV9(target,'upgrade',before),names=Array.from(old.objectStoreNames),rows=await snapshot(old);
  try{await assert.rejects(openLocalStore(target,'upgrade'),/заблокировано/i);}finally{old.close();}
  await new Promise(resolve=>setTimeout(resolve,0));const accepted=await openLocalStore(target,'upgrade');
- try{const raw=await rawOpen(target,'upgrade');try{assert.equal(raw.version,11);assert.deepEqual(Array.from(raw.objectStoreNames),names);assert.deepEqual(await snapshot(raw),rows);}finally{raw.close();}
+ try{const raw=await rawOpen(target,'upgrade');try{assert.equal(raw.version,12);assert.deepEqual(Array.from(raw.objectStoreNames),names);assert.deepEqual(await snapshot(raw),rows);}finally{raw.close();}
   await assert.rejects(rawOpen(target,'upgrade',9),/version/i);assert.equal(JSON.stringify(await accepted.exportBackup(3)),JSON.stringify(before));assert.equal((await accepted.readLocalOrder('sale'))?.archived,true);
   const stage=workspace.orderWorkflow((await accepted.readState()).state.workspace!).stages[0];assert.deepEqual((await accepted.applyLocalOrder(command(draft,'stage',{type:'set_work_stage',stage}))).workStage,stage);
   const rollback=await rawV9(new IDBFactory(),'rollback',before);try{assert.equal(rollback.version,9);assert.deepEqual(await snapshot(rollback),rows);}finally{rollback.close();}

@@ -1,4 +1,5 @@
 import {calculateCosting,type CostingInput,type CostingLineInput,type CostingSnapshot} from '../../../packages/domain/src/costing.ts';
+import {calculateEstimate,type EstimateInput,type EstimateLineInput,type EstimateSnapshot} from '../../../packages/domain/src/estimate.ts';
 import {samePrepaymentRule} from '../../../packages/domain/src/prepayment.ts';
 import {createCatalogItem,type CatalogItem} from '../../../packages/domain/src/catalog.ts';
 import {nonNegativeInteger} from '../../../packages/domain/src/money.ts';
@@ -6,6 +7,11 @@ import {nonNegativeInteger} from '../../../packages/domain/src/money.ts';
 // One immutable row is both the version and its operation identity. No duplicate head or receipt.
 export const COSTING_STORE='costing_versions';
 export type CostingVersion={readonly opId:string;readonly snapshot:CostingSnapshot};
+export type EstimateVersion={readonly opId:string;readonly snapshot:EstimateSnapshot};
+export type CalculationSnapshot=CostingSnapshot|EstimateSnapshot;
+export type CalculationVersion={readonly opId:string;readonly snapshot:CalculationSnapshot};
+export const isCostingVersion=(row:CalculationVersion):row is CostingVersion=>row.snapshot.formatVersion===1;
+export const isEstimateVersion=(row:CalculationVersion):row is EstimateVersion=>row.snapshot.formatVersion===2;
 export type CostingRef={readonly costingId:string;readonly costingRevision:number};
 export type CostingApplication=CostingRef & {readonly businessId:string;readonly generation:number;readonly catalogId:string;readonly opId:string} & (
  {readonly expectedRevision:null;readonly newName:string}|{readonly expectedRevision:number;readonly newName?:never});
@@ -18,6 +24,9 @@ export interface LocalCostingStore{
  readLocalCosting(id:string,revision?:number):Promise<CostingSnapshot|null>;
  readLocalCostingVersions(id:string):Promise<readonly CostingSnapshot[]>;
  listLocalCostings():Promise<readonly CostingSnapshot[]>;
+ saveLocalEstimate(input:EstimateInput,expected:EstimateSnapshot|null,opId:string):Promise<EstimateSnapshot>;
+ readLocalEstimateVersions(id:string):Promise<readonly EstimateSnapshot[]>;
+ listLocalEstimates():Promise<readonly EstimateSnapshot[]>;
 }
 export function createCostingStore(db:IDBDatabase):void{
  if(db.objectStoreNames.contains(COSTING_STORE))return;
@@ -48,38 +57,65 @@ function recompute(raw:unknown,lookup:CatalogEvidence):CostingSnapshot{
  const snapshot=calculateCosting({businessId:raw.businessId,id:raw.id,revision:raw.revision,name:raw.name,kind:raw.kind,output:raw.output,lines,overhead:raw.overhead,priceRule:raw.priceRule} as CostingInput);
  if(!equal(raw,snapshot))throw invalid();return snapshot;
 }
-export function validateCostingArchive(businessId:string|null,raw:readonly unknown[],lookup:CatalogEvidence):readonly CostingVersion[]{
- const operations=new Set<string>(),versions:CostingVersion[]=[];
+function recomputeEstimate(raw:unknown):EstimateSnapshot{
+ if(!exact(raw,['formatVersion','kind','businessId','id','revision','name','lines','result'])||raw.formatVersion!==2||raw.kind!=='estimate'||!Array.isArray(raw.lines)||raw.lines.length>1000)throw invalid();
+ const lines=Array.from(raw.lines,(line:unknown):EstimateLineInput=>{
+  if(!obj(line))throw invalid();
+  return {id:line.id,zone:line.zone,label:line.label,kind:line.kind,unit:line.unit,quantityMilli:line.quantityMilli,rate:line.rate,...(line.kind==='material'?{reserveBasisPoints:line.reserveBasisPoints,packageQuantityMilli:line.packageQuantityMilli}:{})} as EstimateLineInput;
+ });
+ const snapshot=calculateEstimate({businessId:raw.businessId,id:raw.id,revision:raw.revision,name:raw.name,lines} as EstimateInput);
+ if(!equal(raw,snapshot))throw invalid();return snapshot;
+}
+export function validateCostingArchive(businessId:string|null,raw:readonly unknown[],lookup:CatalogEvidence):readonly CalculationVersion[]{
+ const operations=new Set<string>(),versions:CalculationVersion[]=[];
  for(const row of raw){
   if(!exact(row,['opId','snapshot']))throw invalid();const opId=costingId(row.opId);if(operations.has(opId))throw invalid();operations.add(opId);
-  let snapshot:CostingSnapshot;try{snapshot=recompute(row.snapshot,lookup);}catch{throw invalid();}
+  let snapshot:CalculationSnapshot;try{snapshot=obj(row.snapshot)&&row.snapshot.formatVersion===2?recomputeEstimate(row.snapshot):recompute(row.snapshot,lookup);}catch{throw invalid();}
   if(snapshot.businessId!==businessId)throw invalid();versions.push(Object.freeze({opId,snapshot}));
  }
  versions.sort((a,b)=>a.snapshot.id<b.snapshot.id?-1:a.snapshot.id>b.snapshot.id?1:a.snapshot.revision-b.snapshot.revision);
- let calculation:string|null=null,next=0;const observed=new Map<string,number>();
+ let calculation:string|null=null,next=0,format:number|null=null;const observed=new Map<string,number>();
  for(const {snapshot} of versions){
-  if(snapshot.id!==calculation){calculation=snapshot.id;next=0;observed.clear();}if(snapshot.revision!==next++)throw invalid();
+  if(snapshot.id!==calculation){calculation=snapshot.id;next=0;format=snapshot.formatVersion;observed.clear();}if(snapshot.revision!==next++||snapshot.formatVersion!==format)throw invalid();
   // Catalog revisions never decrease across successful saves of this calculation, even if a source was temporarily removed.
-  for(const {rate} of snapshot.lines)if(rate.kind==='catalog'){const {catalogId,catalogVersion}=rate.source;if(catalogVersion<(observed.get(catalogId)??0))throw invalid();observed.set(catalogId,catalogVersion);}
+  if(snapshot.formatVersion===1)for(const {rate} of snapshot.lines)if(rate.kind==='catalog'){const {catalogId,catalogVersion}=rate.source;if(catalogVersion<(observed.get(catalogId)??0))throw invalid();observed.set(catalogId,catalogVersion);}
  }
  return Object.freeze(versions);
 }
-export function planCostingVersion(versions:readonly CostingVersion[],businessId:string|null,catalog:ReadonlyMap<string,CatalogItem>,input:CostingInput,expectedRevision:number|null,operationId:string):{row:CostingVersion;replayed:boolean}{
- const opId=costingId(operationId),snapshot=calculateCosting(input);
+function planVersion<S extends CalculationSnapshot>(versions:readonly CalculationVersion[],businessId:string|null,snapshot:S,expectedRevision:number|null,operationId:string,verify:()=>S,checkBase?:(previous:CalculationSnapshot|null)=>void):{row:{readonly opId:string;readonly snapshot:S};replayed:boolean}{
+ const opId=costingId(operationId);
  if(snapshot.businessId!==businessId)throw new Error('Расчёт относится к другому бизнесу.');
  const next=expectedRevision===null?0:nonNegativeInteger(nonNegativeInteger(expectedRevision,'Версия расчёта')+1,'Версия расчёта');if(snapshot.revision!==next)throw new Error('Версия расчёта изменилась. Проверьте текущие данные.');
- const prior=versions.find(row=>row.opId===opId);if(prior){if(!equal(prior.snapshot,snapshot))throw new Error('Идентификатор операции уже занят другими данными.');return {row:prior,replayed:true};}
- const latest=versions.filter(row=>row.snapshot.id===snapshot.id).at(-1)?.snapshot.revision??null;if(latest!==expectedRevision)throw new Error('Версия расчёта изменилась. Проверьте текущие данные.');
- // New version only: validate against actual current catalog items. Historical replay above uses the already validated stored evidence.
- let verified:CostingSnapshot;try{verified=recompute(snapshot,(id,revision)=>{const item=catalog.get(id);return item?.revision===revision?item:undefined;});}catch{throw new Error('Источник каталога изменился или недоступен. Выберите актуальную карточку.');}
- return {row:Object.freeze({opId,snapshot:verified}),replayed:false};
+ const prior=versions.find(row=>row.opId===opId);
+ if(prior){
+  if(!equal(prior.snapshot,snapshot))throw new Error('Идентификатор операции уже занят другими данными.');
+  checkBase?.(versions.find(row=>row.snapshot.id===snapshot.id&&row.snapshot.revision===expectedRevision)?.snapshot??null);
+  return {row:prior as {opId:string;snapshot:S},replayed:true};
+ }
+ const latest=versions.filter(row=>row.snapshot.id===snapshot.id).at(-1)?.snapshot??null;
+ if((latest?.revision??null)!==expectedRevision||latest&&latest.formatVersion!==snapshot.formatVersion)throw new Error('Версия или вид расчёта изменились. Проверьте текущие данные.');
+ checkBase?.(latest);
+ return {row:Object.freeze({opId,snapshot:verify()}),replayed:false};
+}
+export function planCostingVersion(versions:readonly CalculationVersion[],businessId:string|null,catalog:ReadonlyMap<string,CatalogItem>,input:CostingInput,expectedRevision:number|null,operationId:string):{row:CostingVersion;replayed:boolean}{
+ const snapshot=calculateCosting(input);
+ return planVersion(versions,businessId,snapshot,expectedRevision,operationId,()=>{
+  // New version only: validate against actual current catalog items. Historical
+  // replay above uses already validated stored evidence.
+  try{return recompute(snapshot,(id,revision)=>{const item=catalog.get(id);return item?.revision===revision?item:undefined;});}catch{throw new Error('Источник каталога изменился или недоступен. Выберите актуальную карточку.');}
+ });
+}
+export function planEstimateVersion(versions:readonly CalculationVersion[],businessId:string|null,input:EstimateInput,expected:EstimateSnapshot|null,operationId:string):{row:EstimateVersion;replayed:boolean}{
+ const snapshot=calculateEstimate(input);
+ if(expected!==null&&(!expected||expected.formatVersion!==2||expected.businessId!==snapshot.businessId||expected.id!==snapshot.id))throw new Error('Версия сметы изменилась.');
+ return planVersion(versions,businessId,snapshot,expected?.revision??null,operationId,()=>snapshot,previous=>{if(!equal(previous,expected))throw new Error('Версия сметы изменилась. Откройте актуальные данные.');});
 }
 
 export function sameCostFields(a:CatalogItem,b:CatalogItem):boolean{
  return a.kind===b.kind&&a.unit===b.unit&&a.unitCost===b.unitCost&&a.unitPrice===b.unitPrice&&equal(a.priceRule,b.priceRule);
 }
-export function assertAppliedCost(item:CatalogItem,snapshot:CostingSnapshot|undefined,previous:CatalogItem|null):void{
- if(!snapshot||item.businessId!==snapshot.businessId||item.kind!==snapshot.kind||item.unit!==snapshot.output.unit||!item.active||
+export function assertAppliedCost(item:CatalogItem,snapshot:CalculationSnapshot|undefined,previous:CatalogItem|null):void{
+ if(!snapshot||snapshot.formatVersion!==1||item.businessId!==snapshot.businessId||item.kind!==snapshot.kind||item.unit!==snapshot.output.unit||!item.active||
  item.unitCost!==snapshot.result.unitCost||item.unitPrice!==snapshot.result.unitPrice||!equal(item.priceRule,snapshot.priceRule)||!samePrepaymentRule(item.prepaymentRule,previous?.prepaymentRule)||
  (previous&&(!previous.active||previous.kind!==item.kind||previous.unit!==item.unit||previous.name!==item.name)))throw invalid();
 }
@@ -94,7 +130,7 @@ export function effectiveCostRef(history:AppliedHistory,revision:number):Costing
  for(const row of effectiveCostRefs(history))if(row.revision===revision)return row.ref;
  return null;
 }
-export function planCostingApplication(command:CostingApplication,businessId:string|null,versions:readonly CostingVersion[],catalog:ReadonlyMap<string,CatalogItem>,history:AppliedHistory,allocated:boolean):CostingApplicationView & {replayed:boolean}{
+export function planCostingApplication(command:CostingApplication,businessId:string|null,versions:readonly CalculationVersion[],catalog:ReadonlyMap<string,CatalogItem>,history:AppliedHistory,allocated:boolean):CostingApplicationView & {replayed:boolean}{
  const c=command;if(!c||!exact(c,['businessId','generation','costingId','costingRevision','catalogId','expectedRevision','opId',...(c.expectedRevision===null?['newName']:[])]))throw invalid();
  if(costingId(c.businessId)!==businessId)throw new Error('Расчёт относится к другому бизнесу.');
  costingId(c.opId);costingId(c.costingId);costingId(c.catalogId);nonNegativeInteger(c.costingRevision,'Версия расчёта');
@@ -108,6 +144,7 @@ export function planCostingApplication(command:CostingApplication,businessId:str
  }
  const latest=versions.filter(v=>v.snapshot.id===c.costingId).at(-1)?.snapshot;
  if(!latest||latest.revision!==c.costingRevision)throw new Error('Версия расчёта изменилась. Выберите последний сохранённый расчёт.');
+ if(latest.formatVersion!==1)throw new Error('Смета не применяется в каталог как рецепт или комплект.');
  for(const {rate} of latest.lines)if(rate.kind==='catalog'){const source=catalog.get(rate.source.catalogId);if(!source?.active||source.revision!==rate.source.catalogVersion)throw new Error('Источник каталога изменился. Сохраните новую версию расчёта.');}
  const before=catalog.get(c.catalogId)??null;
  if((before?.revision??null)!==c.expectedRevision)throw new Error('Версия карточки изменилась. Проверьте текущие данные.');

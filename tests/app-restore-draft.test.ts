@@ -21,7 +21,7 @@ async function loadApp(){
  if(App)return;
  const modules=registerHooks({
  resolve(specifier,context,next){
-  if(context.parentURL===appURL.href&&['react','./local-store.ts','./OrdersPanel.tsx','./DirectoryPanel.tsx','./StockPanel.tsx','./FinancePanel.tsx','./CalendarPanel.tsx','./CalculatorPanel.tsx'].includes(specifier))return {url:import.meta.url,shortCircuit:true};
+  if(context.parentURL===appURL.href&&['react','./local-store.ts','./OrdersPanel.tsx','./DirectoryPanel.tsx','./StockPanel.tsx','./FinancePanel.tsx','./CalendarPanel.tsx','./CalculatorPanel.tsx','./EstimatePanel.tsx'].includes(specifier))return {url:import.meta.url,shortCircuit:true};
   return next(specifier,context);
  },
  load(url,context,next){return url===appURL.href?{format:'module',source:code,shortCircuit:true}:next(url,context);},
@@ -30,7 +30,7 @@ try{({App}=await import('../apps/web/src/App.tsx'));}finally{modules.deregister(
 }
 export {DraftConflictError};
 export const ORDER_CHANNEL='qa-orders';
-export const OrdersPanel=()=>null,DirectoryPanel=()=>null,StockPanel=()=>null,FinancePanel=()=>null,CalendarPanel=()=>null,CalculatorPanel=()=>null; // Welcome screen never mounts these.
+export const OrdersPanel=()=>null,DirectoryPanel=()=>null,StockPanel=()=>null,FinancePanel=()=>null,CalendarPanel=()=>null,CalculatorPanel=()=>null,EstimatePanel=()=>null; // Welcome screen never mounts these.
 let store:LocalStore;
 export const openLocalStore=async()=>store;
 type Slot={value?:unknown;deps?:readonly unknown[];cleanup?:()=>void};
@@ -140,5 +140,16 @@ test('App calculator route shares synchronous busy and dirty navigation protecti
   await until(()=>visible.some(node=>node.type===CalculatorPanel));const route=visible.find(node=>node.type===CalculatorPanel)!;assert.equal(route.props.store,store);const interaction=route.props.onInteractionState as (dirty:boolean,busy:boolean)=>void;const calendar=find('button',props=>text(props.children).endsWith('Календарь'));
   interaction(true,true);click(calendar);await tick();render();assert.equal(writes,0);assert.equal(confirmations,0);assert.ok(has('Сначала завершите или проверьте сохранение расчёта.'));interaction(true,false);click(calendar);await tick();render();assert.equal(writes,0);assert.equal(confirmations,1);
   allow=true;click(calendar);await until(()=>visible.some(node=>node.type===CalendarPanel));assert.equal(writes,1);assert.equal((await real.readState()).state.workspace?.page,'calendar');assert.equal((await real.exportBackup(3)).orders.length,0);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');Reflect.deleteProperty(globalThis,'document');real.close();}
+});
+
+
+test('App repair Documents route uses actual local estimate props and shares synchronous dirty/busy navigation guard',async()=>{
+ await loadApp();const real=await openStore(new IDBFactory(),'app-estimate-navigation');await real.updateState(s=>selectPage(createWorkspace(s,'biz','QA','repair'),'documents'));let writes=0,confirmations=0,allow=false;store={...real,updateState:async change=>{writes++;return real.updateState(change);}};slots=[];Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){confirmations++;return allow;}},document:{documentElement:{dataset:{}}}});
+ try{
+  await until(()=>visible.some(node=>node.type===EstimatePanel));const route=visible.find(node=>node.type===EstimatePanel)!;assert.equal(route.props.store,store);assert.equal(route.props.businessId,'biz');const interaction=route.props.onInteractionState as (dirty:boolean,busy:boolean)=>void;const orders=find('button',props=>text(props.children).endsWith('Заказы'));
+  interaction(true,true);click(orders);await tick();render();assert.equal(writes,0);assert.equal(confirmations,0);assert.ok(has('Сначала завершите или проверьте сохранение сметы.'));
+  interaction(true,false);click(orders);await tick();render();assert.equal(writes,0);assert.equal(confirmations,1);
+  allow=true;click(orders);await until(()=>visible.some(node=>node.type===OrdersPanel));assert.equal(writes,1);assert.equal((await real.readState()).state.workspace?.page,'orders');assert.equal((await real.exportBackup(3)).orders.length,0);
  }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');Reflect.deleteProperty(globalThis,'document');real.close();}
 });

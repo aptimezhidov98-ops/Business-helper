@@ -32,7 +32,7 @@ const KEY = 'current';
 const DRAFT_KEY = 'setup_draft';
 const journalKey = (revision: number) => 'journal:' + String(revision).padStart(16,'0');
 // Material confirmations retire v7 writers. No rows or stores are rewritten.
-const DB_VERSION = 11; // Prepayment rules and confirmed terms are not understood by v10 writers; no rows are rewritten.
+const DB_VERSION = 12; // Estimate versions are not understood by v11 writers; no rows or stores are rewritten.
 const initialRecord = (): StateRecord => ({ revision: 0, state: initialState() });
 function validateRecord(value: unknown): StateRecord {
   if (typeof value !== 'object' || value === null || !('revision' in value) || !('state' in value) ||
@@ -264,7 +264,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
   return {
     ...orderStore,...directoryStore,completeLocalQuickSale:fullBackup.completeLocalQuickSale,
     previewLocalCostingApplication:fullBackup.previewLocalCostingApplication,applyLocalCostingToCatalog:fullBackup.applyLocalCostingToCatalog,readLocalCatalogCosting:fullBackup.readLocalCatalogCosting,
-    saveLocalCosting:fullBackup.saveLocalCosting,readLocalCosting:fullBackup.readLocalCosting,readLocalCostingVersions:fullBackup.readLocalCostingVersions,listLocalCostings:fullBackup.listLocalCostings,
+    saveLocalCosting:fullBackup.saveLocalCosting,readLocalCosting:fullBackup.readLocalCosting,readLocalCostingVersions:fullBackup.readLocalCostingVersions,listLocalCostings:fullBackup.listLocalCostings,saveLocalEstimate:fullBackup.saveLocalEstimate,readLocalEstimateVersions:fullBackup.readLocalEstimateVersions,listLocalEstimates:fullBackup.listLocalEstimates,
     readLocalStock:fullBackup.readLocalStock,readLocalStockDirectory:fullBackup.readLocalStockDirectory,readLocalOrderStock:fullBackup.readLocalOrderStock,readLocalOrderStockSnapshot:fullBackup.readLocalOrderStockSnapshot,applyLocalStock:fullBackup.applyLocalStock,applyLocalStockReturn:fullBackup.applyLocalStockReturn,
     saveSetupDraft:saveDraft, readSetupDraft:readDraft, readJournal,
     createFromDraft:(id,expected)=>run(true,current=>createWorkspace(current.state,id,expected.name,expected.profile),validateDraft(expected)),

@@ -4,7 +4,8 @@ import {snapshotClient} from '../../../packages/domain/src/clients.ts';
 import {snapshotCatalogItem,type CatalogItem} from '../../../packages/domain/src/catalog.ts';
 import {createStockLedger,applyStockCommandV2,stockSummaryV2,type StockCommand,type StockLedger,type StockLedgerV2,type StockReservation,type MaterialReservation} from '../../../packages/domain/src/stock.ts';
 import {STOCK_STORE,assertManualStockAction,validateStockArchive,type StockReturnCommand} from './stock-store.ts';
-import {COSTING_STORE,costingId,planCostingVersion,validateCostingArchive,planCostingApplication,assertAppliedCost,effectiveCostRef,effectiveCostRefs,type CostingVersion,type CostingApplication,type CostingRef,type CostingApplicationView} from './costing-store.ts';
+import {COSTING_STORE,costingId,planCostingVersion,planEstimateVersion,isCostingVersion,isEstimateVersion,validateCostingArchive,planCostingApplication,assertAppliedCost,effectiveCostRef,effectiveCostRefs,type CalculationVersion,type CostingApplication,type CostingRef,type CostingApplicationView} from './costing-store.ts';
+import type {EstimateInput,EstimateSnapshot} from '../../../packages/domain/src/estimate.ts';
 import type {CostingInput,CostingSnapshot} from '../../../packages/domain/src/costing.ts';
 import {nonNegativeInteger} from '../../../packages/domain/src/money.ts';
 import {createOrder,applyOrderCommand,orderSummary,orderActionFingerprint,type Order,type OrderInput,type OrderCommand,type OrderAction} from '../../../packages/domain/src/orders.ts';
@@ -21,7 +22,7 @@ export type FullBackupV2={readonly formatVersion:2;readonly state:WorkspaceState
  readonly journal:JournalEntry[];readonly orders:unknown[];readonly orderOperations:unknown[];
  readonly directoryRecords:unknown[];readonly directoryOperations:unknown[]};
 export type FullBackupV3=Omit<FullBackupV2,'formatVersion'>&{readonly formatVersion:3;readonly stockLedgers:readonly StockLedger[]};
-export type FullBackupV4=Omit<FullBackupV3,'formatVersion'|'stockLedgers'>&{readonly formatVersion:4;readonly stockLedgers:readonly StockLedgerV2[];readonly costingVersions:readonly CostingVersion[]};
+export type FullBackupV4=Omit<FullBackupV3,'formatVersion'|'stockLedgers'>&{readonly formatVersion:4;readonly stockLedgers:readonly StockLedgerV2[];readonly costingVersions:readonly CalculationVersion[]};
 export type FullBackup=FullBackupV2|FullBackupV3|FullBackupV4;
 export type LocalBackup=SettingsBackup|FullBackup;
 export type BackupCounts={readonly orders:number;readonly clients:number;readonly catalog:number;readonly orderOperations:number;readonly directoryOperations:number;readonly stockLedgers:number;readonly stockEvents:number;readonly costingCalculations:number;readonly costingVersions:number};
@@ -154,12 +155,12 @@ export function validateBackup(input:unknown):LocalBackup{
  * Do not consult a current catalog record, copy recipe data into the order,
  * or recheck each line by rereading the entire database. */
 function orderSources(value:FullBackup,order:Order){return sourceResolver(value.directoryOperations,costingVersions(value))(order);}
-function sourceResolver(directoryOperations:readonly unknown[],versions:readonly CostingVersion[]){
+function sourceResolver(directoryOperations:readonly unknown[],versions:readonly CalculationVersion[]){
  const receiptsById=new Map<string,unknown[]>(),historyCache=new Map<string,Map<number,{item:CatalogItem;ref:CostingRef|null}>>();
  for(const receipt of directoryOperations)if(obj(receipt)&&receipt.kind==='catalog'&&typeof receipt.entityId==='string'){
   const group=receiptsById.get(receipt.entityId)??[];group.push(receipt);receiptsById.set(receipt.entityId,group);
  }
- const calculations=new Map(versions.map(v=>[JSON.stringify([v.snapshot.id,v.snapshot.revision]),v.snapshot]));
+ const calculations=new Map(versions.filter(isCostingVersion).map(v=>[JSON.stringify([v.snapshot.id,v.snapshot.revision]),v.snapshot]));
  return (order:Order):{costingSources:OrderCostingSource[];historical:Map<string,CatalogItem>}=>{
   const historical=new Map<string,CatalogItem>(),costingSources:OrderCostingSource[]=[];
   for(const line of order.lines){
@@ -177,7 +178,7 @@ function full(input:unknown):FullBackup{const value=validateBackup(input);if(val
 type FullWithStock=FullBackupV3|FullBackupV4;
 function fullWithStock(input:unknown):FullWithStock{const value=full(input);if(value.formatVersion===2)throw fail();return value;}
 function withStock(value:FullBackup):FullWithStock{return value.formatVersion===2?{...value,formatVersion:3,stockLedgers:[]}:value;}
-function costingVersions(value:FullBackup):readonly CostingVersion[]{return value.formatVersion===4?value.costingVersions:[];}
+function costingVersions(value:FullBackup):readonly CalculationVersion[]{return value.formatVersion===4?value.costingVersions:[];}
 /** Only a genuine empty store may use the old envelope when the added
  * V3 field alone crosses the old byte cap, with no newer order scope. Both declared formats retain
  * their original validation and limits; invalid data never triggers fallback. */
@@ -497,13 +498,27 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
   },
   readLocalCosting:(id:string,revision?:number)=>run<CostingSnapshot|null>(false,(_tx,current,finish)=>{
    costingId(id);if(revision!==undefined)nonNegativeInteger(revision,'Версия расчёта');if(!current.value.state.workspace)throw new Error('Сначала создайте бизнес.');
-   finish(costingVersions(current.value).filter(row=>row.snapshot.id===id&&(revision===undefined||row.snapshot.revision===revision)).at(-1)?.snapshot??null);
+   finish(costingVersions(current.value).filter(isCostingVersion).filter(row=>row.snapshot.id===id&&(revision===undefined||row.snapshot.revision===revision)).at(-1)?.snapshot??null);
   }),
   readLocalCostingVersions:(id:string)=>run<readonly CostingSnapshot[]>(false,(_tx,current,finish)=>{
-   costingId(id);if(!current.value.state.workspace)throw new Error('Сначала создайте бизнес.');finish(Object.freeze(costingVersions(current.value).filter(row=>row.snapshot.id===id).map(row=>row.snapshot)));
+   costingId(id);if(!current.value.state.workspace)throw new Error('Сначала создайте бизнес.');finish(Object.freeze(costingVersions(current.value).filter(isCostingVersion).filter(row=>row.snapshot.id===id).map(row=>row.snapshot)));
   }),
   listLocalCostings:()=>run<readonly CostingSnapshot[]>(false,(_tx,current,finish)=>{
-   if(!current.value.state.workspace)throw new Error('Сначала создайте бизнес.');const latest=new Map<string,CostingSnapshot>();for(const {snapshot} of costingVersions(current.value))latest.set(snapshot.id,snapshot);finish(Object.freeze([...latest.values()]));
+   if(!current.value.state.workspace)throw new Error('Сначала создайте бизнес.');const latest=new Map<string,CostingSnapshot>();for(const {snapshot} of costingVersions(current.value).filter(isCostingVersion))latest.set(snapshot.id,snapshot);finish(Object.freeze([...latest.values()]));
+  }),
+  saveLocalEstimate:async(original:EstimateInput,expected:EstimateSnapshot|null,opId:string)=>{
+   const input=structuredClone(original),base=structuredClone(expected);
+   return run<EstimateSnapshot>(true,(tx,current,finish)=>{
+    const versions=costingVersions(current.value),plan=planEstimateVersion(versions,current.value.state.workspace?.id??null,input,base,opId);
+    if(!plan.replayed){fullWithStock({...withStock(current.value),formatVersion:4,costingVersions:[...versions,plan.row]});tx.objectStore(COSTING_STORE).add(plan.row);}
+    finish(plan.row.snapshot);
+   });
+  },
+  readLocalEstimateVersions:(id:string)=>run<readonly EstimateSnapshot[]>(false,(_tx,current,finish)=>{
+   costingId(id);if(!current.value.state.workspace)throw new Error('Сначала создайте бизнес.');finish(Object.freeze(costingVersions(current.value).filter(isEstimateVersion).filter(row=>row.snapshot.id===id).map(row=>row.snapshot)));
+  }),
+  listLocalEstimates:()=>run<readonly EstimateSnapshot[]>(false,(_tx,current,finish)=>{
+   if(!current.value.state.workspace)throw new Error('Сначала создайте бизнес.');const latest=new Map<string,EstimateSnapshot>();for(const {snapshot} of costingVersions(current.value).filter(isEstimateVersion))latest.set(snapshot.id,snapshot);finish(Object.freeze([...latest.values()]));
   }),
   readLocalStock:(catalogId:string)=>run<StockLedgerV2|null>(false,(_tx,current,finish)=>{
    if(typeof catalogId!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(catalogId))throw new Error('Некорректный идентификатор склада.');
