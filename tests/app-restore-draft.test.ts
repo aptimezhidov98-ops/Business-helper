@@ -8,7 +8,7 @@ import {transformWithOxc} from 'vite';
 import {isValidElement} from 'react';
 import {IDBFactory} from 'fake-indexeddb';
 import {openLocalStore as openStore,DraftConflictError,type LocalStore,type SetupDraft} from '../apps/web/src/local-store.ts';
-import {createWorkspace} from '../packages/domain/src/workspace.ts';
+import {createWorkspace,selectPage} from '../packages/domain/src/workspace.ts';
 import {localOrderDate} from '../apps/web/src/order-view.ts';
 import {readCalendarReport} from '../apps/web/src/calendar-view.ts';
 
@@ -21,7 +21,7 @@ async function loadApp(){
  if(App)return;
  const modules=registerHooks({
  resolve(specifier,context,next){
-  if(context.parentURL===appURL.href&&['react','./local-store.ts','./OrdersPanel.tsx','./DirectoryPanel.tsx','./StockPanel.tsx','./FinancePanel.tsx','./CalendarPanel.tsx'].includes(specifier))return {url:import.meta.url,shortCircuit:true};
+  if(context.parentURL===appURL.href&&['react','./local-store.ts','./OrdersPanel.tsx','./DirectoryPanel.tsx','./StockPanel.tsx','./FinancePanel.tsx','./CalendarPanel.tsx','./CalculatorPanel.tsx'].includes(specifier))return {url:import.meta.url,shortCircuit:true};
   return next(specifier,context);
  },
  load(url,context,next){return url===appURL.href?{format:'module',source:code,shortCircuit:true}:next(url,context);},
@@ -30,7 +30,7 @@ try{({App}=await import('../apps/web/src/App.tsx'));}finally{modules.deregister(
 }
 export {DraftConflictError};
 export const ORDER_CHANNEL='qa-orders';
-export const OrdersPanel=()=>null,DirectoryPanel=()=>null,StockPanel=()=>null,FinancePanel=()=>null,CalendarPanel=()=>null; // Welcome screen never mounts these.
+export const OrdersPanel=()=>null,DirectoryPanel=()=>null,StockPanel=()=>null,FinancePanel=()=>null,CalendarPanel=()=>null,CalculatorPanel=()=>null; // Welcome screen never mounts these.
 let store:LocalStore;
 export const openLocalStore=async()=>store;
 type Slot={value?:unknown;deps?:readonly unknown[];cleanup?:()=>void};
@@ -130,5 +130,15 @@ test('App home preserves deadline widgets and Calendar navigation when individua
   click(find('button',props=>text(props.children).endsWith('Календарь')));await until(()=>visible.some(node=>node.type===CalendarPanel));
   const route=visible.find(node=>node.type===CalendarPanel)!;assert.equal(route.props.businessId,'biz');assert.equal(route.props.store,store);const navigated=await real.exportBackup(3);assert.equal(writes,1,'only the existing explicit page selection is persisted');assert.equal(navigated.state.workspace?.page,'calendar');assert.deepEqual(navigated.orders,baseline.orders);assert.deepEqual(navigated.orderOperations,baseline.orderOperations);assert.deepEqual(navigated.stockLedgers,baseline.stockLedgers);
   const report=await readCalendarReport(route.props.store as LocalStore,'biz',today);assert.deepEqual(report.dueToday.map(row=>row.id),['one','two']);assert.equal(report.overdue.length,0);assert.deepEqual(await real.exportBackup(3),navigated);assert.equal(writes,1);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');Reflect.deleteProperty(globalThis,'document');real.close();}
+});
+
+
+test('App calculator route shares synchronous busy and dirty navigation protection',async()=>{
+ await loadApp();const real=await openStore(new IDBFactory(),'app-calculator-navigation');await real.updateState(s=>selectPage(createWorkspace(s,'biz','QA','universal'),'calculator'));let writes=0,confirmations=0,allow=false;store={...real,updateState:async change=>{writes++;return real.updateState(change);}};slots=[];Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){confirmations++;return allow;}},document:{documentElement:{dataset:{}}}});
+ try{
+  await until(()=>visible.some(node=>node.type===CalculatorPanel));const route=visible.find(node=>node.type===CalculatorPanel)!;assert.equal(route.props.store,store);const interaction=route.props.onInteractionState as (dirty:boolean,busy:boolean)=>void;const calendar=find('button',props=>text(props.children).endsWith('Календарь'));
+  interaction(true,true);click(calendar);await tick();render();assert.equal(writes,0);assert.equal(confirmations,0);assert.ok(has('Сначала завершите или проверьте сохранение расчёта.'));interaction(true,false);click(calendar);await tick();render();assert.equal(writes,0);assert.equal(confirmations,1);
+  allow=true;click(calendar);await until(()=>visible.some(node=>node.type===CalendarPanel));assert.equal(writes,1);assert.equal((await real.readState()).state.workspace?.page,'calendar');assert.equal((await real.exportBackup(3)).orders.length,0);
  }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');Reflect.deleteProperty(globalThis,'document');real.close();}
 });
