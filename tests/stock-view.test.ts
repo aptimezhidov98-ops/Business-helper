@@ -1,3 +1,4 @@
+import {v1Ledger} from './v1-stock-fixture.ts';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {IDBFactory} from 'fake-indexeddb';
@@ -35,7 +36,7 @@ test('manual movement preview is detached, zero not blank, exact replay and stal
  const current=(await s.readLocalStockDirectory()).rows[0],intake=captureStockMovement(current,'intake','intake');assert.equal(stockMovementCurrent(intake,current),true);assert.throws(()=>prepareStockMovement(intake,'0'));
  const plan=prepareStockMovement(intake,'5');assert.equal(plan.before?.physicalMilli,0);assert.equal(plan.after.physicalMilli,5000);await peer.applyLocalStock({...plan.command,opId:'peer'});
  const changed=(await s.readLocalStockDirectory()).rows[0];assert.equal(stockMovementCurrent(intake,changed),false);await assert.rejects(s.applyLocalStock(plan.command));assert.equal(stockReceiptStatus(changed.ledger,plan.command),'absent');
- const adjust=prepareStockMovement(captureStockMovement(changed,'adjust','adjust'),'2');assert.equal(adjust.before?.physicalMilli,5000);assert.equal(adjust.after.physicalMilli,2000);const counted=await s.applyLocalStock(adjust.command);assert.equal(stockSummary(counted).physicalMilli,2000);
+ const adjust=prepareStockMovement(captureStockMovement(changed,'adjust','adjust'),'2');assert.equal(adjust.before?.physicalMilli,5000);assert.equal(adjust.after.physicalMilli,2000);const counted=await s.applyLocalStock(adjust.command);assert.equal(stockSummary(v1Ledger(counted)).physicalMilli,2000);
  const next=(await s.readLocalStockDirectory()).rows[0];assert.throws(()=>prepareStockMovement(captureStockMovement(next,'writeoff','too-much'),'3'));const off=prepareStockMovement(captureStockMovement(next,'writeoff','off'),'1');assert.equal(off.after.physicalMilli,1000);assert.equal(stockReceiptStatus(counted,{...adjust.command,action:{type:'adjust',physicalMilli:0}}),'conflict');
  assert.match(stockMovementLabel(counted.events.at(-1)!,counted.scope.unit),/пересчёт|корректиров/i);s.close();peer.close();
 });

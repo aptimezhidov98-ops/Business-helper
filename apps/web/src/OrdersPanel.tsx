@@ -2,6 +2,8 @@ import { useEffect,useLayoutEffect,useRef,useState,type FormEvent } from 'react'
 import { applyOrderCommand,createOrder,orderActionFingerprint,orderSummary,type Order,type OrderAction,type OrderCommand,type Unit } from '../../../packages/domain/src/orders.ts';
 import type {CostingSnapshot} from '../../../packages/domain/src/costing.ts';
 import {demandQuantityDisplay,type DemandAmount,type DemandSource,type UnresolvedDemand,type DraftComponentDemand} from './component-demand.ts';
+import {approveMaterialPlan,materialProductionNorm,prepareMaterialMovement} from './material-order.ts';
+import {unmade,ready} from '../../../packages/domain/src/order-material.ts';
 import { formatMoney,parseMoney,parseQuantity } from '../../../packages/domain/src/money.ts';
 import { captureOrderIntent,commandFromIntent,createOrderPreview,displayAmount,filterOrders,formFromOrder,formatQuantity,makeEditConflict,resolveOrderEdit,makeLineForm,makeOrderForm,orderBoard,ORDER_STATUSES,STATUS_LABEL,selectOrderClient,clearOrderClient,selectCatalogLine,detachCatalogLine,orderEditAction,captureOrderCreation,affectedCatalogLineIds,type OrderCreationAttempt,ORDER_CHANNEL,UNITS,type LineForm,type OrderFilter,type OrderForm,type OrderIntent,type OrderEditConflict } from './order-view.ts';
 import type { LocalStore } from './local-store.ts';
@@ -15,7 +17,7 @@ import {capturePhysicalReturn,preparePhysicalReturn,stockReceiptStatus,stockRetu
 import type {StockReturnCommand} from './stock-store.ts';
 
 export {ORDER_CHANNEL};
-type ActionForm={kind:'receive'|'refund'|'fulfill_line'|'cancel_line'|'cancel_all'|'set_price';lineId?:string;value:string;intent:OrderIntent};
+type ActionForm={kind:'receive'|'refund'|'fulfill_line'|'cancel_line'|'cancel_all'|'set_price'|'manufacture_line'|'confirm_materials';lineId?:string;value:string;intent:OrderIntent;materialSnapshot?:OrderStockSnapshot;entries?:Readonly<Record<string,string>>};
 type Editing={form:OrderForm;existing:Order|null;detailsOnly:boolean};
 const errorText=(e:unknown)=>e instanceof Error?e.message:'Не удалось сохранить заказ.';
 const unitEntries=Object.entries(UNITS) as [Unit,string][];
@@ -30,15 +32,17 @@ function demandOrigin(source:DemandSource|UnresolvedDemand['source'],direct=fals
  return <><strong>{source.costingName?source.orderLabel+' · '+source.componentLabel:(direct?'Прямая позиция заказа: ':'Позиция заказа: ')+source.orderLabel}</strong>{source.costingName&&<> · {source.costingName}, версия расчёта {source.costingRevision}</>}{source.catalogVersion!==null&&<> · версия источника {source.catalogVersion}</>}{source.amount?<><p>Норма: {demandText(source.amount,source.unit)}</p>{source.amount.issue&&<p>{demandIssues[source.amount.issue]}</p>}</>:<p>Норма материалов неизвестна.</p>}</>;
 }
 function demandView(demand:DraftComponentDemand,prefix:string,expanded:string|null,toggle:(key:string)=>void){
- return <section className="card"><h2>Потребность материалов</h2><p className="muted">Это норма для черновика, не резерв и не фактический расход. Сумма включает связанные компоненты и прямые товарные позиции. При подтверждении сейчас резервируются только обычные складские товары; компоненты пока не резервируются.</p>
+ return <section className="card"><h2>Потребность материалов</h2><p className="muted">Это норма для черновика, не резерв и не фактический расход. Сумма включает связанные компоненты и прямые товарные позиции. При подтверждении заказа проверьте общую норму для резерва. Фактический расход подтверждается отдельно.</p>
  {demand.groups.map(group=>{const key=prefix+'@sku@'+group.catalogId,open=expanded===key;return <div key={group.catalogId} className="order-line-view"><strong>{group.name}</strong><p>Нужно: {demandText(group.required,group.unit)} · Доступно: {group.availableMilli===null?'Неизвестно':stockQty(group.availableMilli,group.unit)} · Не хватает: {group.shortage===null?'Не определено':demandText(group.shortage,group.unit)}</p>
- {group.required.issue&&<p className="notice">{demandIssues[group.required.issue]}</p>}{!group.required.issue&&group.sources.some(s=>s.amount.issue)&&<p className="notice">В отдельных строках требуется уточнить количество, даже если итог целый.</p>}
+ {group.required.issue&&<p className="notice">{demandIssues[group.required.issue]}</p>}{!group.required.issue&&group.sources.some(s=>s.amount.issue)&&<p className="notice">Дробные нормы по отдельным строкам суммируются; округляется только общая норма материала.</p>}
  {group.availableMilli===null&&<p className="muted">Складской учёт не включён, остаток неизвестен.</p>}{!group.active&&<p className="muted">Текущая карточка неактивна; перед будущим расходом её нужно проверить.</p>}
  <button type="button" className="btn secondary" aria-expanded={open} onClick={()=>toggle(key)}>{open?'Скрыть источники потребности':'Из чего сложилась потребность'}</button>{open&&group.sources.map(source=><div key={source.orderLineId+'@'+source.componentId}>{demandOrigin(source,true)}</div>)}</div>;})}
  {!demand.groups.length&&<p className="muted">Нет количества с подтверждённой связью со складским товаром.</p>}
  {demand.unresolved.length>0&&<div className="notice"><p>Часть строк не включена в общую норму по складу: нет надёжной связи или состава. Остатки для них не угадываются.</p><button type="button" className="btn secondary" aria-expanded={expanded===prefix+'@unresolved'} onClick={()=>toggle(prefix+'@unresolved')}>Строки без подтверждённого склада: {demand.unresolved.length}</button>{expanded===prefix+'@unresolved'&&demand.unresolved.map(({reason,source})=><div key={source.orderLineId+'@'+source.componentId} className="order-line-view">{demandOrigin(source)}<p>{unresolvedLabels[reason]}</p></div>)}</div>}
  </section>;
 }
+function materialQuantity(value:string){if(/^0+(?:[.,]0{1,3})?$/.test(value.trim()))return 0;return parseQuantity(value);}
+function shownNorm(exact:string,qty:number|null,unit:Unit){return qty===null?exact+' '+UNITS[unit]:stockQty(qty,unit);}
 function catalogCaption(line:Pick<LineForm,'catalogSnapshot'>){const s=line.catalogSnapshot;return s?`${s.name} · данные на момент выбора (версия ${s.catalogVersion}) · Цена в каталоге при выборе: ${s.unitPrice===null?'Уточняется':formatMoney(s.unitPrice)} · Себестоимость в каталоге при выборе: ${s.unitCost===null?'Неизвестна':formatMoney(s.unitCost)}`:'';}
 
 export function OrdersPanel({store,businessId,businessName,demo,demoEntries,parentBusy,isParentBusy,onChanged,onWorkspaceChanged,onInteractionState}:{store:LocalStore|null;businessId:string;businessName:string;demo:boolean;demoEntries:readonly DirectoryEntry[];parentBusy:boolean;isParentBusy:()=>boolean;onChanged:()=>void;onWorkspaceChanged:()=>void;onInteractionState:(dirty:boolean,busy:boolean)=>void}){
@@ -61,7 +65,15 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
  const [filter,setFilter]=useState<OrderFilter>('all'),[search,setSearch]=useState(''),[mode,setMode]=useState<'list'|'board'>('list');
  const [selectedId,setSelectedId]=useState<string|null>(null);
  const [editing,setEditing]=useState<Editing|null>(null);
- const [actionForm,setActionForm]=useState<ActionForm|null>(null);
+ const [actionForm,setActionFormState]=useState<ActionForm|null>(null);
+ // A rendered callback can arrive after cancellation, another form opening
+ // or an input change. Retire that exact form synchronously, not only after
+ // React rerenders; the busy guard still owns a command already submitted.
+ const actionFormRef=useRef<ActionForm|null>(null);
+ function setActionForm(next:ActionForm|null|((previous:ActionForm|null)=>ActionForm|null)){
+  const current=typeof next==='function'?next(actionFormRef.current):next;
+  actionFormRef.current=current;setActionFormState(current);
+ }
  const [returnForm,setReturnForm]=useState<{intent:PhysicalReturnIntent;value:string}|null>(null),[failedReturn,setFailedReturn]=useState<StockReturnCommand|null>(null);
  const [expandedCosting,setExpandedCosting]=useState<string|null>(null),[expandedDemand,setExpandedDemand]=useState<string|null>(null);
  const snapshotStore=useRef<LocalStore|null>(null);
@@ -164,7 +176,7 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
     next=await store.applyLocalOrder(command);
    }
    if(!scopeCurrent())return false;
-   upsert(next);setSourceConflict(null);setSourceConflictLines([]);setFailedCommand(null);setActionForm(null);if(command.action.type==='replace_draft'||command.action.type==='set_details'){setEditing(null);setEditConflict(null);}setSuccess('Изменение сохранено'+(demo?' в демо.':' на устройстве.'));notify(['confirm','fulfill_line','cancel_line','cancel_all'].includes(command.action.type));return true;
+   upsert(next);setSourceConflict(null);setSourceConflictLines([]);setFailedCommand(null);setActionForm(null);if(command.action.type==='replace_draft'||command.action.type==='set_details'){setEditing(null);setEditConflict(null);}setSuccess('Изменение сохранено'+(demo?' в демо.':' на устройстве.'));notify(['confirm','manufacture_line','fulfill_line','cancel_line','cancel_all'].includes(command.action.type));return true;
   }catch(e){if(!scopeCurrent())return false;if(e instanceof OrderSourceConflictError)reportSourceConflict(e);else{setError(errorText(e));if(!demo)setFailedCommand(command);}pendingRefresh.current=true;return false;}
   finally{end();}
  }
@@ -179,12 +191,12 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
    if(!scopeCurrent())return;
    if(!actual)throw new Error('Заказ не найден.');
    upsert(actual);
-   if(['confirm','fulfill_line','cancel_line','cancel_all'].includes(failedCommand.action.type)){
+   if(['confirm','manufacture_line','fulfill_line','cancel_line','cancel_all'].includes(failedCommand.action.type)){
     const stock=await store.readLocalOrderStockSnapshot(actual.id);if(!scopeCurrent())return;if(!stock||stock.orderRevision!==actual.revision)throw new Error('Складские движения и актуальная версия заказа не подтверждены.');
    }
    const op=actual.operations.find(x=>x.id===failedCommand.opId);
    if(op&&op.fingerprint!==orderActionFingerprint(failedCommand.action))throw new Error('Найдена другая операция с тем же идентификатором.');
-   if(op){setSuccess('Операция уже была сохранена. Повтор не нужен.');setEditing(null);setEditConflict(null);setActionForm(null);if(['confirm','fulfill_line','cancel_line','cancel_all'].includes(failedCommand.action.type))notify(true);}
+   if(op){setSuccess('Операция уже была сохранена. Повтор не нужен.');setEditing(null);setEditConflict(null);setActionForm(null);if(['confirm','manufacture_line','fulfill_line','cancel_line','cancel_all'].includes(failedCommand.action.type))notify(true);}
    else{
     setSuccess('Операция не записана. Версия обновлена; проверьте свои поля, прежде чем сохранять.');
     if(editing?.existing?.id===actual.id&&editing.existing.revision!==actual.revision){
@@ -193,21 +205,24 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
     }else{
      setEditing(prev=>prev?.existing?.id===actual.id?{...prev,existing:actual,detailsOnly:actual.confirmed,form:{...prev.form,opId:crypto.randomUUID()}}:prev);
     }
-    setActionForm(prev=>prev?{...prev,intent:captureOrderIntent(actual)}:prev);
+    setActionForm(prev=>prev?.materialSnapshot?null:prev?{...prev,intent:captureOrderIntent(actual)}:prev);
    }
    setFailedCommand(null);
   }catch(e){if(scopeCurrent())setError(errorText(e));}
   finally{end();}
  }
  function formEditable(){return scopeCurrent()&&listCurrent&&!isParentBusy()&&!busyRef.current&&!returnPending.current&&!failedCommand&&!failedCreate;}
+ function actionEditable(form:ActionForm){return actionFormRef.current===form&&formEditable();}
+ function cancelAction(form:ActionForm){if(actionEditable(form))setActionForm(null);}
+ function changeActionValue(form:ActionForm,value:string,resetEntries=false){if(actionEditable(form))setActionForm({...form,value,...(resetEntries?{entries:{}}:{})});}
  function startEditing(edit:Editing){
-  if(!formEditable()||returnForm)return;
+  if(!formEditable()||returnForm||actionFormRef.current)return;
   setEditing(edit);setSourceConflict(null);setSourceConflictLines([]);setSourceSearch('');setCatalogSearch({});setError('');setSuccess('');
   if(!demo)setChoices({clients:null,catalog:null,clientError:'',catalogError:'',loading:true});
  }
  function openNew(){startEditing({form:makeOrderForm(),existing:null,detailsOnly:false});}
  function openEdit(order:Order,detailsOnly:boolean){startEditing({form:formFromOrder(order),existing:order,detailsOnly});}
- function openOrder(o:Order){if(!formEditable()||returnForm)return;invalidateStock();setSelectedId(o.id);setError('');setSuccess('');setFailedCommand(null);setFailedCreate(null);setSourceConflict(null);setSourceConflictLines([]);setActionForm(null);}
+ function openOrder(o:Order){if(!formEditable()||returnForm||actionFormRef.current)return;invalidateStock();setSelectedId(o.id);setError('');setSuccess('');setFailedCommand(null);setFailedCreate(null);setSourceConflict(null);setSourceConflictLines([]);setActionForm(null);}
  function discardEdit(){if(formEditable()&&window.confirm('Уйти без сохранения введённых данных?')){setEditing(null);setSourceConflict(null);setSourceConflictLines([]);setEditConflict(null);setError('');}}
  function changeField<K extends keyof OrderForm>(key:K,value:OrderForm[K]){
   if(!formEditable())return;
@@ -291,7 +306,7 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
  const stock=!demo&&store&&snapshotStore.current===store&&selected&&stockSnapshot?.businessId===businessId&&stockSnapshot.orderId===selected.id&&stockSnapshot.orderRevision===selected.revision?stockSnapshot:null;
  const costingByLine=new Map(stock?.costingSources.map(row=>[row.lineId,row.snapshot]));
  function openPhysicalReturn(lineId:string){
-  if(!selected||!formEditable()||actionForm||returnForm||!stockRef.current)return;
+  if(!selected||!formEditable()||actionFormRef.current||returnForm||!stockRef.current)return;
   try{const intent=capturePhysicalReturn(selected,stockRef.current,lineId,crypto.randomUUID());setReturnForm({intent,value:formatQuantity(intent.maxMilli)});setError('');setSuccess('');}catch(e){setError(errorText(e));}
  }
  function clearPhysicalReturn(){returnPending.current=null;setFailedReturn(null);setReturnForm(null);}
@@ -318,21 +333,61 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
  }
 
  const viewOrders=filterOrders(orders,filter,search);
- const actionLabels:Record<ActionForm['kind'],string>={receive:'Записать полученную оплату',refund:'Записать возврат денег',fulfill_line:'Отметить выполненное количество',cancel_line:'Отменить часть позиции',cancel_all:'Отменить оставшиеся позиции',set_price:'Уточнить согласованную цену'};
- function openAction(kind:ActionForm['kind'],value='',lineId?:string){if(!selected||actionForm||returnForm||!formEditable())return;setActionForm({kind,value,lineId,intent:captureOrderIntent(selected)});setError('');setSuccess('');}
+ const actionLabels:Record<ActionForm['kind'],string>={receive:'Записать полученную оплату',refund:'Записать возврат денег',fulfill_line:'Отметить выполненное количество',cancel_line:'Отменить часть позиции',cancel_all:'Отменить оставшиеся позиции',set_price:'Уточнить согласованную цену',manufacture_line:'Отметить изготовление',confirm_materials:'Подтвердить норму и резерв материалов'};
+ function openAction(kind:ActionForm['kind'],value='',lineId?:string){
+  if(!selected||actionFormRef.current||returnForm||!formEditable())return;
+  const needsStock=kind==='confirm_materials'||!!selected.materialPlan&&['manufacture_line','fulfill_line','cancel_line','cancel_all'].includes(kind);
+  if(needsStock&&(!stock||stockRef.current!==stock)){setError('Складские данные изменились. Обновите заказ.');return;}
+  setActionForm({kind,value,lineId,intent:captureOrderIntent(selected),...(needsStock?{materialSnapshot:stock!,entries:{}}:{})});setError('');setSuccess('');
+ }
+ function confirmSelected(){
+  if(!selected||actionFormRef.current||returnForm||!formEditable())return;
+  if(stock?.materialProposal)openAction('confirm_materials');else if(!stockLoading)void runCommand(commandFor(selected,{type:'confirm'}));
+ }
+ function productionRows(form:ActionForm){
+  if(!selected||!form.materialSnapshot||!form.lineId||(form.kind!=='manufacture_line'&&form.kind!=='fulfill_line'))return [];
+  try{return materialProductionNorm(selected,form.lineId,parseQuantity(form.value),form.kind==='fulfill_line');}catch{return [];}
+ }
+ function entryValue(form:ActionForm,id:string,suggested:number|null){return form.entries?.[id]??(suggested===null?'':formatQuantity(suggested));}
+ function combinedMaterialPreview(form:ActionForm,id:string){
+  const g=form.materialSnapshot?.materialProposal?.groups.find(row=>row.catalogId===id);if(!g)return null;
+  try{
+   const material=BigInt(materialQuantity(entryValue(form,id,g.suggestedMilli)));
+   const direct=form.materialSnapshot?.componentDemand?.groups.find(row=>row.catalogId===id)?.sources.filter(row=>row.componentId===null).reduce((n,row)=>n+BigInt(row.amount.quantityMilli??0),0n)??0n;
+   const total=material+direct;if(total>BigInt(Number.MAX_SAFE_INTEGER))return <p className="notice error">Общее количество превышает допустимый предел.</p>;
+   const required=Number(total),short=g.availableMilli===null?null:Math.max(0,required-g.availableMilli);
+   return <p>Общая потребность с прямыми товарами: {stockQty(required,g.unit)} · Нехватка: {short===null?'Неизвестно':stockQty(short,g.unit)}</p>;
+  }catch{return null;}
+ }
+ function materialEntry(form:ActionForm,id:string,value:string){if(actionEditable(form))setActionForm({...form,entries:{...form.entries,[id]:value}});}
+ const production=actionForm?productionRows(actionForm):[];
+ const staleMaterial=!!actionForm?.materialSnapshot&&stockRef.current!==actionForm.materialSnapshot;
  async function submitAction(event:FormEvent){
-  event.preventDefault();if(!selected||!actionForm||!formEditable())return;
+  event.preventDefault();if(!selected||!actionForm||!actionEditable(actionForm))return;
   try{
    let action:OrderAction;
    switch(actionForm.kind){
     case 'receive':case 'refund':action={type:actionForm.kind,amount:parseMoney(actionForm.value)};break;
-    case 'fulfill_line':case 'cancel_line':action={type:actionForm.kind,lineId:actionForm.lineId!,quantityMilli:parseQuantity(actionForm.value)};break;
+    case 'manufacture_line':case 'fulfill_line':case 'cancel_line':action={type:actionForm.kind,lineId:actionForm.lineId!,quantityMilli:parseQuantity(actionForm.value)};break;
     case 'cancel_all':action={type:'cancel_all'};break;
+    case 'confirm_materials':{
+     const proposal=actionForm.materialSnapshot?.materialProposal;if(!proposal)throw new Error('Норма материалов не подтверждена.');
+     action={type:'confirm',materialPlan:approveMaterialPlan(proposal,new Map(proposal.groups.map(g=>[g.catalogId,materialQuantity(entryValue(actionForm,g.catalogId,g.suggestedMilli))])))};break;
+    }
     case 'set_price':action={type:'set_price',lineId:actionForm.lineId!,unitPrice:actionForm.value.trim()?parseMoney(actionForm.value):null};break;
    }
    if(action.type==='fulfill_line'){
-    const snapshot=stockRef.current,tracked=snapshot?.orderRevision===selected.revision?snapshot.view.lines.find(row=>row.binding.lineId===action.lineId&&row.binding.mode==='tracked'):undefined;
+    const snapshot=stockRef.current,lineId=action.lineId,tracked=snapshot?.orderRevision===selected.revision?snapshot.view.lines.find(row=>row.binding.lineId===lineId&&row.binding.mode==='tracked'):undefined;
     if(tracked?.reservation&&action.quantityMilli>tracked.reservation.reservedMilli)throw new Error('Количество больше текущего физического резерва. Проверьте остаток склада.');
+   }
+   if(actionForm.materialSnapshot){
+    const snapshot=actionForm.materialSnapshot;if(stockRef.current!==snapshot||stock!==snapshot)throw new Error('Заказ или склад изменился. Откройте расчёт заново.');
+    if(action.type!=='confirm'){
+     const tentative=commandFromIntent(actionForm.intent,selected,action);
+     const actual=productionRows(actionForm).map(g=>({catalogId:g.catalogId,quantityMilli:materialQuantity(entryValue(actionForm,g.catalogId,g.quantityMilli))}));
+     const material=prepareMaterialMovement(selected,tentative,snapshot.view.lines.map(row=>row.binding),new Map(snapshot.ledgerRevisions.map(p=>[p.catalogId,p.revision])),actual);
+     action={...action,material} as OrderAction;
+    }
    }
    const command=commandFromIntent(actionForm.intent,selected,action);
    applyOrderCommand(selected,command); // Invalid input is editable, never an ambiguous save.
@@ -395,16 +450,26 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
  }
  if(selected){
   const s=orderSummary(selected);
-  return <><div className="heading"><div><p className="eyebrow">{STATUS_LABEL[selected.status]}</p><h1>{selected.title}</h1><p className="muted">{selected.dueDate?'Срок: '+selected.dueDate:'Срок не установлен'}</p>{selected.clientId!==null&&<p className="muted">Клиент: {clientCaption(selected)}</p>}</div><button className="btn secondary" disabled={locked} onClick={()=>{if(!formEditable())return;if((actionForm||returnForm)&&!window.confirm('Отменить заполненное действие?'))return;invalidateStock();setSelectedId(null);setActionForm(null);setReturnForm(null);}}>К списку</button></div>{alerts}
+  return <><div className="heading"><div><p className="eyebrow">{STATUS_LABEL[selected.status]}</p><h1>{selected.title}</h1><p className="muted">{selected.dueDate?'Срок: '+selected.dueDate:'Срок не установлен'}</p>{selected.clientId!==null&&<p className="muted">Клиент: {clientCaption(selected)}</p>}</div><button className="btn secondary" disabled={locked} onClick={()=>{if(!formEditable())return;if((actionFormRef.current||returnForm)&&!window.confirm('Отменить заполненное действие?'))return;invalidateStock();setSelectedId(null);setActionForm(null);setReturnForm(null);}}>К списку</button></div>{alerts}
   <section className="card"><h2>Расчёты</h2><div className="order-metrics"><div><span>{selected.confirmed?'Стоимость':'Предварительная стоимость'}</span><strong>{displayAmount(s.total)}</strong></div>{selected.confirmed&&<><div><span>Получено</span><strong>{formatMoney(s.received)}</strong></div><div><span>Возвращено</span><strong>{formatMoney(s.refunded)}</strong></div><div><span>Осталось получить</span><strong>{s.remainingDue===null?'Неизвестно':formatMoney(s.remainingDue)}</strong></div>{s.refundDue!==null&&s.refundDue>0&&<div className="refund"><span>Нужно вернуть</span><strong>{formatMoney(s.refundDue)}</strong></div>}<div><span>Прибыль по выполненному</span><strong>{!selected.lines.some(l=>l.fulfilledMilli>0)?'Нет выполнения':s.recognizedProfit===null?'Неизвестна':formatMoney(s.recognizedProfit)}</strong></div></>}</div>
-  <div className="actions">{selected.status==='draft'?<><button className="btn" disabled={locked} onClick={()=>void runCommand(commandFor(selected,{type:'confirm'}))}>Подтвердить заказ</button><button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>openEdit(selected,false)}>Изменить черновик</button></>:<>
+  <div className="actions">{selected.status==='draft'?<><button className="btn" disabled={locked||!!actionForm||!!returnForm||stockLoading} onClick={confirmSelected}>Подтвердить заказ</button><button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>openEdit(selected,false)}>Изменить черновик</button></>:<>
     {s.remainingDue!==null&&s.remainingDue>0&&<button className="btn" disabled={locked||!!actionForm||!!returnForm} onClick={()=>openAction('receive',formatMoney(s.remainingDue!).replace(' ₽',''))}>Записать полученную оплату</button>}
     {s.refundDue!==null&&s.refundDue>0&&<button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>openAction('refund',formatMoney(s.refundDue!).replace(' ₽',''))}>Записать возврат денег</button>}
     <button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>openEdit(selected,true)}>Изменить детали</button>
   </>}</div></section>
   {actionForm&&<section className="card order-action" ref={actionRef}><h2 tabIndex={-1}>{actionLabels[actionForm.kind]}</h2>{actionForm.intent.expectedRevision!==selected.revision&&<div className="notice error" role="alert">Заказ изменился. Действие не будет применено к новой версии, пока не откроете его заново.</div>}{actionForm.lineId&&<p><strong>{selected.lines.find(l=>l.id===actionForm.lineId)?.label}</strong> · {selected.lines.find(l=>l.id===actionForm.lineId)?UNITS[selected.lines.find(l=>l.id===actionForm.lineId)!.unit]:''} · Остаток: {formatQuantity(selected.lines.filter(l=>l.id===actionForm.lineId).reduce((sum,l)=>sum+l.quantityMilli-l.fulfilledMilli-l.cancelledMilli,0))}</p>}<form className="form" onSubmit={submitAction}>
-   {actionForm.kind==='receive'||actionForm.kind==='refund'?<><p className="muted">Отметь только уже полученные или возвращённые деньги. Приложение не проводит банковский платёж. Сейчас {actionForm.kind==='receive'?'к получению':'к возврату'}: {displayAmount(actionForm.kind==='receive'?s.remainingDue:s.refundDue)}.</p><label>Сумма, ₽<input inputMode="decimal" value={actionForm.value} required disabled={locked} onChange={e=>setActionForm({...actionForm,value:e.target.value})}/></label></>:actionForm.kind==='cancel_all'?<p>Все невыполненные позиции будут отменены. Уже выполненные и фактические платежи останутся в истории.</p>:<label>{actionForm.kind==='set_price'?'Цена за единицу, ₽':'Количество'}<input inputMode="decimal" value={actionForm.value} required={actionForm.kind!=='set_price'} disabled={locked} onChange={e=>setActionForm({...actionForm,value:e.target.value})}/></label>}
-   <div className="actions"><button className="btn" type="submit" disabled={locked||actionForm.intent.expectedRevision!==selected.revision}>{busy?'Сохраняем…':actionForm.kind==='receive'?'Подтвердить запись оплаты':actionForm.kind==='refund'?'Подтвердить возврат денег':actionForm.kind==='cancel_all'||actionForm.kind==='cancel_line'?'Подтвердить отмену':actionForm.kind==='fulfill_line'?'Подтвердить выполнение':'Сохранить цену'}</button><button className="btn secondary" type="button" disabled={locked} onClick={()=>setActionForm(null)}>Отмена</button></div>
+   {staleMaterial&&<p className="notice error">Заказ или склад изменился. Закройте действие и откройте его заново.</p>}
+   {actionForm.kind==='confirm_materials'?<>
+    <p>Проверьте общую норму по каждому материалу. Округление только суммарное; при нехватке заказ всё равно можно подтвердить. Фактическое списание будет позже, только с вашим подтверждением.</p>
+    {actionForm.materialSnapshot?.materialProposal?.groups.length===0&&<p>Нет материалов с активным складским учётом. Изготовление будет отмечаться без складского расхода.</p>}
+    {actionForm.materialSnapshot?.materialProposal?.groups.map(g=><div className="order-line-view" key={g.catalogId}><strong>{g.name}</strong><p>Точная общая норма: {shownNorm(g.exact,g.quantityMilli,g.unit)} · Доступно: {g.availableMilli===null?'Неизвестно':stockQty(g.availableMilli,g.unit)}.</p>
+     {g.suggestedMilli===null?<p className="notice error">Норма превышает допустимое количество. Уточните количество заказа.</p>:g.quantityMilli===null?<label>Предлагаем округление вверх, можно исправить: {UNITS[g.unit]}<input name={'plan-'+g.catalogId} inputMode="decimal" required disabled={locked||staleMaterial} value={entryValue(actionForm,g.catalogId,g.suggestedMilli)} onChange={e=>materialEntry(actionForm,g.catalogId,e.target.value)}/></label>:<p>Потребность к резерву: {stockQty(g.quantityMilli,g.unit)}</p>}{combinedMaterialPreview(actionForm,g.catalogId)}
+    </div>)}
+    <p className="muted">Материалы без подтверждённой складской связи не резервируются. Прямые товары и материалы используют общий остаток.</p>
+   </>:actionForm.kind==='receive'||actionForm.kind==='refund'?<><p className="muted">Отметь только уже полученные или возвращённые деньги. Приложение не проводит банковский платёж. Сейчас {actionForm.kind==='receive'?'к получению':'к возврату'}: {displayAmount(actionForm.kind==='receive'?s.remainingDue:s.refundDue)}.</p><label>Сумма, ₽<input inputMode="decimal" value={actionForm.value} required disabled={locked} onChange={e=>changeActionValue(actionForm,e.target.value)}/></label></>:actionForm.kind==='cancel_all'?<p>Все невыполненные позиции будут отменены. Уже выполненные и фактические платежи останутся в истории.</p>:<label>{actionForm.kind==='set_price'?'Цена за единицу, ₽':'Количество'}<input name="quantity" inputMode="decimal" value={actionForm.value} required={actionForm.kind!=='set_price'} disabled={locked||staleMaterial} onChange={e=>changeActionValue(actionForm,e.target.value,true)}/></label>}
+   {production.length>0&&<div className="notice"><strong>Фактический расход материалов (можно исправить)</strong><p className="muted">Укажите реально использованное количество, даже если оно равно нулю. Норма отдельно от расхода.</p>{production.map(g=><label key={g.catalogId}>{actionForm.materialSnapshot?.view.materials?.find(m=>m.catalogId===g.catalogId)?.name??g.catalogId} · Норма: {shownNorm(g.exact,g.quantityMilli,g.unit)}<input name={'actual-'+g.catalogId} inputMode="decimal" required disabled={locked||staleMaterial} value={entryValue(actionForm,g.catalogId,g.quantityMilli)} onChange={e=>materialEntry(actionForm,g.catalogId,e.target.value)}/></label>)}</div>}
+   {actionForm.kind==='fulfill_line'&&actionForm.materialSnapshot&&!production.length&&selected.lines.some(l=>l.id===actionForm.lineId&&l.manufacturedMilli!==undefined)&&<p className="muted">Учёт материалов: уже изготовленная часть выдаётся без повторного списания; неотслеживаемые материалы не списываются автоматически.</p>}
+   <div className="actions"><button className="btn" type="submit" disabled={locked||staleMaterial||actionForm.intent.expectedRevision!==selected.revision||!!actionForm.materialSnapshot?.materialProposal?.groups.some(g=>g.suggestedMilli===null)}>{busy?'Сохраняем…':actionForm.kind==='confirm_materials'?'Подтвердить норму и заказ':actionForm.kind==='manufacture_line'||production.length>0?'Подтвердить фактический расход':actionForm.kind==='receive'?'Подтвердить запись оплаты':actionForm.kind==='refund'?'Подтвердить возврат денег':actionForm.kind==='cancel_all'||actionForm.kind==='cancel_line'?'Подтвердить отмену':actionForm.kind==='fulfill_line'?'Подтвердить выполнение':'Сохранить цену'}</button><button className="btn secondary" type="button" disabled={locked} onClick={()=>cancelAction(actionForm)}>Отмена</button></div>
   </form></section>}
   {returnForm&&<section className="card order-action" ref={actionRef}><h2 tabIndex={-1}>Физический возврат товара</h2><p><strong>{selected.lines.find(l=>l.id===returnForm.intent.command.lineId)?.label}</strong> · Можно вернуть до {stockQty(returnForm.intent.maxMilli,returnForm.intent.command.unit)}.</p><p className="muted">Отметьте только фактически принятый обратно товар. Запись увеличит складской остаток, но не изменит оплату, задолженность или статус заказа.</p>
   {!stockLoading&&!stockReturnCurrent(returnForm.intent,stock)&&<div className="notice error" role="alert">Заказ или склад изменился. Откройте возврат заново.</div>}
@@ -412,8 +477,9 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
   <OrderDocuments key={selected.id} order={selected} context={{businessId,businessName,demo}} store={store} disabled={locked||!!actionForm||!!returnForm||!!loadError||loading} isParentBusy={isParentBusy} onObserved={upsert} onWorkspaceChanged={onWorkspaceChanged}/>
   {selected.notes&&<section className="card"><h2>Комментарий</h2><p>{selected.notes}</p></section>}
   {stock?.componentDemand?.hasRecipes&&demandView(stock.componentDemand,selected.id+'@'+selected.revision,expandedDemand,key=>{if(scopeCurrent())setExpandedDemand(expandedDemand===key?null:key);})}
+  {stock?.view.materials&&<section className="card"><h2>Резерв материалов</h2><p className="muted">Общая потребность заказа; расход отражает только подтверждённое изготовление.</p>{stock.view.materials.map(({catalogId,name,unit,reservation:r})=><div key={catalogId} className="order-line-view"><strong>{name}</strong><p>Подтверждённая норма: {stockQty(r.plannedMilli,unit)} · В резерве: {stockQty(r.reservedMilli,unit)} · Нехватка: {stockQty(r.shortMilli,unit)}</p><p>Фактический расход: {stockQty(r.consumedMilli,unit)} · Закрыто нормы: {stockQty(r.closedMilli,unit)} · Отменено нормы: {stockQty(r.cancelledMilli,unit)}</p></div>)}{!stock.view.materials.length&&<p>Нет отслеживаемых материалов для этого заказа.</p>}</section>}
   <section className="card"><h2>Позиции заказа</h2>
-   {demo?<p className="muted">Складской учёт в демо не применяется.</p>:stockLoading?<p role="status">Проверяем склад и сохранённые источники расчётов…</p>:!stock?<div className="notice" role="status">Складские данные не подтверждены. Источники расчётов также не проверены. {stockError}<button className="btn secondary" disabled={locked} onClick={()=>void refresh()}>Обновить заказ и склад</button></div>:stock.view.state==='legacy'?<p className="muted">Историческое подтверждение: складская связь неизвестна. Резерв не рассчитан.</p>:stock.view.state==='draft'?<><p className="muted">Предварительный расчёт склада; фактический резерв определяется при подтверждении.</p>{stock.componentDemand?.hasRecipes&&<p className="muted">Резерв ниже относится только к прямым складским позициям, без норм компонентов.</p>}{!stock.componentDemand?.hasRecipes&&stock.componentDemand?.unresolved.some(row=>row.reason==='manual_order')&&<p className="muted">Для ручных позиций нормы материалов не определены.</p>}{stock.preview.some(l=>(l.shortMilli??0)>0)&&<p className="notice">Есть нехватка. Подтверждение возможно; недостающее количество останется нехваткой.</p>}</>:null}
+   {demo?<p className="muted">Складской учёт в демо не применяется.</p>:stockLoading?<p role="status">Проверяем склад и сохранённые источники расчётов…</p>:!stock?<div className="notice" role="status">Складские данные не подтверждены. Источники расчётов также не проверены. {stockError}<button className="btn secondary" disabled={locked} onClick={()=>void refresh()}>Обновить заказ и склад</button></div>:stock.view.state==='legacy'?<p className="muted">Историческое подтверждение: складская связь неизвестна. Резерв не рассчитан.</p>:stock.view.state==='draft'?<><p className="muted">Предварительный расчёт склада; фактический резерв определяется при подтверждении.</p>{stock.componentDemand?.hasRecipes&&<p className="muted">Прямые позиции ниже рассчитаны отдельно; окончательный резерв распределится из общего остатка вместе с материалами.</p>}{!stock.componentDemand?.hasRecipes&&stock.componentDemand?.unresolved.some(row=>row.reason==='manual_order')&&<p className="muted">Для ручных позиций нормы материалов не определены.</p>}{stock.preview.some(l=>(l.shortMilli??0)>0)&&<p className="notice">Есть нехватка. Подтверждение возможно; недостающее количество останется нехваткой.</p>}</>:null}
    {selected.lines.map(l=>{
    const remaining=l.quantityMilli-l.fulfilledMilli-l.cancelledMilli;
    const preview=stock?.view.state==='draft'?stock.preview.find(row=>row.lineId===l.id):undefined;
@@ -421,13 +487,13 @@ export function OrdersPanel({store,businessId,businessName,demo,demoEntries,pare
    const canReturn=actual?.binding.mode==='tracked'&&!!reservation&&reservation.fulfilledMilli>reservation.returnedMilli;
    const costing=costingByLine.get(l.id),costingKey=costing?selected.id+'@'+selected.revision+'@'+l.id+'@'+costing.id+'@'+costing.revision:null;
    const compositionOpen=costingKey!==null&&expandedCosting===costingKey;
-   return <div key={l.id} className="order-line-view"><strong>{l.label}</strong><p className="muted">{formatQuantity(l.quantityMilli)} {UNITS[l.unit]} · Цена в заказе: {displayAmount(l.unitPrice)} за единицу</p><p className="muted">Себестоимость в заказе за единицу: {l.unitCost===null?'Неизвестна':formatMoney(l.unitCost)}</p>{l.catalogSnapshot&&<p className="muted">Каталог при выборе: {catalogCaption(l)}</p>}{costing&&<><p className="muted">Расчёт при выборе: {costing.kind==='recipe'?'Рецепт':'Комплект'} «{costing.name}» · версия {costing.revision}</p><button className="btn secondary" aria-expanded={compositionOpen} onClick={()=>{if(scopeCurrent())setExpandedCosting(compositionOpen?null:costingKey);}}>{compositionOpen?'Скрыть':'Показать'} состав расчёта</button>{compositionOpen&&savedCostingDetails(costing)}</>}<p className="muted">Выполнено {formatQuantity(l.fulfilledMilli)} · Отменено {formatQuantity(l.cancelledMilli)} · Осталось {formatQuantity(remaining)}</p>{preview&&<p className={preview.error?'notice error':'muted'}>{preview.mode==='tracked'&&preview.reservedMilli!==null&&preview.shortMilli!==null?<>Предварительный резерв: {stockQty(preview.reservedMilli,l.unit)} · Нехватка: {stockQty(preview.shortMilli,l.unit)}</>:<>{preview.mode==='tracked'?'Складские данные не подтверждены.':stockModeLabel[preview.mode]}{preview.error?' · '+preview.error:''}</>}</p>}{actual&&<p className="muted">{actual.binding.mode==='tracked'&&reservation?<>В резерве: {stockQty(reservation.reservedMilli,l.unit)} · Нехватка: {stockQty(reservation.shortMilli,l.unit)} · Физически возвращено: {stockQty(reservation.returnedMilli,l.unit)}</>:actual.binding.mode==='tracked'?'Складские данные не подтверждены.':stockModeLabel[actual.binding.mode]}</p>}
-    <div className="actions">{selected.confirmed&&remaining>0&&<><button className="btn secondary" disabled={locked||!!actionForm||!!returnForm||!!reservation&&reservation.reservedMilli===0} onClick={()=>openAction('fulfill_line',formatQuantity(reservation?Math.min(remaining,reservation.reservedMilli):remaining),l.id)}>Отметить выполнение</button><button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>openAction('cancel_line',formatQuantity(remaining),l.id)}>Отменить часть</button></>}
+   return <div key={l.id} className="order-line-view"><strong>{l.label}</strong><p className="muted">{formatQuantity(l.quantityMilli)} {UNITS[l.unit]} · Цена в заказе: {displayAmount(l.unitPrice)} за единицу</p><p className="muted">Себестоимость в заказе за единицу: {l.unitCost===null?'Неизвестна':formatMoney(l.unitCost)}</p>{l.catalogSnapshot&&<p className="muted">Каталог при выборе: {catalogCaption(l)}</p>}{costing&&<><p className="muted">Расчёт при выборе: {costing.kind==='recipe'?'Рецепт':'Комплект'} «{costing.name}» · версия {costing.revision}</p><button className="btn secondary" aria-expanded={compositionOpen} onClick={()=>{if(scopeCurrent())setExpandedCosting(compositionOpen?null:costingKey);}}>{compositionOpen?'Скрыть':'Показать'} состав расчёта</button>{compositionOpen&&savedCostingDetails(costing)}</>}<p className="muted">Выполнено {formatQuantity(l.fulfilledMilli)} · Отменено {formatQuantity(l.cancelledMilli)} · Осталось {formatQuantity(remaining)}</p>{l.manufacturedMilli!==undefined&&<p>Изготовлено {formatQuantity(l.manufacturedMilli)} · Готово к выдаче {formatQuantity(ready(l))} · Осталось изготовить {formatQuantity(unmade(l))}</p>}{preview&&<p className={preview.error?'notice error':'muted'}>{preview.mode==='tracked'&&preview.reservedMilli!==null&&preview.shortMilli!==null?<>{stock?.materialProposal?'Прямая потребность: '+stockQty(l.quantityMilli,l.unit):<>Предварительный резерв: {stockQty(preview.reservedMilli,l.unit)} · Нехватка: {stockQty(preview.shortMilli,l.unit)}</>}</>:<>{preview.mode==='tracked'?'Складские данные не подтверждены.':stockModeLabel[preview.mode]}{preview.error?' · '+preview.error:''}</>}</p>}{actual&&<p className="muted">{actual.binding.mode==='tracked'&&reservation?<>В резерве: {stockQty(reservation.reservedMilli,l.unit)} · Нехватка: {stockQty(reservation.shortMilli,l.unit)} · Физически возвращено: {stockQty(reservation.returnedMilli,l.unit)}</>:actual.binding.mode==='tracked'?'Складские данные не подтверждены.':stockModeLabel[actual.binding.mode]}</p>}
+    <div className="actions">{selected.confirmed&&l.manufacturedMilli!==undefined&&unmade(l)>0&&<button className="btn secondary" disabled={locked||!!actionForm||!!returnForm||!stock} onClick={()=>openAction('manufacture_line',formatQuantity(unmade(l)),l.id)}>Отметить изготовление</button>}{selected.confirmed&&remaining>0&&<><button className="btn secondary" disabled={locked||!!actionForm||!!returnForm||!!selected.materialPlan&&!stock||!!reservation&&reservation.reservedMilli===0} onClick={()=>openAction('fulfill_line',formatQuantity(reservation?Math.min(remaining,reservation.reservedMilli):l.manufacturedMilli!==undefined&&ready(l)>0?ready(l):remaining),l.id)}>Отметить выполнение</button><button className="btn secondary" disabled={locked||!!actionForm||!!returnForm||!!selected.materialPlan&&!stock} onClick={()=>openAction('cancel_line',formatQuantity(remaining),l.id)}>Отменить часть</button></>}
     {canReturn&&<button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>openPhysicalReturn(l.id)}>Физический возврат</button>}
     {selected.confirmed&&(l.unitPrice===null||l.fulfilledMilli===0)&&l.cancelledMilli<l.quantityMilli&&<button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>openAction('set_price',l.unitPrice===null?'':formatMoney(l.unitPrice).replace(' ₽',''),l.id)}>Уточнить цену</button>}</div>
    </div>;
   })}
-  {selected.confirmed&&selected.lines.some(l=>l.quantityMilli>l.fulfilledMilli+l.cancelledMilli)&&<button className="btn secondary danger" disabled={locked||!!actionForm||!!returnForm} onClick={()=>openAction('cancel_all')}>Отменить остаток заказа</button>}
+  {selected.confirmed&&selected.lines.some(l=>l.quantityMilli>l.fulfilledMilli+l.cancelledMilli)&&<button className="btn secondary danger" disabled={locked||!!actionForm||!!returnForm||!!selected.materialPlan&&!stock} onClick={()=>openAction('cancel_all')}>Отменить остаток заказа</button>}
   </section>
 
   {selected.payments.length>0&&<section className="card"><h2>История оплат</h2>{selected.payments.map(p=><p key={p.operationId}>{p.kind==='received'?'Получено':'Возвращено'}: <strong>{formatMoney(p.amount)}</strong></p>)}</section>}

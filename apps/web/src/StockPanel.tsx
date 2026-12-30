@@ -1,13 +1,13 @@
 import {useEffect,useLayoutEffect,useRef,useState,type FormEvent} from 'react';
 import type {LocalStore} from './local-store.ts';
-import {stockSummary,type StockCommand,type StockSummary} from '../../../packages/domain/src/stock.ts';
+import {stockSummaryV2,type StockCommand,type StockSummaryV2} from '../../../packages/domain/src/stock.ts';
 import type {Unit} from '../../../packages/domain/src/orders.ts';
 import {ORDER_CHANNEL,UNITS} from './order-view.ts';
 import {DIRECTORY_CHANNEL} from './directory-view.ts';
 import {captureStockMovement,prepareStockMovement,stockMovementCurrent,stockReceiptStatus,stockMovementLabel,stockMovementNames,stockQty,type StockDirectoryRow,type StockDirectorySnapshot,type ManualStockMode,type StockMovementIntent} from './stock-view.ts';
 
 const err=(e:unknown)=>e instanceof Error?e.message:'Не удалось получить данные склада.';
-function metrics(summary:StockSummary,unit:Unit){return <div className="order-metrics"><div><span>Физически</span><strong>{stockQty(summary.physicalMilli,unit)}</strong></div><div><span>В резерве</span><strong>{stockQty(summary.reservedMilli,unit)}</strong></div><div><span>Доступно</span><strong>{stockQty(summary.availableMilli,unit)}</strong></div><div className={summary.shortMilli?'refund':undefined}><span>Не хватает</span><strong>{stockQty(summary.shortMilli,unit)}</strong></div></div>;}
+function metrics(summary:StockSummaryV2,unit:Unit){return <div className="order-metrics"><div><span>Физически</span><strong>{stockQty(summary.physicalMilli,unit)}</strong></div><div><span>В резерве</span><strong>{stockQty(summary.reservedMilli,unit)}</strong></div><div><span>Доступно</span><strong>{stockQty(summary.availableMilli,unit)}</strong></div><div className={summary.shortMilli?'refund':undefined}><span>Не хватает</span><strong>{stockQty(summary.shortMilli,unit)}</strong></div></div>;}
 type Props={store:LocalStore|null;businessId:string;demo:boolean;parentBusy:boolean;isParentBusy:()=>boolean;onInteractionState:(dirty:boolean,busy:boolean)=>void};
 export function StockPanel({store,businessId,demo,parentBusy,isParentBusy,onInteractionState}:Props){
  const [snapshot,setSnapshot]=useState<StockDirectorySnapshot|null>(null),[loading,setLoading]=useState(!demo),[loadError,setLoadError]=useState('');
@@ -47,7 +47,7 @@ export function StockPanel({store,businessId,demo,parentBusy,isParentBusy,onInte
   try{
    if(!store)throw new Error('Локальное хранилище недоступно.');const ledger=await store.applyLocalStock(command);committed=true;
    if(!mounted.current)return;
-   const current=snapshotRef.current;if(current)accept({...current,rows:current.rows.map(row=>row.item.id===ledger.scope.catalogId?{...row,ledger,summary:stockSummary(ledger)}:row)});
+   const current=snapshotRef.current;if(current)accept({...current,rows:current.rows.map(row=>row.item.id===ledger.scope.catalogId?{...row,ledger,summary:stockSummaryV2(ledger)}:row)});
    clearResolved();setSuccess('Движение сохранено на устройстве.');try{channel.current?.postMessage({businessId,stockChanged:true});}catch{}
   }catch(e){if(mounted.current)setError(err(e));}
   finally{busyRef.current=false;if(mounted.current){setBusy(false);if(committed||queued.current)void refresh();}}

@@ -1,3 +1,4 @@
+import {v1Ledger} from './v1-stock-fixture.ts';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
@@ -53,7 +54,7 @@ test('actual StockPanel handler blocks stale parent busy/double submit, reconcil
   submit(form);submit(form);assert.equal(calls,1);assert.equal(interaction.busy,true);assert.equal(await real.readLocalStock('sku'),null);release();
   await until(()=>has('Движение сохранено')&&has('Приход товара'));assert.equal((await real.readLocalStock('sku'))?.events.length,1);
   mode='lost';click(button('Приход товара'));render();change(find('input',p=>p.inputMode==='decimal'),'3');render();submit(find('form'));await until(()=>has('Проверьте сохранение')&&button('Сверить с базой').props.disabled===false);
-  assert.equal(interaction.busy,true);assert.equal(calls,2);assert.equal(stockSummary((await real.readLocalStock('sku'))!).physicalMilli,3000);
+  assert.equal(interaction.busy,true);assert.equal(calls,2);assert.equal(stockSummary(v1Ledger((await real.readLocalStock('sku'))!)).physicalMilli,3000);
   click(button('Сверить с базой'));await until(()=>has('Операция уже была сохранена')&&has('Приход товара'));assert.equal(calls,2);assert.equal((await real.readLocalStock('sku'))?.events.length,2);assert.equal(interaction.busy,false);
  }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
 });
@@ -177,4 +178,88 @@ test('actual draft order shows combined material/direct shortage and exact manua
   assert.ok(has('не резерв и не фактический расход'));click(button('Из чего сложилась потребность'));render();assert.ok(has('QA Мука в рецепте'));assert.ok(has('4 кг'));assert.ok(has('Прямая позиция заказа'));assert.ok(has('2 кг'));
   click(button('Строки без подтверждённого склада'));render();assert.ok(has('QA Упаковка'));assert.ok(has('1 шт.'));assert.ok(has('Без складской связи'));assert.deepEqual(await real.exportBackup(4),before);
  }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
+
+test('actual OrdersPanel asks seller to confirm a shared reserve and editable actual consumption, then issues already made output without another debit',async()=>{
+ const OrdersPanel=await loadOrdersPanel(),real=await openLocalStore(new IDBFactory(),'material-order-panel');await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));
+ const flour=await real.createLocalCatalogItem({businessId:'biz',id:'flour',name:'QA мука',kind:'product',unit:'kg',unitCost:100,priceRule:{kind:'manual',unitPrice:200}},'flour');
+ await real.applyLocalStock({businessId:'biz',catalogId:'flour',unit:'kg',opId:'open',expectedRevision:0,action:{type:'opening',quantityMilli:1000}});
+ await real.saveLocalCosting({businessId:'biz',id:'cake',revision:0,name:'QA торт',kind:'recipe',output:{quantityMilli:2000,unit:'piece'},lines:[{id:'one',label:'мука',category:'material',consumed:{quantityMilli:600,unit:'kg'},rate:{kind:'catalog',item:flour}}],overhead:{kind:'fixed',amount:0},priceRule:{kind:'manual',unitPrice:3000}},null,'save');
+ const cake=await real.applyLocalCostingToCatalog({businessId:'biz',generation:0,costingId:'cake',costingRevision:0,catalogId:'cake-card',expectedRevision:null,newName:'QA торт',opId:'apply'});
+ await real.createLocalOrder({businessId:'biz',id:'order',title:'QA заказ материалов',lines:[{id:'cake',label:cake.name,unit:'piece',quantityMilli:2000,unitPrice:cake.unitPrice,unitCost:cake.unitCost,catalogSnapshot:snapshotCatalogItem(cake,'biz')}]},'draft');
+ let lost=false,calls=0;
+ store={...real,applyLocalOrder:async command=>{calls++;const result=await real.applyLocalOrder(command);if(command.action.type==='manufacture_line'&&!lost){lost=true;throw Error('QA lost acknowledgment');}return result;}};component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ try{
+  await until(()=>has('QA заказ материалов'));click(button('Подробнее'));await until(()=>has('Потребность материалов'));
+  const before=await real.exportBackup(4);click(button('Подтвердить заказ'));render();
+  assert.ok(has('Подтвердить норму и резерв материалов'));assert.deepEqual(await real.exportBackup(4),before);
+  click(button('Отмена'));render();assert.deepEqual(await real.exportBackup(4),before);
+  click(button('Подтвердить заказ'));render();submit(find('form'));await until(()=>has('Резерв материалов')&&has('Отметить изготовление'));
+  click(button('Отметить изготовление'));render();change(find('input',p=>p.inputMode==='decimal'&&p.name==='quantity'),'1');render();
+  const actual=find('input',p=>p.name==='actual-flour');assert.equal(actual.props.value,'0,3');change(actual,'0,32');render();submit(find('form'));
+  await until(()=>has('Проверьте сохранение')&&button('Сверить с базой').props.disabled===false);
+  assert.equal(calls,2);click(button('Сверить с базой'));await until(()=>has('Операция уже была сохранена')&&has('Изготовлено 1')&&has('Фактический расход: 0,32 кг'));assert.equal(calls,2);
+  click(button('Отметить выполнение'));render();change(find('input',p=>p.name==='quantity'),'1');render();assert.equal(visible.some(n=>n.type==='input'&&n.props.name==='actual-flour'),false);
+  submit(find('form'));await until(()=>has('Выполнено 1')&&has('Фактический расход: 0,32 кг'));
+  assert.equal((await real.readLocalStock('flour'))?.events.length,3);assert.equal((await real.readLocalOrder('order'))?.lines[0].fulfilledMilli,1000);
+  click(button('Отменить остаток заказа'));render();submit(find('form'));await until(()=>has('В резерве: 0 кг')&&has('Фактический расход: 0,32 кг'));
+  assert.equal((await real.readLocalStock('flour'))?.events.length,4);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
+
+async function materialGuardFixture(name:string){
+ const OrdersPanel=await loadOrdersPanel(),real=await openLocalStore(new IDBFactory(),name);await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));
+ const flour=await real.createLocalCatalogItem({businessId:'biz',id:'flour',name:'QA мука',kind:'product',unit:'kg',unitCost:100,priceRule:{kind:'manual',unitPrice:200}},'flour');
+ await real.applyLocalStock({businessId:'biz',catalogId:'flour',unit:'kg',opId:'open',expectedRevision:0,action:{type:'opening',quantityMilli:2000}});
+ await real.saveLocalCosting({businessId:'biz',id:'cake',revision:0,name:'QA торт',kind:'recipe',output:{quantityMilli:2000,unit:'piece'},lines:[{id:'one',label:'мука',category:'material',consumed:{quantityMilli:600,unit:'kg'},rate:{kind:'catalog',item:flour}}],overhead:{kind:'fixed',amount:0},priceRule:{kind:'manual',unitPrice:3000}},null,'save');
+ const cake=await real.applyLocalCostingToCatalog({businessId:'biz',generation:0,costingId:'cake',costingRevision:0,catalogId:'cake-card',expectedRevision:null,newName:'QA торт',opId:'apply'});
+ await real.createLocalOrder({businessId:'biz',id:'order',title:'QA заказ материалов',lines:[{id:'a',label:'Первый торт',unit:'piece',quantityMilli:1000,unitPrice:cake.unitPrice,unitCost:cake.unitCost,catalogSnapshot:snapshotCatalogItem(cake,'biz')},{id:'b',label:'Второй торт',unit:'piece',quantityMilli:2000,unitPrice:cake.unitPrice,unitCost:cake.unitCost,catalogSnapshot:snapshotCatalogItem(cake,'biz')}]},'draft');
+ let calls=0,hold:Promise<void>|null=null;
+ store={...real,applyLocalOrder:async command=>{calls++;if(hold)await hold;return real.applyLocalOrder(command);}};
+ component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ await until(()=>has('QA заказ материалов'));click(button('Подробнее'));await until(()=>has('Потребность материалов'));
+ return {real,calls:()=>calls,hold(value:Promise<void>|null){hold=value;},close(){for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}};
+}
+
+test('cancelled material confirmation submit and cancel controls cannot revive or close a subsequently opened form',async()=>{
+ const qa=await materialGuardFixture('material-confirm-stale-form');
+ try{
+  const before=await qa.real.exportBackup(4);click(button('Подтвердить заказ'));render();
+  const oldSubmit=find('form'),oldCancel=button('Отмена');click(oldCancel);submit(oldSubmit);assert.equal(qa.calls(),0,'cancel must retire the form before React rerenders');render();
+  assert.equal(has('Подтвердить норму и резерв материалов'),false);
+  submit(oldSubmit);await tick();assert.equal(qa.calls(),0,'cancelled form must not confirm an order');assert.deepEqual(await qa.real.exportBackup(4),before);
+  click(button('Подтвердить заказ'));render();click(oldCancel);render();assert.ok(has('Подтвердить норму и резерв материалов'),'stale cancel cannot close the new form');
+  const current=find('form');submit(current);submit(current);await until(()=>has('Резерв материалов')&&has('Отметить изготовление'));assert.equal(qa.calls(),1);
+  assert.equal((await qa.real.readLocalStock('flour'))?.events.length,2);
+ }finally{qa.close();}
+});
+
+test('old production form submit, quantity, actual and cancel controls cannot mutate another parent form; started command saves once',async()=>{
+ const qa=await materialGuardFixture('material-production-stale-form');
+ try{
+  click(button('Подтвердить заказ'));render();submit(find('form'));await until(()=>has('Резерв материалов')&&has('Отметить изготовление'));
+  const before=await qa.real.exportBackup(4);let make=visible.filter(n=>n.type==='button'&&text(n.props.children)==='Отметить изготовление');assert.equal(make.length,2);
+  click(make[0]);render();
+  const oldSubmit=find('form'),oldCancel=button('Отмена'),oldQty=find('input',p=>p.name==='quantity'),oldActual=find('input',p=>p.name==='actual-flour');
+  click(oldCancel);render();make=visible.filter(n=>n.type==='button'&&text(n.props.children)==='Отметить изготовление');click(make[1]);render();
+  submit(oldSubmit);await tick();assert.equal(qa.calls(),1,'cancelled production must not spend materials');
+  change(oldQty,'9');change(oldActual,'0,9');click(oldCancel);render();
+  assert.equal(find('input',p=>p.name==='quantity').props.value,'2');assert.equal(find('input',p=>p.name==='actual-flour').props.value,'0,6');
+  assert.deepEqual(await qa.real.exportBackup(4),before);
+  // Returning to the list retires the form too, even when the same order
+  // and ingredient snapshot are opened again.
+  const beforeBack=find('form');click(button('К списку'));submit(beforeBack);assert.equal(qa.calls(),1);render();
+  click(button('Подробнее'));await until(()=>has('Резерв материалов')&&has('Отметить изготовление'));
+  make=visible.filter(n=>n.type==='button'&&text(n.props.children)==='Отметить изготовление');click(make[1]);render();submit(beforeBack);assert.equal(qa.calls(),1);
+  // A control rendered for the old amount cannot reapply its old actual.
+  const prevActual=find('input',p=>p.name==='actual-flour');change(find('input',p=>p.name==='quantity'),'1');render();change(prevActual,'0,99');render();
+  assert.equal(find('input',p=>p.name==='actual-flour').props.value,'0,3');
+  let release:()=>void=()=>{};qa.hold(new Promise<void>(ok=>{release=ok;}));
+  const live=find('form'),currentCancel=button('Отмена');submit(live);submit(live);click(currentCancel);assert.equal(qa.calls(),2);
+  release();await until(()=>has('Изготовлено 1')&&has('Фактический расход: 0,3 кг'));
+  const order=(await qa.real.readLocalOrder('order'))!;assert.equal(order.lines.find(l=>l.id==='a')?.manufacturedMilli,0);assert.equal(order.lines.find(l=>l.id==='b')?.manufacturedMilli,1000);assert.equal(qa.calls(),2);
+  const ledger=(await qa.real.readLocalStock('flour'))!;assert.equal(ledger.events.length,3);assert.equal(ledger.events.at(-1)?.action.type,'material_settle');
+ }finally{qa.close();}
 });

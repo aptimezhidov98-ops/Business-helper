@@ -1,3 +1,4 @@
+import {v1Ledger} from './v1-stock-fixture.ts';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {IDBFactory} from 'fake-indexeddb';
@@ -6,7 +7,7 @@ import {makeOrderStore} from '../apps/web/src/order-store.ts';
 import {createWorkspace} from '../packages/domain/src/workspace.ts';
 import {snapshotCatalogItem,type CatalogItem,type CatalogInput} from '../packages/domain/src/catalog.ts';
 import {orderSummary,type Order,type OrderAction,type OrderLineInput} from '../packages/domain/src/orders.ts';
-import {applyStockCommand,stockActionFingerprint,stockSummary,type StockAction,type StockLedger} from '../packages/domain/src/stock.ts';
+import {applyStockCommand,stockActionFingerprint,stockSummary,type StockAction,type StockLedger,type StockLedgerV2} from '../packages/domain/src/stock.ts';
 const DB='stock-return-test',open=(f:IDBFactory)=>openLocalStore(f,DB);
 const sku=(id='sku'):Required<CatalogInput>=>({businessId:'biz',id,name:`QA ${id}`,kind:'product',unit:'piece',active:true,unitCost:null,priceRule:{kind:'manual',unitPrice:10000}});
 const command=(order:Order,opId:string,action:OrderAction)=>({businessId:'biz',orderId:order.id,opId,expectedRevision:order.revision,action});
@@ -16,8 +17,8 @@ const line=(id:string,item:CatalogItem,quantityMilli=10000):OrderLineInput=>({id
 const order=(s:LocalStore,id:string,lines:readonly OrderLineInput[])=>s.createLocalOrder({businessId:'biz',id,lines},`create-${id}`);
 const confirm=(s:LocalStore,o:Order)=>s.applyLocalOrder(command(o,`confirm-${o.id}`,{type:'confirm'}));
 const issue=(s:LocalStore,o:Order,opId:string,qty:number,lineId='line')=>s.applyLocalOrder(command(o,opId,{type:'fulfill_line',lineId,quantityMilli:qty}));
-const ledger=(s:LocalStore,id='sku')=>s.readLocalStock(id) as Promise<StockLedger>;
-const ret=(o:Order,l:StockLedger,opId:string,quantityMilli:number,lineId='line')=>({...l.scope,opId,expectedRevision:l.events.length,expectedOrderRevision:o.revision,orderId:o.id,lineId,quantityMilli});
+const ledger=(s:LocalStore,id='sku')=>s.readLocalStock(id).then(value=>v1Ledger(value!));
+const ret=(o:Order,l:StockLedgerV2,opId:string,quantityMilli:number,lineId='line')=>({...l.scope,opId,expectedRevision:l.events.length,expectedOrderRevision:o.revision,orderId:o.id,lineId,quantityMilli});
 async function seed(f=new IDBFactory()){const s=await open(f);await s.updateState(w=>createWorkspace(w,'biz','QA','universal'));const item=await s.createLocalCatalogItem(sku(),'catalog-create');return {s,item};}
 const balance=async(s:LocalStore,id='sku')=>{const x=stockSummary(await ledger(s,id));return [x.physicalMilli,x.reservedMilli,x.availableMilli,x.shortMilli];};
 function rawOpen(f:IDBFactory):Promise<IDBDatabase>{const r=f.open(DB);return new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});}
@@ -27,7 +28,7 @@ test('physical return after partial issue/cancel replenishes FIFO shortage, with
  o=await issue(s,o,'issue-four',4000);o=await s.applyLocalOrder(command(o,'cancel-six',{type:'cancel_all'}));assert.equal(orderSummary(o).total,40000);assert.equal(orderSummary(o).refundDue,10000);
  await confirm(s,await order(s,'second',[line('line',item,8000)]));assert.deepEqual(await balance(s),[6000,6000,0,2000]);
  const before=await s.exportBackup(3),request=ret(o,await ledger(s),'return-two',2000),returned=await s.applyLocalStockReturn(request);assert.deepEqual(await balance(s),[8000,8000,0,0]);
- const row=stockSummary(returned).reservations.find(r=>r.orderId===o.id)!;assert.equal(row.returnedMilli,2000);assert.equal(row.fulfilledMilli,4000);assert.equal(row.cancelledMilli,6000);assert.equal(row.outstandingMilli,0);
+ const row=stockSummary(v1Ledger(returned)).reservations.find(r=>r.orderId===o.id)!;assert.equal(row.returnedMilli,2000);assert.equal(row.fulfilledMilli,4000);assert.equal(row.cancelledMilli,6000);assert.equal(row.outstandingMilli,0);
  const effect=returned.events.at(-1)!;assert.equal(effect.opId,'return-two');assert.deepEqual(effect.action,{type:'return',orderId:o.id,lineId:'line',quantityMilli:2000,orderRevision:o.revision});
  assert.deepEqual(await s.readLocalOrder(o.id),o);assert.equal(orderSummary(o).refundDue,10000);const after=await s.exportBackup(3);assert.deepEqual(after.orders,before.orders);assert.deepEqual(after.orderOperations,before.orderOperations);
  assert.equal((await s.readLocalOrderStock(o.id))?.lines[0].reservation?.returnedMilli,2000);assert.deepEqual(await s.applyLocalStockReturn(request),returned);
@@ -40,11 +41,11 @@ test('actual fulfilled aggregate allows concurrent exact return once; stale, con
  const f=new IDBFactory(),{s,item}=await seed(f),peer=await open(f);await start(s);let o=await confirm(s,await order(s,'one',[line('line',item,5000),line('unissued',item,1000)]));
  const first=await issue(s,o,'issue-one',1000);o=await issue(s,first,'issue-two',2000);
  const current=await ledger(s),request=ret(o,current,'return-two',2000),[a,b]=await Promise.all([s.applyLocalStockReturn(request),peer.applyLocalStockReturn(request)]);
- assert.deepEqual(a,b);assert.equal(a.events.length,current.events.length+1);assert.equal(stockSummary(a).reservations.find(r=>r.lineId==='line')?.returnedMilli,2000);
+ assert.deepEqual(a,b);assert.equal(a.events.length,current.events.length+1);assert.equal(stockSummary(v1Ledger(a)).reservations.find(r=>r.lineId==='line')?.returnedMilli,2000);
  const before=await s.exportBackup(3);const bad=[{...request,quantityMilli:1000},{...request,expectedOrderRevision:first.revision},ret(o,current,'stale-ledger',1000),ret(first,a,'stale-order',1000),ret(o,a,'overreturn',2000),ret(o,a,'zero',0),ret(o,a,'unissued-return',1000,'unissued'),{...ret(o,a,'foreign',1000),businessId:'other'},{...ret(o,a,'wrong-sku',1000),catalogId:'missing'},{...ret(o,a,'wrong-unit',1000),unit:'kg' as const},{...ret(o,a,'wrong-line',1000),lineId:'missing'}];
  for(const c of bad)await assert.rejects(s.applyLocalStockReturn(c));
  assert.deepEqual(await s.exportBackup(3),before);assert.deepEqual(await s.applyLocalStockReturn(request),a);
- const last=await s.applyLocalStockReturn(ret(o,a,'remaining-one',1000));assert.equal(stockSummary(last).reservations.find(r=>r.lineId==='line')?.returnedMilli,3000);
+ const last=await s.applyLocalStockReturn(ret(o,a,'remaining-one',1000));assert.equal(stockSummary(v1Ledger(last)).reservations.find(r=>r.lineId==='line')?.returnedMilli,3000);
  await assert.rejects(mov(s,'sku','manual-return',last.events.length,{type:'return',orderId:o.id,lineId:'line',quantityMilli:1000}));s.close();peer.close();
 });
 
@@ -65,7 +66,7 @@ test('V3 restores exact return with real historical pin, rejects forged absent/t
  const delivered=o,request=ret(o,await ledger(s),'return-one',1000),returned=await s.applyLocalStockReturn(request);o=await s.applyLocalOrder(command(o,'details',{type:'set_details',title:o.title,dueDate:o.dueDate,notes:'later',clientId:o.clientId}));
  const archive=await s.exportBackup(3),target=await open(new IDBFactory());await target.restoreBackup(archive,await target.previewBackup(archive));assert.deepEqual(await target.readLocalOrder(o.id),o);assert.deepEqual(await target.readLocalStock('sku'),returned);assert.deepEqual(await target.applyLocalStockReturn(request),returned);
  const final=returned.events.at(-1)!;assert.equal(final.action.type,'return');if(final.action.type!=='return')throw Error('return absent');
- const withReturn=(action:StockAction)=>({...returned,events:returned.events.map(e=>e===final?{...e,action,fingerprint:stockActionFingerprint(returned.scope,e.opId,action)}:e)});
+ const withReturn=(action:StockAction)=>({...returned,events:v1Ledger(returned).events.map(e=>e===final?{...e,action,fingerprint:stockActionFingerprint(returned.scope,e.opId,action)}:e)});
  const noProof:StockAction={type:'return',orderId:o.id,lineId:'line',quantityMilli:1000};
  const invalid=[withReturn(noProof),withReturn({...final.action,orderRevision:1}),withReturn({...final.action,orderRevision:first.revision}),withReturn({...final.action,orderRevision:o.revision+1}),withReturn({...final.action,orderId:'other'}),withReturn({...final.action,quantityMilli:5000})];
  // The first delivery was sufficient for this return, but the stated order
@@ -75,8 +76,8 @@ test('V3 restores exact return with real historical pin, rejects forged absent/t
  const secondEffect=record.events.find(e=>e.action.type==='fulfill_line'&&e.stock?.effects[0].revision===4)!;secondEffect.stock!.effects[0].revision=5;
  const secondReceipt=reordered.orderOperations.find(row=>(row as {opId:string}).opId==='issue-second') as {fingerprint:string};
  secondReceipt.fingerprint=JSON.stringify(['stock-v1',JSON.stringify(['fulfill_line','line',2000]),secondEffect.stock]);
- const swapped={...returned,events:[...returned.events.slice(0,3),{...final,revision:4},{...returned.events[3],revision:5}]};
- const badReordered={...reordered,stockLedgers:[swapped]};assert.equal(stockSummary(swapped).physicalMilli,7000);
+ const swapped={...v1Ledger(returned),events:[...returned.events.slice(0,3),{...final,revision:4},{...returned.events[3],revision:5}]};
+ const badReordered={...reordered,stockLedgers:[swapped]};assert.equal(stockSummary(v1Ledger(swapped)).physicalMilli,7000);
  for(const bad of [...invalid.map(l=>({...archive,stockLedgers:[l]})),badReordered]){assert.throws(()=>validateBackup(bad));await assert.rejects(s.previewBackup(bad));}
  assert.deepEqual(await s.exportBackup(3),archive);assert.deepEqual(await s.readLocalOrder(o.id),o);assert.equal(orderSummary(delivered).total,50000);s.close();target.close();
 });

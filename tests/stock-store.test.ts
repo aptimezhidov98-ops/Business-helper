@@ -1,3 +1,4 @@
+import {v1Ledger} from './v1-stock-fixture.ts';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {IDBFactory} from 'fake-indexeddb';
@@ -6,7 +7,7 @@ import {createDirectoryStores} from '../apps/web/src/directory-store.ts';
 import {createOrderStores,makeOrderStore} from '../apps/web/src/order-store.ts';
 import {createWorkspace,initialState,setTheme} from '../packages/domain/src/workspace.ts';
 import {createCatalogItem,snapshotCatalogItem,type CatalogInput} from '../packages/domain/src/catalog.ts';
-import {applyStockCommand,createStockLedger,stockSummary,type StockAction,type StockCommand,type StockLedger} from '../packages/domain/src/stock.ts';
+import {applyStockCommand,createStockLedger,stockSummary,type StockAction,type StockCommand,type StockLedger,type StockLedgerV2} from '../packages/domain/src/stock.ts';
 const DB='stock-test',open=(f:IDBFactory)=>openLocalStore(f,DB);
 const sku=(id='sku',businessId='biz'):Required<CatalogInput>=>({businessId,id,name:'QA товар',kind:'product',unit:'piece',active:true,unitCost:null,priceRule:{kind:'manual',unitPrice:null}});
 const action=(opId:string,expectedRevision:number,action:StockAction,catalogId='sku'):StockCommand=>({businessId:'biz',catalogId,unit:'piece',opId,expectedRevision,action});
@@ -20,7 +21,7 @@ function rawOpen(f:IDBFactory,version?:number,upgrade?:(db:IDBDatabase,tx:IDBTra
 function readRows(db:IDBDatabase,names:string[]):Promise<unknown[][]>{return Promise.all(names.map(name=>new Promise<unknown[]>((ok,no)=>{const tx=db.transaction(name),r=tx.objectStore(name).getAll();tx.oncomplete=()=>ok(r.result);tx.onabort=()=>no(tx.error);})));}
 function write(db:IDBDatabase,store:string,work:(s:IDBObjectStore)=>void):Promise<void>{return new Promise((ok,no)=>{const tx=db.transaction(store,'readwrite');tx.oncomplete=()=>ok();tx.onabort=()=>no(tx.error);work(tx.objectStore(store));});}
 const oldStores=['orders','order_operations','directory_records','directory_operations'];
-const physical=(ledger:StockLedger)=>stockSummary(ledger).physicalMilli;
+const physical=(ledger:StockLedgerV2)=>stockSummary(v1Ledger(ledger)).physicalMilli;
 function linkedOrder(item= createCatalogItem(sku())){return {businessId:'biz',id:'order',title:'QA заказ',lines:[{id:'one',label:item.name,unit:'piece' as const,quantityMilli:2000,unitPrice:1000,unitCost:null,catalogSnapshot:snapshotCatalogItem(item,'biz')}]};}
 
 test('additive actual v4 migration leaves raw prior rows and V2 reserve unchanged; V3 export and V2 stockless restore',async()=>{
@@ -42,7 +43,7 @@ test('additive actual v4 migration leaves raw prior rows and V2 reserve unchange
  assert.deepEqual(await s.exportBackup(2),v2);assert.deepEqual(await s.readLocalOrder('order'),paid);assert.equal(await s.readLocalStock('sku'),null);
  assert.deepEqual(await s.applyLocalOrder(payment),paid);
  assert.deepEqual(await s.createLocalCatalogItem(sku(),'catalog-create'),item);
- raw=await rawOpen(f,7);assert.equal(raw.version,7);assert.ok(raw.objectStoreNames.contains('stock_ledgers'));assert.deepEqual(await readRows(raw,oldStores),rows);raw.close();
+ raw=await rawOpen(f,8);assert.equal(raw.version,8);assert.ok(raw.objectStoreNames.contains('stock_ledgers'));assert.deepEqual(await readRows(raw,oldStores),rows);raw.close();
  await s.restoreBackup(v2,await s.previewBackup(v2));assert.deepEqual((await s.exportBackup(3)).stockLedgers,[]);assert.deepEqual(await s.readLocalOrder('order'),paid);s.close();
 });
 
@@ -63,7 +64,7 @@ test('manual opening zero, scope/catalog checks, concurrent exact replay, stale 
  for(const a of forbidden)await assert.rejects(s.applyLocalStock(action(`bad-${a.type}`,4,a)),/заказ|недоступ/i);
  assert.deepEqual(await s.applyLocalStock(intake()),final);assert.deepEqual(await s.applyLocalStock(opening()),final);
  const after=await s.exportBackup(3);assert.deepEqual(after.stockLedgers,[final]);assert.deepEqual(after.orders,before.orders);assert.deepEqual(after.orderOperations,before.orderOperations);
- assert.equal(stockSummary(final).reservedMilli,0);assert.deepEqual(await s.exportBackup('full'),after);await assert.rejects(s.exportBackup(2),/склад/i);
+ assert.equal(stockSummary(v1Ledger(final)).reservedMilli,0);assert.deepEqual(await s.exportBackup('full'),after);await assert.rejects(s.exportBackup(2),/склад/i);
  s.close();peer.close();const again=await open(f);assert.deepEqual(await again.readLocalStock('sku'),final);again.close();
 });
 
@@ -89,7 +90,7 @@ test('corrupt, duplicate, foreign, missing-catalog and order-driven archive ledg
  const foreign=applyStockCommand(createStockLedger({...createCatalogItem(sku()),businessId:'foreign'}),{...opening(),businessId:'foreign'});
  const missing=applyStockCommand(createStockLedger(createCatalogItem(sku('missing'))),{...opening(),catalogId:'missing'});
  const wrongUnit=applyStockCommand(createStockLedger(createCatalogItem({...sku(),unit:'kg'})),{...opening(),unit:'kg'});
- const legitimateDomainOnly=applyStockCommand(ledger,action('reserve-for-existing-order',1,{type:'reserve',orderId:'order',lines:[{lineId:'one',quantityMilli:2000,source:{businessId:'biz',catalogId:'sku',catalogVersion:0,unit:'piece'}}]}));
+ const legitimateDomainOnly=applyStockCommand(v1Ledger(ledger),action('reserve-for-existing-order',1,{type:'reserve',orderId:'order',lines:[{lineId:'one',quantityMilli:2000,source:{businessId:'biz',catalogId:'sku',catalogVersion:0,unit:'piece'}}]}));
  const renamed={...ledger,events:ledger.events.map(e=>({...e,opId:'renamed'}))};
  for(const rows of [[foreign],[missing],[wrongUnit],[ledger,ledger],[renamed],[legitimateDomainOnly],[createStockLedger(createCatalogItem(sku()))]]){
   const bad={...archive,stockLedgers:rows};assert.throws(()=>validateBackup(bad));await assert.rejects(s.previewBackup(bad));
@@ -113,7 +114,7 @@ test('catalog edits/merge/replace cannot change tracked unit/kind; backup pins i
 });
 
 test('failed stock write and failed full restore rollback all stock/history/reserve atomically',async()=>{
- const f=new IDBFactory(),s=await seed(f);await s.applyLocalStock(opening(10000));const before=await s.exportBackup(3),raw=await rawOpen(f,7);
+ const f=new IDBFactory(),s=await seed(f);await s.applyLocalStock(opening(10000));const before=await s.exportBackup(3),raw=await rawOpen(f,8);
  const proto=Object.getPrototypeOf(raw.transaction('stock_ledgers').objectStore('stock_ledgers')) as IDBObjectStore,put=proto.put;
  proto.put=function(this:IDBObjectStore,...args:Parameters<IDBObjectStore['put']>){const r=put.apply(this,args);if(this.name==='stock_ledgers')this.transaction.abort();return r;};
  try{await assert.rejects(s.applyLocalStock(intake()));await assert.rejects(s.restoreBackup(before,await s.previewBackup(before)));}finally{proto.put=put;raw.close();}
@@ -173,7 +174,7 @@ test('valid stockless v4 archive at the V2 byte limit remains exportable, previe
  const plan={snapshot:await s.readDirectorySnapshot('client'),commands:[{kind:'client' as const,input:{businessId:'biz',id:'client',name:'QA changed',phone:null,contact:null,note:currentNote},expectedRevision:1,opId:'replace-client',replace:true as const}]};
  await assert.rejects(s.prepareDirectoryReplacementBackup(plan),/предел/i);assert.deepEqual(await s.readRestoreReserve(),v2);
  await assert.rejects(s.restoreBackup(v2,preview),/предел/i); // New journal entry itself would exceed even V2.
- raw=await rawOpen(f,7);assert.deepEqual(await readRows(raw,oldStores),oldRows);assert.deepEqual(await readRows(raw,['stock_ledgers']),[[]]);raw.close();
+ raw=await rawOpen(f,8);assert.deepEqual(await readRows(raw,oldStores),oldRows);assert.deepEqual(await readRows(raw,['stock_ledgers']),[[]]);raw.close();
  // A valid V2 source that leaves precisely enough room for the new journal.
  // Its projected V2 still fits, but the V3 wrapper cannot fit at that limit.
  const small=makeLegacy(''),growth=size({...small,revision:2,journal:[...small.journal,{revision:2,businessId:'biz'}]})-size(small);

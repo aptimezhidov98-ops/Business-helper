@@ -5,6 +5,7 @@ import {openLocalStore,type LocalStore} from '../apps/web/src/local-store.ts';
 import {createWorkspace,initialState} from '../packages/domain/src/workspace.ts';
 import {snapshotCatalogItem,type CatalogItem,type CatalogInput} from '../packages/domain/src/catalog.ts';
 import type {CostingInput,CostingLineInput} from '../packages/domain/src/costing.ts';
+import {approveMaterialPlan} from '../apps/web/src/material-order.ts';
 import {draftComponentDemand} from '../apps/web/src/component-demand.ts';
 import type {Unit} from '../packages/domain/src/orders.ts';
 const businessId='biz',q=(quantityMilli:number,unit:Unit='piece')=>({quantityMilli,unit}),base=(id:string,unit:Unit='kg'):Required<CatalogInput>=>({businessId,id,name:id,kind:'product',unit,active:true,unitCost:null,priceRule:{kind:'manual',unitPrice:null}});
@@ -16,7 +17,7 @@ async function createOutput(s:LocalStore,input:CostingInput){await s.saveLocalCo
 const line=(id:string,item:CatalogItem,quantityMilli:number)=>({id,label:item.name,unit:item.unit,quantityMilli,unitPrice:item.unitPrice,unitCost:item.unitCost,catalogSnapshot:snapshotCatalogItem(item,businessId)});
 const edit=(item:CatalogItem,patch:Partial<CatalogInput>):Required<CatalogInput>=>{const {revision:_,unitPrice:__,...input}=item;return {...input,...patch};};
 async function opening(s:LocalStore,item:CatalogItem,quantityMilli:number){await s.applyLocalStock({businessId,catalogId:item.id,unit:item.unit as 'kg'|'g'|'piece',expectedRevision:0,opId:'open-'+item.id,action:{type:'opening',quantityMilli}});}
-test('one draft snapshot aggregates exact recipe/kit and direct product demand, keeps source revisions, unknown/unlinked amounts, old confirmation and archive untouched',async()=>{
+test('one draft snapshot aggregates exact recipe/kit and direct product demand, keeps source revisions, unknown/unlinked amounts, and aggregates shared confirmation',async()=>{
  const {s,f}=await initialize(),flour=await s.createLocalCatalogItem(base('flour'),'flour'),untracked=await s.createLocalCatalogItem(base('untracked','g'),'untracked'),service=await s.createLocalCatalogItem({...base('service','hour'),kind:'service'},'service');
  await opening(s,flour,7000);
  const cake=await createOutput(s,recipe('cake','recipe',q(2000,'kg'),[ingredient('600g',flour,600000,'g'),manual('flour',1000,'piece'),ingredient('no-stock',untracked,4000,'g'),ingredient('service',service,1000,'hour'),ingredient('labor',flour,1000,'kg','labor')]));
@@ -38,8 +39,9 @@ test('one draft snapshot aggregates exact recipe/kit and direct product demand, 
  assert.equal(demand.unresolved[0].source.amount?.issue,'fractional_piece');assert.equal(demand.groups.length,2);
  assert.deepEqual((await s.readLocalOrderStockSnapshot(o.id))?.componentDemand,demand);assert.deepEqual(await s.exportBackup(4),before);
  await s.applyLocalOrder({businessId,orderId:o.id,opId:'date-only',expectedRevision:0,action:{type:'set_details',title:o.title,dueDate:'2027-01-03',notes:o.notes,clientId:o.clientId}});assert.deepEqual((await s.readLocalOrderStockSnapshot(o.id))?.componentDemand,demand);
- await s.applyLocalOrder({businessId,orderId:o.id,opId:'confirm',expectedRevision:1,action:{type:'confirm'}});
- const after=await s.exportBackup(4);assert.deepEqual(after.costingVersions,before.costingVersions);assert.equal(after.stockLedgers.length,1);assert.equal(after.stockLedgers[0].events.length,3);const actual=await s.readLocalOrderStockSnapshot(o.id);assert.equal(actual?.componentDemand,null);assert.equal(actual?.view.lines.find(r=>r.binding.lineId==='sale')?.reservation?.reservedMilli,2000);assert.equal(actual?.view.lines.filter(r=>r.binding.mode==='tracked').length,1);s.close();
+ const proposal=(await s.readLocalOrderStockSnapshot(o.id))!.materialProposal!;assert.equal(proposal.groups[0].quantityMilli,4000);
+ await s.applyLocalOrder({businessId,orderId:o.id,opId:'confirm',expectedRevision:1,action:{type:'confirm',materialPlan:approveMaterialPlan(proposal,new Map([['flour',4000]]))}});
+ const after=await s.exportBackup(4);assert.deepEqual(after.costingVersions,before.costingVersions);assert.equal(after.stockLedgers.length,1);assert.equal(after.stockLedgers[0].events.length,3);const actual=await s.readLocalOrderStockSnapshot(o.id);assert.equal(actual?.componentDemand,null);assert.equal(actual?.view.lines.find(r=>r.binding.lineId==='sale')?.reservation?.reservedMilli,1000);assert.equal(actual?.view.materials?.[0].reservation.plannedMilli,4000);assert.equal(actual?.view.materials?.[0].reservation.reservedMilli,4000);assert.equal(actual?.view.lines.filter(r=>r.binding.mode==='tracked').length,1);s.close();
 });
 test('exact fractions and overflow never become rounded stock amounts; g↔kg conversion both ways, fractional pieces, sub-thousandth and incompatible historic source',async()=>{
  const {s}=await initialize(),pieces=await s.createLocalCatalogItem(base('piece','piece'),'pieces'),grams=await s.createLocalCatalogItem(base('grams','g'),'grams'),kg=await s.createLocalCatalogItem(base('kg'),'kg'),changed=await s.createLocalCatalogItem(base('changed','liter'),'changed');

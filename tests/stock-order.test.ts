@@ -1,3 +1,4 @@
+import {v1Ledger} from './v1-stock-fixture.ts';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {IDBFactory} from 'fake-indexeddb';
@@ -16,7 +17,7 @@ const line=(id:string,item:CatalogItem,quantityMilli=10000):OrderLineInput=>({id
 const order=(s:LocalStore,id:string,lines:readonly OrderLineInput[])=>s.createLocalOrder({businessId:'biz',id,lines},`create-${id}`);
 const confirm=(s:LocalStore,o:Order)=>s.applyLocalOrder(command(o,`confirm-${o.id}`,{type:'confirm'}));
 async function seed(f=new IDBFactory()){const s=await open(f);await s.updateState(w=>createWorkspace(w,'biz','QA','universal'));const item=await s.createLocalCatalogItem(sku(),'catalog-create');return {s,item};}
-const summary=async(s:LocalStore,id='sku')=>stockSummary((await s.readLocalStock(id))!);
+const summary=async(s:LocalStore,id='sku')=>stockSummary(v1Ledger((await s.readLocalStock(id))!));
 const balance=async(s:LocalStore,id='sku')=>{const x=await summary(s,id);return [x.physicalMilli,x.reservedMilli,x.availableMilli,x.shortMilli];};
 function rawOpen(f:IDBFactory):Promise<IDBDatabase>{const r=f.open(DB);return new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});}
 
@@ -44,7 +45,7 @@ test('FIFO shortage redistributes on intake and grouped cancellation, insufficie
  assert.throws(()=>applyStockCommand(beforeLedger,{...beforeLedger.scope,opId:'incomplete-group',expectedRevision:beforeLedger.events.length,action:{type:'cancel_all',orderId:'a',lines:[{lineId:'a',quantityMilli:2000}]}}));
  await assert.rejects(s.applyLocalOrder(command(b,'too-early',{type:'fulfill_line',lineId:'only',quantityMilli:4000})),/резерв|остат/i);assert.deepEqual(await s.exportBackup(3),before);
  const cancelled=await s.applyLocalOrder(command(a,'cancel-all-a',{type:'cancel_all'}));assert.equal(cancelled.status,'cancelled');assert.deepEqual(await balance(s),[7000,4000,3000,0]);
- const ledger=(await s.readLocalStock('sku'))!;assert.equal(ledger.events.length,5);assert.equal(ledger.events[4].action.type,'cancel_all');assert.equal(ledger.events[4].opId,'cancel-all-a');
+ const ledger=v1Ledger((await s.readLocalStock('sku'))!);assert.equal(ledger.events.length,5);assert.equal(ledger.events[4].action.type,'cancel_all');assert.equal(ledger.events[4].opId,'cancel-all-a');
  assert.strictEqual(applyStockCommand(ledger,{...ledger.scope,opId:'cancel-all-a',expectedRevision:4,action:{type:'cancel_all',orderId:'a',lines:[{lineId:'z',quantityMilli:2000},{lineId:'a',quantityMilli:2000}]}}),ledger);
  const done=await s.applyLocalOrder(command(b,'deliver-b',{type:'fulfill_line',lineId:'only',quantityMilli:4000}));assert.equal(done.status,'completed');assert.deepEqual(await balance(s),[3000,0,3000,0]);s.close();
 });

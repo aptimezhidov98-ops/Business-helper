@@ -1,4 +1,5 @@
-import {applyStockCommand,createStockLedger,stockActionFingerprint,stockSummary,type StockAction,type StockCommand,type StockEvent,type StockLedger,type StockSummary,type StockUnit} from '../../../packages/domain/src/stock.ts';
+import {applyStockCommandV2,createStockLedger,stockActionFingerprint,stockSummaryV2,type StockAction,type StockCommand,type StockEventV2,type StockLedgerV2,type StockSummaryV2,type StockUnit} from '../../../packages/domain/src/stock.ts';
+import type {MaterialProposal} from './material-order.ts';
 import type {DraftComponentDemand} from './component-demand.ts';
 import type {CostingSnapshot} from '../../../packages/domain/src/costing.ts';
 import type {CatalogItem} from '../../../packages/domain/src/catalog.ts';
@@ -8,33 +9,33 @@ import {chooseConfirmStockLine,type OrderStockView,type StockLineBinding} from '
 import type {StockReturnCommand} from './stock-store.ts';
 import {formatQuantity,UNITS} from './order-view.ts';
 
-export type StockDirectoryRow={readonly item:CatalogItem;readonly ledger:StockLedger|null;readonly summary:StockSummary|null};
+export type StockDirectoryRow={readonly item:CatalogItem;readonly ledger:StockLedgerV2|null;readonly summary:StockSummaryV2|null};
 export type StockDirectorySnapshot={readonly businessId:string;readonly rows:readonly StockDirectoryRow[]};
 export type DraftStockLine={readonly lineId:string;readonly mode:StockLineBinding['mode']|'unavailable';readonly reservedMilli:number|null;readonly shortMilli:number|null;readonly error?:string};
 export type OrderCostingSource={readonly lineId:string;readonly snapshot:CostingSnapshot};
 // The order detail view obtains these read-only sources in the same validated snapshot as stock.
-export type OrderStockSnapshot={readonly businessId:string;readonly orderId:string;readonly orderRevision:number;readonly view:OrderStockView;readonly costingSources:readonly OrderCostingSource[];readonly componentDemand:DraftComponentDemand|null;readonly preview:readonly DraftStockLine[];readonly ledgerRevisions:readonly {readonly catalogId:string;readonly revision:number}[]};
+export type OrderStockSnapshot={readonly businessId:string;readonly orderId:string;readonly orderRevision:number;readonly view:OrderStockView;readonly costingSources:readonly OrderCostingSource[];readonly componentDemand:DraftComponentDemand|null;readonly materialProposal?:MaterialProposal;readonly preview:readonly DraftStockLine[];readonly ledgerRevisions:readonly {readonly catalogId:string;readonly revision:number}[]};
 const physical=(unit:Unit):unit is StockUnit=>unit==='piece'||unit==='kg'||unit==='g'||unit==='liter'||unit==='meter';
 const compare=(a:string,b:string)=>a<b?-1:a>b?1:0;
 export const stockQty=(n:number,unit:Unit)=>`${formatQuantity(n)} ${UNITS[unit]}`;
 export const stockModeLabel:Record<DraftStockLine['mode'],string>={tracked:'Склад отслеживается',untracked:'Учёт не включён, остаток неизвестен',manual:'Ручная позиция, без связи со складом',service:'Услуга, склад не применяется',non_product:'Не складской товар',unknown:'Складская связь не подтверждена',unavailable:'Складская связь требует проверки'};
-export function stockDirectoryRows(businessId:string,catalog:readonly CatalogItem[],ledgers:readonly StockLedger[]):StockDirectoryRow[]{
+export function stockDirectoryRows(businessId:string,catalog:readonly CatalogItem[],ledgers:readonly StockLedgerV2[]):StockDirectoryRow[]{
  const byId=new Map(ledgers.map(l=>[l.scope.catalogId,l]));
  if(catalog.some(item=>item.businessId!==businessId)||ledgers.some(l=>l.scope.businessId!==businessId))throw new Error('Склад относится к другому бизнесу.');
  const rows=catalog.filter(item=>item.kind==='product'&&physical(item.unit)).map(item=>{
   const ledger=byId.get(item.id)??null;if(ledger&&ledger.scope.unit!==item.unit)throw new Error('Единицы склада и каталога не совпадают.');
-  byId.delete(item.id);return {item,ledger,summary:ledger?stockSummary(ledger):null};
+  byId.delete(item.id);return {item,ledger,summary:ledger?stockSummaryV2(ledger):null};
  });
  if(byId.size)throw new Error('Не найдена карточка отслеживаемого товара.');
  return rows.sort((a,b)=>a.item.name.localeCompare(b.item.name,'ru')||compare(a.item.id,b.item.id));
 }
 // Shared within one draft snapshot: a direct sale and component demand for
 // the same SKU use the same available balance without replaying its ledger twice.
-export function stockAvailability(ledgers:readonly StockLedger[]):(id:string)=>number|null{
+export function stockAvailability(ledgers:readonly StockLedgerV2[]):(id:string)=>number|null{
  const byId=new Map(ledgers.map(ledger=>[ledger.scope.catalogId,ledger])),memo=new Map<string,number|null>();
- return id=>{if(!memo.has(id)){const ledger=byId.get(id);memo.set(id,ledger?stockSummary(ledger).availableMilli:null);}return memo.get(id)??null;};
+ return id=>{if(!memo.has(id)){const ledger=byId.get(id);memo.set(id,ledger?stockSummaryV2(ledger).availableMilli:null);}return memo.get(id)??null;};
 }
-export function draftStockPreview(order:Order,catalog:ReadonlyMap<string,CatalogItem>,ledgers:readonly StockLedger[],availableFor=stockAvailability(ledgers)):DraftStockLine[]{
+export function draftStockPreview(order:Order,catalog:ReadonlyMap<string,CatalogItem>,ledgers:readonly StockLedgerV2[],availableFor=stockAvailability(ledgers)):DraftStockLine[]{
  const tracked=new Map(ledgers.map(l=>[l.scope.catalogId,l])),ids=new Set(tracked.keys()),available=new Map<string,number>();
  return [...order.lines].sort((a,b)=>compare(a.id,b.id)).map(line=>{
   try{
@@ -60,13 +61,13 @@ function quantity(value:string,allowZero:boolean):number{
  if(allowZero&&/^0+(?:[.,]0{1,3})?$/.test(value.trim()))return 0;
  return parseQuantity(value);
 }
-export function prepareStockMovement(intent:StockMovementIntent,value:string):{command:StockCommand;before:StockSummary|null;after:StockSummary}{
+export function prepareStockMovement(intent:StockMovementIntent,value:string):{command:StockCommand;before:StockSummaryV2|null;after:StockSummaryV2}{
  const {row,mode,opId}=intent,ledger=row.ledger??createStockLedger(row.item),qty=quantity(value,mode==='opening'||mode==='adjust');
  const action:StockAction=mode==='adjust'?{type:mode,physicalMilli:qty}:{type:mode,quantityMilli:qty};
  const command={...ledger.scope,opId,expectedRevision:ledger.events.length,action};
- return {command,before:row.summary,after:stockSummary(applyStockCommand(ledger,command))};
+ return {command,before:row.summary,after:stockSummaryV2(applyStockCommandV2(ledger,command))};
 }
-export function stockReceiptStatus(ledger:StockLedger|null,command:StockCommand):'committed'|'absent'|'conflict'{
+export function stockReceiptStatus(ledger:StockLedgerV2|null,command:StockCommand):'committed'|'absent'|'conflict'{
  if(!ledger)return 'absent';
  if(ledger.scope.businessId!==command.businessId||ledger.scope.catalogId!==command.catalogId||ledger.scope.unit!==command.unit)throw new Error('Операция относится к другому складу.');
  const receipt=ledger.events.find(event=>event.opId===command.opId);return !receipt?'absent':receipt.fingerprint===stockActionFingerprint(ledger.scope,command.opId,command.action)?'committed':'conflict';
@@ -94,8 +95,9 @@ export function preparePhysicalReturn(intent:PhysicalReturnIntent,snapshot:Order
  const command={...intent.command,quantityMilli:qty},proof=stockReturnReceiptCommand(command);
  stockActionFingerprint({businessId:proof.businessId,catalogId:proof.catalogId,unit:proof.unit},proof.opId,proof.action);return command;
 }
-export function stockMovementLabel(event:StockEvent,unit:Unit):string{
- const action=event.action,labels={opening:'Начальный остаток',intake:'Приход',writeoff:'Списание',adjust:'Пересчёт остатка',reserve:'Резерв заказа',fulfill:'Выдача по заказу',cancel:'Отмена резерва',cancel_all:'Отмена резерва заказа',return:'Физический возврат'};
+export function stockMovementLabel(event:StockEventV2,unit:Unit):string{
+ const action=event.action;if(action.type==='material_settle')return 'Фактический расход: '+stockQty(action.actualMilli,unit)+' · Закрыто нормы: '+stockQty(action.plannedMilli,unit);
+ const labels={reserve_v2:'Резерв товаров и материалов',release_v2:'Освобождение резерва',opening:'Начальный остаток',intake:'Приход',writeoff:'Списание',adjust:'Пересчёт остатка',reserve:'Резерв заказа',fulfill:'Выдача по заказу',cancel:'Отмена резерва',cancel_all:'Отмена резерва заказа',return:'Физический возврат'};
  const quantity=action.type==='adjust'?action.physicalMilli:'lines'in action?sumIntegers(action.lines.map(line=>line.quantityMilli)):action.quantityMilli;
  return `${labels[action.type]}: ${stockQty(quantity,unit)}`;
 }

@@ -1,3 +1,4 @@
+import {approveMaterialPlan} from '../apps/web/src/material-order.ts';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {IDBFactory} from 'fake-indexeddb';
@@ -115,7 +116,7 @@ test('order reads its exact applied recipe through immutable catalogue revision,
  const old=await create('before',(await s.readLocalCatalogItem('cake'))!);
  let item=await s.applyLocalCostingToCatalog(command);
  const draft=await create('draft',item),fixed=await create('confirmed',item);
- await s.applyLocalOrder({businessId:'biz',orderId:fixed.id,opId:'confirm',expectedRevision:0,action:{type:'confirm'}});
+ const proposal=(await s.readLocalOrderStockSnapshot(fixed.id))!.materialProposal!;await s.applyLocalOrder({businessId:'biz',orderId:fixed.id,opId:'confirm',expectedRevision:0,action:{type:'confirm',materialPlan:approveMaterialPlan(proposal,new Map())}});
  const fixedOrder=await s.readLocalOrder(fixed.id),newCalc=await s.saveLocalCosting(recipe(1,{name:'Новая версия',overhead:{kind:'fixed',amount:100}}),0,'r1');
  item=await s.updateLocalCatalogItem(edit(item,{name:'Новое имя карточки'}),1,'rename');
  const renamed=await create('renamed',item);

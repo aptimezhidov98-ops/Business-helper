@@ -1,6 +1,7 @@
 import { lineAmount, nonNegativeInteger, positiveInteger, sumIntegers } from './money.ts';
 import type { ClientSnapshot } from './clients.ts';
 import type { CatalogLineSnapshot } from './catalog.ts';
+import {normalizeMaterialPlan,normalizeMaterialMovement,isProductionLine,unmade,neededProduction,materialGroupClosure,type MaterialPlan,type MaterialMovement} from './order-material.ts';
 
 /** Local records only. Receive/refund record money already moved by the owner; they never initiate a payment. */
 export type Unit = 'piece'|'kg'|'g'|'liter'|'meter'|'hour'|'service';
@@ -14,16 +15,16 @@ export type OrderLineInput = {
   readonly unitCost:number|null;
   readonly catalogSnapshot?:CatalogLineSnapshot|null;
 };
-export type OrderLine = Omit<OrderLineInput,'catalogSnapshot'> & {readonly catalogSnapshot?:CatalogLineSnapshot;readonly fulfilledMilli:number;readonly cancelledMilli:number};
+export type OrderLine = Omit<OrderLineInput,'catalogSnapshot'> & {readonly catalogSnapshot?:CatalogLineSnapshot;readonly fulfilledMilli:number;readonly cancelledMilli:number;readonly manufacturedMilli?:number;readonly unmadeCancelledMilli?:number};
 export type OrderStatus='draft'|'confirmed'|'in_progress'|'completed'|'cancelled'|'partially_completed';
 export type PaymentEntry={readonly operationId:string;readonly kind:'received'|'refunded';readonly amount:number};
 export type OrderDetails={readonly title:string;readonly dueDate:string|null;readonly notes:string;readonly clientId:string|null;readonly clientSnapshot?:ClientSnapshot|null};
 type StoredDetails=Omit<OrderDetails,'clientSnapshot'>&{readonly clientSnapshot?:ClientSnapshot};
 export type OrderAction=
- | {readonly type:'confirm'}
+ | {readonly type:'confirm';readonly materialPlan?:MaterialPlan}
  | {readonly type:'receive'|'refund';readonly amount:number}
- | {readonly type:'fulfill_line'|'cancel_line';readonly lineId:string;readonly quantityMilli:number}
- | {readonly type:'cancel_all'}
+ | {readonly type:'fulfill_line'|'cancel_line'|'manufacture_line';readonly lineId:string;readonly quantityMilli:number;readonly material?:MaterialMovement}
+ | {readonly type:'cancel_all';readonly material?:MaterialMovement}
  | {readonly type:'set_price';readonly lineId:string;readonly unitPrice:number|null}
  | ({readonly type:'set_details'} & OrderDetails)
  | ({readonly type:'replace_draft';readonly lines:readonly OrderLineInput[]} & OrderDetails);
@@ -31,7 +32,7 @@ export type OrderCommand={readonly businessId:string;readonly orderId:string;rea
 export type OperationEntry={readonly id:string;readonly fingerprint:string;readonly revision:number};
 export type Order = {
  readonly businessId:string;readonly id:string;readonly clientId:string|null;readonly clientSnapshot?:ClientSnapshot;readonly title:string;readonly dueDate:string|null;readonly notes:string;readonly createdAt:string|null;readonly lines:readonly OrderLine[];
- readonly status:OrderStatus;readonly confirmed:boolean;readonly revision:number;readonly payments:readonly PaymentEntry[];readonly operations:readonly OperationEntry[];
+ readonly materialPlan?:MaterialPlan;readonly materialClosed?:readonly {readonly catalogId:string;readonly quantityMilli:number}[];readonly status:OrderStatus;readonly confirmed:boolean;readonly revision:number;readonly payments:readonly PaymentEntry[];readonly operations:readonly OperationEntry[];
 };
 export type OrderSummary={
  readonly total:number|null;readonly received:number;readonly refunded:number;readonly netReceived:number;
@@ -168,21 +169,23 @@ function statusFor(lines:readonly OrderLine[],confirmed:boolean):OrderStatus{
 }
 export function normalizeOrderAction(action:OrderAction):OrderAction{
  switch(action.type){
-  case 'confirm':case 'cancel_all':return {type:action.type};
+  case 'confirm':return {type:action.type,...(action.materialPlan!==undefined?{materialPlan:normalizeMaterialPlan(action.materialPlan)}:{})};
+  case 'cancel_all':return {type:action.type,...(action.material!==undefined?{material:normalizeMaterialMovement(action.material)}:{})};
   case 'receive':case 'refund':return {type:action.type,amount:positiveInteger(action.amount,'Сумма')};
-  case 'fulfill_line':case 'cancel_line':return {type:action.type,lineId:checkedId(action.lineId,'позиция'),quantityMilli:positiveInteger(action.quantityMilli,'Количество')};
+  case 'fulfill_line':case 'cancel_line':case 'manufacture_line':return {type:action.type,lineId:checkedId(action.lineId,'позиция'),quantityMilli:positiveInteger(action.quantityMilli,'Количество'),...(action.material!==undefined?{material:normalizeMaterialMovement(action.material)}:{})};
   case 'set_price':return {type:action.type,lineId:checkedId(action.lineId,'позиция'),unitPrice:optionalMoney(action.unitPrice,'Цена')};
   case 'set_details':return {type:action.type,...details(action)};
   case 'replace_draft':return {type:action.type,...details(action),lines:normalizedDraftLines(action.lines)};
   default:throw new Error('Неизвестная операция.');
  }
 }
-export function orderActionFingerprint(action:OrderAction):string{
- const normalized=normalizeOrderAction(action);
+export function orderActionFingerprint(action:OrderAction):string{return fingerprintNormalized(normalizeOrderAction(action));}
+function fingerprintNormalized(normalized:OrderAction):string{
  switch(normalized.type){
-  case 'confirm':case 'cancel_all':return JSON.stringify([normalized.type]);
+  case 'confirm':return JSON.stringify(normalized.materialPlan===undefined?[normalized.type]:[normalized.type,normalized.materialPlan]);
+  case 'cancel_all':return JSON.stringify(normalized.material===undefined?[normalized.type]:[normalized.type,normalized.material]);
   case 'receive':case 'refund':return JSON.stringify([normalized.type,normalized.amount]);
-  case 'fulfill_line':case 'cancel_line':return JSON.stringify([normalized.type,normalized.lineId,normalized.quantityMilli]);
+  case 'fulfill_line':case 'cancel_line':case 'manufacture_line':return JSON.stringify(normalized.material===undefined?[normalized.type,normalized.lineId,normalized.quantityMilli]:[normalized.type,normalized.lineId,normalized.quantityMilli,normalized.material]);
   case 'set_price':return JSON.stringify([normalized.type,normalized.lineId,normalized.unitPrice]);
   case 'set_details':{
    const legacy=[normalized.type,normalized.title,normalized.dueDate,normalized.notes,normalized.clientId];
@@ -212,7 +215,7 @@ function replaceDraftLines(order:Order,inputs:readonly OrderLineInput[]):OrderLi
 export function applyOrderCommand(order:Order,command:OrderCommand):Order{
  if(command.businessId!==order.businessId||command.orderId!==order.id)throw new Error('Операция относится к другому бизнесу или заказу.');
  const opId=checkedId(command.opId,'операция');
- const key=orderActionFingerprint(command.action);
+ const action=normalizeOrderAction(command.action),key=fingerprintNormalized(action);
  const previous=order.operations.find(o=>o.id===opId);
  if(previous){
   if(previous.fingerprint!==key)throw new Error('Идентификатор операции уже занят другими данными.');
@@ -220,12 +223,17 @@ export function applyOrderCommand(order:Order,command:OrderCommand):Order{
  }
  if(command.expectedRevision!==order.revision)throw new Error('Версия заказа изменилась. Проверьте текущие данные.');
  const revision=positiveInteger(order.revision+1,'Версия');
- const action=command.action;
+ let materialPlan=order.materialPlan;
  let confirmed=order.confirmed,lines=order.lines,payments=order.payments;
  let currentDetails:StoredDetails={title:order.title,dueDate:order.dueDate,notes:order.notes,clientId:order.clientId,...(order.clientSnapshot?{clientSnapshot:order.clientSnapshot}:{})};
  switch(action.type){
   case 'confirm':
    if(confirmed)throw new Error('Заказ уже подтверждён.');
+   if(action.materialPlan!==undefined){
+    materialPlan=action.materialPlan;
+    if(materialPlan.lineIds.some(id=>!lines.some(l=>l.id===id)))throw new Error('Позиция изготовления не найдена.');
+    lines=lines.map(l=>materialPlan!.lineIds.includes(l.id)?{...l,manufacturedMilli:0,unmadeCancelledMilli:0}:l);
+   }
    confirmed=true;break;
   case 'receive':case 'refund':{
    if(!confirmed)throw new Error('Сначала подтвердите заказ.');
@@ -237,18 +245,25 @@ export function applyOrderCommand(order:Order,command:OrderCommand):Order{
    payments=[...payments,{operationId:opId,kind:action.type==='receive'?'received':'refunded',amount}];
    break;
   }
-  case 'fulfill_line':case 'cancel_line':
+  case 'fulfill_line':case 'cancel_line':case 'manufacture_line':
    if(!confirmed)throw new Error('Сначала подтвердите заказ.');
+   if((materialPlan!==undefined)!==(action.material!==undefined))throw new Error('Подтвердите операцию с материалами.');
    lines=changeLine(lines,action.lineId,l=>{
     const amount=quantity(action.quantityMilli,l.unit);
+    if(action.type==='manufacture_line'){
+     if(!isProductionLine(l)||amount>unmade(l))throw new Error('Количество превышает неизготовленную часть заказа.');
+     return {...l,manufacturedMilli:l.manufacturedMilli!+amount};
+    }
     if(amount>outstanding(l))throw new Error('Количество превышает оставшуюся часть заказа.');
-    return action.type==='fulfill_line'?{...l,fulfilledMilli:l.fulfilledMilli+amount}:{...l,cancelledMilli:l.cancelledMilli+amount};
+    if(action.type==='fulfill_line')return {...l,fulfilledMilli:l.fulfilledMilli+amount,...(isProductionLine(l)?{manufacturedMilli:l.manufacturedMilli!+neededProduction(l,amount)}:{})};
+    return {...l,cancelledMilli:l.cancelledMilli+amount,...(isProductionLine(l)?{unmadeCancelledMilli:l.unmadeCancelledMilli!+Math.min(unmade(l),amount)}:{})};
    });
    break;
   case 'cancel_all':
    if(!confirmed)throw new Error('Сначала подтвердите заказ.');
    if(lines.every(l=>outstanding(l)===0))throw new Error('В заказе нет невыполненных позиций.');
-   lines=lines.map(l=>({...l,cancelledMilli:l.cancelledMilli+outstanding(l)}));
+   if((materialPlan!==undefined)!==(action.material!==undefined))throw new Error('Подтвердите отмену материалов.');
+   lines=lines.map(l=>({...l,cancelledMilli:l.cancelledMilli+outstanding(l),...(isProductionLine(l)?{unmadeCancelledMilli:l.unmadeCancelledMilli!+unmade(l)}:{})}));
    break;
   case 'set_details':currentDetails=resolveDetails(order,action);break;
   case 'replace_draft':
@@ -268,7 +283,12 @@ export function applyOrderCommand(order:Order,command:OrderCommand):Order{
  }
  const status=statusFor(lines,confirmed);
  const {clientSnapshot:_oldClientSnapshot,...withoutClientSnapshot}=order;
- const next:Order={...withoutClientSnapshot,...currentDetails,confirmed,lines,payments,status,revision,operations:[...order.operations,{id:opId,fingerprint:key,revision}]};
+ let next:Order={...withoutClientSnapshot,...currentDetails,confirmed,lines,payments,status,revision,...(materialPlan!==undefined?{materialPlan}:{}),operations:[...order.operations,{id:opId,fingerprint:key,revision}]};
+ if(materialPlan&&action.type==='confirm')next={...next,materialClosed:materialPlan.groups.map(g=>({catalogId:g.catalogId,quantityMilli:0}))};
+ else if(materialPlan&&'material'in action&&action.material){
+  const actual=new Map(action.material.actual.map(row=>[row.catalogId,row.quantityMilli]));
+  next={...next,materialClosed:materialPlan.groups.map(g=>({catalogId:g.catalogId,quantityMilli:(order.materialClosed?.find(p=>p.catalogId===g.catalogId)?.quantityMilli??0)+materialGroupClosure(g,order,next,actual.get(g.catalogId)??0)}))};
+ }
  orderSummary(next);
  return next;
 }

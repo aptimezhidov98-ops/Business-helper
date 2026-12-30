@@ -5,7 +5,8 @@ import { snapshotCatalogItem,type CatalogLineSnapshot } from '../../../packages/
 import { DIRECTORY_STORES,readValidatedDirectoryEntry } from './directory-store.ts';
 import {STOCK_STORE} from './stock-store.ts';
 import {inspectStockEvent,storedOrderFingerprint,type StoredOrderEvent,type StockLineBinding,type ExpectedStockEffect,type CatalogEvidence} from './order-stock.ts';
-import type {StockLedger} from '../../../packages/domain/src/stock.ts';
+import type {MaterialEvidence} from './material-order.ts';
+import type {StockLedgerV2} from '../../../packages/domain/src/stock.ts';
 
 export const ORDER_STORE='orders';
 export const OPERATION_STORE='order_operations';
@@ -42,7 +43,7 @@ function matches(receipt:unknown,wanted:Receipt):boolean{
  try{return verifyReceipt(receipt,wanted,false);}
  catch{throw new Error('Идентификатор операции уже занят другими данными.');}
 }
-function envelope(value:unknown,businessId:string,orderId:string,receipts:readonly unknown[],observe?:(order:Order)=>void,lookup?:CatalogEvidence):{record:RecordEnvelope;order:Order;scope:readonly StockLineBinding[]|undefined;effects:ExpectedStockEffect[]}{
+function envelope(value:unknown,businessId:string,orderId:string,receipts:readonly unknown[],observe?:(order:Order)=>void,lookup?:CatalogEvidence,materialEvidence?:MaterialEvidence):{record:RecordEnvelope;order:Order;scope:readonly StockLineBinding[]|undefined;effects:ExpectedStockEffect[]}{
  if(typeof value!=='object'||value===null||!('initial' in value)||!('events' in value)||!('businessId'in value)||!('orderId'in value)||!('creationOpId'in value)||!('operationKeys'in value)||value.businessId!==businessId||value.orderId!==orderId||!Array.isArray(value.events)||!Array.isArray(value.operationKeys))throw integrityError();
  const record=value as RecordEnvelope;
  let order=createOrder(record.initial);
@@ -62,7 +63,7 @@ function envelope(value:unknown,businessId:string,orderId:string,receipts:readon
  for(const event of record.events){
   const next=applyOrderCommand(order,event);
   if(next===order)throw integrityError();
-  const checked=inspectStockEvent(order,event,scope,lookup);scope=checked.scope;
+  const checked=inspectStockEvent(order,event,scope,lookup,materialEvidence,next);scope=checked.scope;
   for(const effect of checked.effects){const previous=lastStockRevision.get(effect.scope.catalogId)??0;if(effect.revision<=previous)throw integrityError();lastStockRevision.set(effect.scope.catalogId,effect.revision);effects.push(effect);}
   if(!verifyReceipt(receiptById.get(event.opId),{businessId,orderId,opId:event.opId,kind:'command',fingerprint:storedOrderFingerprint(event,checked.metadata),revision:next.revision},true))throw integrityError();
   keys.push(opKey(businessId,event.opId));
@@ -85,12 +86,12 @@ function sameArchiveValue(value:unknown,wanted:unknown):boolean{
  return value===wanted;
 }
 function archiveEvent(value:unknown):boolean{
- if(!archiveObject(value,['businessId','orderId','opId','expectedRevision','action'],['stock'])||!archiveObject(value.action,['type'],['amount','lineId','quantityMilli','unitPrice','title','dueDate','notes','clientId','clientSnapshot','lines']))return false;
+ if(!archiveObject(value,['businessId','orderId','opId','expectedRevision','action'],['stock'])||!archiveObject(value.action,['type'],['amount','lineId','quantityMilli','unitPrice','title','dueDate','notes','clientId','clientSnapshot','lines','materialPlan','material']))return false;
  const normalized=normalizeOrderAction(value.action as OrderAction);
  return sameArchiveValue(value.action,normalized);
 }
 /** Check every envelope and receipt before copying raw, version-preserving history. */
-export function validateOrderArchive(businessId:string|null,records:readonly unknown[],receipts:readonly unknown[],observe:(order:Order)=>void,lookup?:CatalogEvidence):{effects:ExpectedStockEffect[];hasScope:boolean;orderRevisions:ReadonlyMap<string,number>}{
+export function validateOrderArchive(businessId:string|null,records:readonly unknown[],receipts:readonly unknown[],observe:(order:Order)=>void,lookup?:CatalogEvidence,materialEvidence?:MaterialEvidence):{effects:ExpectedStockEffect[];hasScope:boolean;orderRevisions:ReadonlyMap<string,number>}{
  const effects:ExpectedStockEffect[]=[];let hasScope=false;
  const groups=new Map<string,unknown[]>(),opIds=new Set<string>(),orders=new Map<string,number>();
  for(const row of receipts){
@@ -107,15 +108,15 @@ export function validateOrderArchive(businessId:string|null,records:readonly unk
   const original=normalizedInitial(createOrder(row.initial as OrderInput));
   if(!archiveObject(row.initial,['businessId','id','lines'],['clientId','title','dueDate','notes','createdAt','clientSnapshot'])||!Object.entries(row.initial).every(([key,item])=>sameArchiveValue(item,(original as Record<string,unknown>)[key])))throw integrityError();
   const own=groups.get(orderId)??[];groups.delete(orderId);
-  const validated=envelope(row,businessId,orderId,own,observe,lookup);orders.set(orderId,validated.order.revision);
+  const validated=envelope(row,businessId,orderId,own,observe,lookup,materialEvidence);orders.set(orderId,validated.order.revision);if(validated.order.materialPlan&&!materialEvidence)throw integrityError();
   if(validated.scope!==undefined)hasScope=true;for(const effect of validated.effects)effects.push(effect);
  }
  if(groups.size)throw integrityError();
  return {effects,hasScope,orderRevisions:orders};
 }
 
-export type OrderStockCommit={readonly record:RecordEnvelope;readonly receipt:Receipt;readonly ledgers:readonly StockLedger[]};
-export type OrderStockCoordination={readonly record:RecordEnvelope;readonly order:Order;readonly scope:readonly StockLineBinding[]|undefined;readonly command:OrderCommand;readonly receipt:Receipt;readonly repeated:boolean};
+export type OrderStockCommit={readonly record:RecordEnvelope;readonly receipt:Receipt;readonly ledgers:readonly StockLedgerV2[]};
+export type OrderStockCoordination={readonly record:RecordEnvelope;readonly order:Order;readonly next:Order;readonly scope:readonly StockLineBinding[]|undefined;readonly command:OrderCommand;readonly receipt:Receipt;readonly repeated:boolean};
 export type OrderStockAccess={readonly stores:readonly string[];coordinate(tx:IDBTransaction,read:TxContext['read'],request:OrderStockCoordination,done:(commit:OrderStockCommit|null)=>void):void};
 export function appendOrderEvent(record:RecordEnvelope,event:StoredOrderEvent,receipt:Receipt):OrderStockCommit{
  return {record:{...record,events:[...record.events,event],operationKeys:[...record.operationKeys,opKey(receipt.businessId,receipt.opId)]},receipt:{...receipt,fingerprint:storedOrderFingerprint(event)},ledgers:[]};
@@ -273,10 +274,11 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
     checkAllocation(ctx,opId,repeated,()=>readEnvelope(ctx,orderId,existing=>{
      if(existing===null)throw integrityError();
      const {record,order,scope}=existing,next=applyOrderCommand(order,normalized);
-     const hasStockEffect=['fulfill_line','cancel_line','cancel_all'].includes(action.type)&&scope?.some(line=>line.mode==='tracked');
+     const v2=action.type==='confirm'?action.materialPlan!==undefined:order.materialPlan!==undefined&&['manufacture_line','fulfill_line','cancel_line','cancel_all'].includes(action.type);
+     const hasStockEffect=v2||['fulfill_line','cancel_line','cancel_all'].includes(action.type)&&scope?.some(line=>line.mode==='tracked');
      if(hasStockEffect&&!stockAccess)throw integrityError();
      const withStock=stockAccess&&(action.type==='confirm'||hasStockEffect);
-     const needed={record,order,scope,command:normalized,receipt,repeated};
+     const needed={record,order,next,scope,command:normalized,receipt,repeated};
      function commit(value:OrderStockCommit|null){
       if(!value)throw integrityError();
       ctx.orders.put(value.record);ctx.operations.add(value.receipt);
@@ -284,6 +286,7 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
       finish(next);
      }
      if(repeated){
+      if(v2&&record.events.find(event=>event.opId===opId)?.expectedRevision!==normalized.expectedRevision)throw integrityError();
       if(next!==order)throw integrityError();
       if(withStock)stockAccess!.coordinate(ctx.transaction,ctx.read,needed,value=>{if(value!==null)throw integrityError();finish(order);});
       else finish(order);
@@ -296,7 +299,7 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
      });
     }));
    });
-  },['confirm','fulfill_line','cancel_line','cancel_all'].includes(command?.action?.type)),
+  },['confirm','manufacture_line','fulfill_line','cancel_line','cancel_all'].includes(command?.action?.type)),
   readLocalOrder:orderId=>run<Order|null>(false,(ctx,finish)=>readEnvelope(ctx,id(orderId),value=>finish(value?.order??null))),
   // Same readonly workspace/order/receipt transaction: the seller is independently current, not inferred from order revision.
   readLocalOrderDocumentSnapshot:orderId=>run<OrderDocumentSnapshot>(false,(ctx,finish)=>{

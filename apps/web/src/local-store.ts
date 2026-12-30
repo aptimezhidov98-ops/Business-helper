@@ -31,8 +31,8 @@ const STORE = 'workspace_state';
 const KEY = 'current';
 const DRAFT_KEY = 'setup_draft';
 const journalKey = (revision: number) => 'journal:' + String(revision).padStart(16,'0');
-// Receipt extensions require retiring v6 writers. No rows or stores are rewritten.
-const DB_VERSION = 7;
+// Material confirmations retire v7 writers. No rows or stores are rewritten.
+const DB_VERSION = 8;
 const initialRecord = (): StateRecord => ({ revision: 0, state: initialState() });
 function validateRecord(value: unknown): StateRecord {
   if (typeof value !== 'object' || value === null || !('revision' in value) || !('state' in value) ||
