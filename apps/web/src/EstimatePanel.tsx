@@ -86,23 +86,26 @@ export function EstimatePanel({store,businessId,businessName,demo,parentBusy,isP
  function exportSelection(s:EstimateSnapshot){
   return current()&&ctx.current.businessName===businessName&&selectedRef.current===s.id&&revisionRef.current===s.revision&&!formRef.current&&!!listRef.current&&historyRef.current?.find(v=>v.revision===s.revision)===s;
  }
- async function exportDocument(s:EstimateSnapshot,format:'XLSX'|'PDF'){
+ async function exportDocument(s:EstimateSnapshot,format:'XLSX'|'PDF'|'PRINT'){
   if(!idle()||!exportSelection(s))return;const request=begin();if(request===null)return;let reload=false;
   try{
    if(!store)throw new Error('Локальные данные недоступны.');
-   let encode:(snapshot:EstimateSnapshot,name:string)=>Uint8Array;
+   let encode:((snapshot:EstimateSnapshot,name:string)=>Uint8Array)|null=null,print:((snapshot:EstimateSnapshot,name:string)=>void)|null=null;
    if(format==='XLSX'){const {exportEstimateXlsx}=await import('./directory-xlsx.ts');encode=exportEstimateXlsx;}
-   else{const {exportEstimatePdf,loadEstimatePdfFont}=await import('./estimate-pdf.ts');const font=await loadEstimatePdfFont();encode=(snapshot,name)=>exportEstimatePdf(snapshot,name,font);}
+   else if(format==='PDF'){const {exportEstimatePdf,loadEstimatePdfFont}=await import('./estimate-pdf.ts');const font=await loadEstimatePdfFont();encode=(snapshot,name)=>exportEstimatePdf(snapshot,name,font);}
+   else{const {printEstimateDocument}=await import('./estimate-document.ts');print=printEstimateDocument;}
    if(!running(request))return;
-   if(!exportSelection(s)||isParentBusy()){setNotice('Скачивание отменено: выбранная версия или название бизнеса изменились.');return;}
+   if(!exportSelection(s)||isParentBusy()){setNotice((format==='PRINT'?'Печать отменена':'Скачивание отменено')+': выбранная версия или название бизнеса изменились.');return;}
    // Observe the exact saved version and current seller together, once,
    // after loading the writer. No await between proof and local download.
    const observed=await store.readLocalEstimateDocumentSnapshot(s.id,s.revision);
    if(!running(request))return;
-   if(!exportSelection(s)||isParentBusy()){setNotice('Скачивание отменено: выбранная версия или название бизнеса изменились.');return;}
+   if(!exportSelection(s)||isParentBusy()){setNotice((format==='PRINT'?'Печать отменена':'Скачивание отменено')+': выбранная версия или название бизнеса изменились.');return;}
    if(observed.businessId!==businessId||observed.businessName!==businessName||!sameEstimate(observed.estimate,s)){
-    reload=true;setNotice('Актуальность сметы не подтверждена. Откройте актуальную версию перед скачиванием.');return;
+    reload=true;setNotice('Актуальность сметы не подтверждена. Откройте актуальную версию перед '+(format==='PRINT'?'печатью':'скачиванием')+'.');return;
    }
+   if(print){print(s,observed.businessName);setNotice('Печать запрошена. Если диалог не открылся, скачайте PDF. Физическая печать не подтверждена.');return;}
+   if(!encode)throw new Error('Формат документа недоступен.');
    const bytes=encode(s,observed.businessName),name=s.name.replace(/[\\/:*?"<>|\u0000-\u001f]/g,'_').trim().slice(0,80)||'Смета';
    const url=URL.createObjectURL(new Blob([new Uint8Array(bytes).buffer],{type:format==='PDF'?'application/pdf':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
    try{const link=document.createElement('a');link.href=url;link.download=name+' — версия '+s.revision+'.'+format.toLowerCase();document.body.append(link);try{link.click();}finally{link.remove();}}
@@ -136,7 +139,7 @@ export function EstimatePanel({store,businessId,businessName,demo,parentBusy,isP
    </form></section></>;
  }
  if(selected)return <><div className="heading"><div><h1>{shown?.name??'Смета'}</h1>{shown&&<p className="muted">Версия {shown.revision} · Смета материалов и работ</p>}</div><button className="btn secondary" disabled={locked} onClick={()=>back(selected)}>К списку</button></div>{alerts}
-  {list&&shown&&latest&&<><section className="card"><label>Версия сметы<select disabled={locked} value={String(shown.revision)} onChange={e=>{if(idle()&&selectedRef.current===selected&&historyRef.current?.some(s=>s.revision===Number(e.target.value))){revisionRef.current=Number(e.target.value);setRevision(revisionRef.current);setNotice('');setError('');}}}>{history?.map(s=><option key={s.revision} value={s.revision}>{s.revision}{s.revision===latest.revision?' — последняя':''}</option>)}</select></label><p>{shown.revision===latest.revision?'Сохранённая версия неизменна. Изменения создают новую версию.':'Историческая версия · только просмотр.'}</p><button className="btn" disabled={locked||loading||shown.revision!==latest.revision} onClick={()=>newVersion(shown)}>Новая версия из последней</button><button className="btn secondary" disabled={locked||loading} onClick={()=>void exportDocument(shown,'XLSX')}>Скачать XLSX</button><button className="btn secondary" disabled={locked||loading} onClick={()=>void exportDocument(shown,'PDF')}>Скачать PDF</button></section>
+  {list&&shown&&latest&&<><section className="card"><label>Версия сметы<select disabled={locked} value={String(shown.revision)} onChange={e=>{if(idle()&&selectedRef.current===selected&&historyRef.current?.some(s=>s.revision===Number(e.target.value))){revisionRef.current=Number(e.target.value);setRevision(revisionRef.current);setNotice('');setError('');}}}>{history?.map(s=><option key={s.revision} value={s.revision}>{s.revision}{s.revision===latest.revision?' — последняя':''}</option>)}</select></label><p>{shown.revision===latest.revision?'Сохранённая версия неизменна. Изменения создают новую версию.':'Историческая версия · только просмотр.'}</p><button className="btn" disabled={locked||loading||shown.revision!==latest.revision} onClick={()=>newVersion(shown)}>Новая версия из последней</button><button className="btn secondary" disabled={locked||loading} onClick={()=>void exportDocument(shown,'XLSX')}>Скачать XLSX</button><button className="btn secondary" disabled={locked||loading} onClick={()=>void exportDocument(shown,'PDF')}>Скачать PDF</button><button className="btn secondary" disabled={locked||loading} onClick={()=>void exportDocument(shown,'PRINT')}>Печать</button></section>
   <section className="card"><h2>Итог сметы</h2>{totals(shown)}</section><section className="card"><h2>Материалы и работы</h2>{shown.lines.map(row=><div key={row.id} className="order-line-view"><strong>{row.zone} · {row.label}</strong>{lineResult(row)}<p className="muted">Ставка: {money(row.rate.amount)} за {qty(row.rate.basisQuantityMilli,row.unit)}.</p></div>)}</section></>}
  </>;
  return <><div className="heading"><div><h1>Документы</h1><p className="muted">Сметы материалов и работ</p></div><div className="actions"><button className="btn secondary" disabled={locked||loading} onClick={()=>void refresh()}>Обновить</button><button className="btn" disabled={locked||loading||!list} onClick={newForm}>Новая смета</button></div></div>{alerts}

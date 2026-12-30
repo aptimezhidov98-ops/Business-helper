@@ -1,3 +1,4 @@
+import {printLocalDocument} from './print-document.ts';
 import {orderSummary,type Order} from '../../../packages/domain/src/orders.ts';
 import {formatMoney,lineAmount} from '../../../packages/domain/src/money.ts';
 import {formatQuantity,STATUS_LABEL,UNITS} from './order-view.ts';
@@ -65,20 +66,7 @@ export function orderDocumentObservationCurrent(document:OrderDocument,observed:
 
 /** Print only the selected plain-text document, never the surrounding private order view. */
 export function printOrderDocument(document:OrderDocument):void{
- const frame=window.document.createElement('iframe');
- frame.title='Печатный документ заказа';frame.setAttribute('aria-hidden','true');frame.style.cssText='position:fixed;left:-10000px;top:0;width:1px;height:1px;border:0;';
- window.document.body.append(frame);
- const cleanup=()=>frame.remove();
- try{
-  const target=frame.contentDocument,printer=frame.contentWindow;
-  if(!target||!printer)throw new Error('Печать недоступна в этом браузере.');
-  target.title=document.title;
-  const style=target.createElement('style');style.textContent='body{margin:18mm;color:#111;background:white;font:14px/1.5 system-ui,sans-serif}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}';
-  target.head.append(style);
+ printLocalDocument(document.title,'Печатный документ заказа','body{margin:18mm;color:#111;background:white;font:14px/1.5 system-ui,sans-serif}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}',target=>{
   const text=target.createElement('pre');text.textContent=document.text;target.body.replaceChildren(text);
-  printer.addEventListener('afterprint',cleanup,{once:true});
-  // Some browser print providers do not raise afterprint; the frame is left intact during preview.
-  window.setTimeout(cleanup,120000);
-  printer.focus();printer.print();
- }catch(e){cleanup();throw e;}
+ });
 }

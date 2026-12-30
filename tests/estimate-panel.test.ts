@@ -171,3 +171,35 @@ test('actual estimate PDF exports verified historical version, rejects retired s
   await until(()=>has('Скачивание отменено')&&!button('Скачать PDF')?.props.disabled);assert.equal(downloads.length,1);assert.deepEqual(await real.exportBackup(4),renamed);
  }finally{URL.createObjectURL=oldCreate;URL.revokeObjectURL=oldRevoke;globalThis.fetch=oldFetch;for(const s of slots)s.cleanup?.();Reflect.deleteProperty(globalThis,'window');Reflect.deleteProperty(globalThis,'document');real.close();}
 });
+
+test('actual estimate print requests only verified selected history, rejects stale selection/restore/name, and makes no writes',async()=>{
+ const {fakePrintWindow}=await import('./print-window.ts');
+ const Panel=await loadPanel(),factory=new IDBFactory(),real=await openLocalStore(factory,'estimate-print');
+ await real.updateState(s=>createWorkspace(s,'biz','QA Мастерская','repair'));
+ const line={id:'w',kind:'labor',zone:'Кухня',label:'<b>Укладка</b>',unit:'hour',quantityMilli:1000,rate:{amount:1201,basisQuantityMilli:1000}} as const;
+ const initial={businessId:'biz',id:'estimate',revision:0,name:'QA Старая смета',lines:[line]},first=await real.saveLocalEstimate(initial,null,'e0');await real.saveLocalEstimate({...initial,revision:1,name:'QA Последняя',lines:[{...line,rate:{...line.rate,amount:null}}]},first,'e1');
+ const other=await openLocalStore(new IDBFactory(),'print-other');await other.updateState(s=>createWorkspace(s,'biz','QA Мастерская','repair'));
+ const alternate=await other.saveLocalEstimate({...initial,name:'QA Подмена'},null,'e0');await other.saveLocalEstimate({...initial,revision:1,name:'QA Последняя',lines:[{...line,rate:{...line.rate,amount:null}}]},alternate,'e1');const replacement=await other.exportBackup(4);other.close();
+ const baseline=await real.exportBackup(4);let reads=0,release:()=>void=()=>{},gate=Promise.resolve(),hold=false,businessName='QA Мастерская';
+ const proxy:LocalStore={...real,readLocalEstimateDocumentSnapshot:async(id,revision)=>{reads++;if(hold)await gate;return real.readLocalEstimateDocumentSnapshot(id,revision);}};
+ component=()=>Panel({store:proxy,businessId:'biz',businessName,demo:false,parentBusy:false,isParentBusy:()=>false,onInteractionState(){}});
+ const host=fakePrintWindow();Object.assign(globalThis,{window:host.window});slots=[];
+ try{
+  await until(()=>has('QA Последняя')&&!!button('Открыть'));click('Открыть');await until(()=>!!button('Скачать PDF')&&!button('Скачать PDF')!.props.disabled);
+  assert.ok(button('Печать'),'Separate print action must exist; not the PDF download.');
+  change('Версия сметы','0','select');const stale=button('Печать')!;
+  change('Версия сметы','1','select');(stale.props.onClick as ()=>void)();await tick();assert.equal(reads,0);assert.equal(host.frames.length,0);
+  change('Версия сметы','0','select');hold=true;gate=new Promise<void>(ok=>{release=ok;});const trigger=button('Печать')!.props.onClick as ()=>void;
+  trigger();trigger();await until(()=>reads===1);assert.equal(host.frames.length,0);release();
+  await until(()=>has('Печать запрошена')&&host.frames.length===1);assert.equal(reads,1);assert.equal(host.frames[0].printCalls,1);
+  const print=host.text(host.frames[0].target.body);assert.match(print,/QA Старая смета/);assert.match(print,/Версия 0/);assert.match(print,/12,01 ₽/);assert.match(print,/<b>Укладка<\/b>/);assert.doesNotMatch(print,/QA Последняя/);
+  assert.deepEqual(await real.exportBackup(4),baseline);
+  gate=new Promise<void>(ok=>{release=ok;});click('Печать');await until(()=>reads===2);await real.restoreBackup(replacement,await real.previewBackup(replacement));const restored=await real.exportBackup(4);release();
+  await until(()=>has('Актуальность сметы не подтверждена')&&has('QA Подмена'));assert.equal(host.frames.length,1);assert.deepEqual(await real.exportBackup(4),restored);
+  gate=new Promise<void>(ok=>{release=ok;});click('Печать');await until(()=>reads===3);await real.updateState(s=>({...s,workspace:{...s.workspace!,name:'QA Изменённое имя'}}));businessName='QA Изменённое имя';render();const renamed=await real.exportBackup(4);release();
+  await until(()=>has('Печать отменена')&&!button('Печать')?.props.disabled);assert.equal(host.frames.length,1);assert.deepEqual(await real.exportBackup(4),renamed);
+  hold=false;click('Печать');await until(()=>host.frames.length===2&&has('Печать запрошена'));assert.match(host.text(host.frames[1].target.body),/QA Подмена/);assert.match(host.text(host.frames[1].target.body),/QA Изменённое имя/);
+  assert.deepEqual(await real.exportBackup(4),renamed);
+  host.failPrint();click('Печать');await until(()=>has('Печать недоступна')&&host.frames.length===3);assert.equal(host.frames[2].printCalls,0);assert.equal(host.frames[2].removed,1);assert.equal(has('Печать запрошена'),false);assert.deepEqual(await real.exportBackup(4),renamed);
+ }finally{for(const s of slots)s.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
