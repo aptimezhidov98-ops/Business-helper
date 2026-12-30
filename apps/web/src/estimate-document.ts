@@ -4,21 +4,20 @@ import type {KnownCost} from '../../../packages/domain/src/costing.ts';
 import {formatQuantity} from './order-view.ts';
 import {ESTIMATE_UNITS} from './estimate-view.ts';
 import {printLocalDocument} from './print-document.ts';
+import type {PdfPart,PdfGroup} from './document-pdf.ts';
 
 const cost=(n:number|null)=>n===null?'Неизвестно':formatMoney(n);
 const known=(value:KnownCost)=>cost(value.amount)+(value.amount===null?' — Известный подытог: '+formatMoney(value.knownSubtotal)+'; неизвестных ставок: '+value.unknownCount:'');
 const totals=(value:EstimateTotals)=>['По расходу: '+known(value.consumption),'К закупке / работы: '+known(value.purchase)];
 const percent=(value:number)=>{const whole=BigInt(value);return (whole/100n).toString()+','+(whole%100n).toString().padStart(2,'0');};
-export type TextPart={text:string;size?:number;accent?:boolean};
-const plain=(text:string):TextPart=>({text});
+const plain=(text:string):PdfPart=>({text});
 
-export type EstimateDocumentGroup={kind:'section';title:string}|{kind:'block';parts:readonly TextPart[];gap?:number};
 /** The PDF export and browser print use one saved-document content model.
  * Arithmetic and revision data come only from the validated snapshot. */
-export function buildEstimateDocument(s:EstimateSnapshot,businessName:string):{title:string;groups:EstimateDocumentGroup[]}{
+export function buildEstimateDocument(s:EstimateSnapshot,businessName:string):{title:string;groups:PdfGroup[]}{
  if(s.formatVersion!==2||s.kind!=='estimate'||!businessName.trim()||s.lines.length<1||s.lines.length>1000)throw new Error('Смета недоступна для документа.');
- const groups:EstimateDocumentGroup[]=[];
- const block=(parts:readonly TextPart[],gap?:number)=>{groups.push({kind:'block',parts,gap});};
+ const groups:PdfGroup[]=[];
+ const block=(parts:readonly PdfPart[],gap?:number)=>{groups.push({kind:'block',parts,gap});};
  const section=(title:string)=>{groups.push({kind:'section',title});};
  block([{text:'Смета материалов и работ',size:19,accent:true},{text:s.name,size:14},plain('Исполнитель: '+businessName),plain('Версия '+s.revision+' · Идентификатор: '+s.id),plain('Ориентировочная смета, не официальная проектно-сметная документация. Закупка округляется отдельно по каждой строке.')],4);
  section('Итоги сметы');
@@ -26,7 +25,7 @@ export function buildEstimateDocument(s:EstimateSnapshot,businessName:string):{t
  section('Материалы и работы по позициям');
  for(const [index,row] of s.lines.entries()){
   const unit=ESTIMATE_UNITS[row.unit],qty=(n:number)=>formatQuantity(n)+' '+unit;
-  const parts:TextPart[]=[{text:(index+1)+'. '+row.zone+' · '+row.label+' · '+(row.kind==='material'?'Материал':'Работа'),accent:true},plain('Количество по норме: '+qty(row.quantityMilli))];
+  const parts:PdfPart[]=[{text:(index+1)+'. '+row.zone+' · '+row.label+' · '+(row.kind==='material'?'Материал':'Работа'),accent:true},plain('Количество по норме: '+qty(row.quantityMilli))];
   if(row.kind==='material'){
    parts.push(plain('Запас: '+percent(row.reserveBasisPoints)+' % · С запасом: '+row.requiredQuantity.replace('.',',')+' '+unit));
    parts.push(plain('К закупке: '+qty(row.purchaseQuantityMilli)+(row.packageQuantityMilli===null?'':' · Упаковка: '+qty(row.packageQuantityMilli)+' · '+row.packages+' упак.')));

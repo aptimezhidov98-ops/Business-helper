@@ -54,8 +54,12 @@ export function buildOrderDocument(order:Order,context:OrderDocumentContext,kind
 }
 
 export function orderDocumentCurrent(document:OrderDocument,order:Order,context:OrderDocumentContext):boolean{
- return !context.demo&&document.businessId===context.businessId&&order.businessId===context.businessId&&document.businessName===singleLine(context.businessName)
-  &&document.orderId===order.id&&document.revision===order.revision;
+ if(context.demo||document.businessId!==context.businessId||order.businessId!==context.businessId||document.businessName!==singleLine(context.businessName)
+  ||document.orderId!==order.id||document.revision!==order.revision)return false;
+ // Restore may replace valid history with the same ID and numeric revision.
+ // Prove the exact customer-facing document, not only its version label.
+ try{const actual=buildOrderDocument(order,context,document.kind);return actual.title===document.title&&actual.text===document.text&&actual.payable===document.payable;}
+ catch{return false;}
 }
 
 /** A fresh readonly transaction proves both the seller and the order, plus the active UI context. */

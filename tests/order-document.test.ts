@@ -110,3 +110,10 @@ test('two actual IDB connections: a renamed workspace invalidates a document eve
   assert.deepEqual(await a.readLocalOrder(order.id),order);
  }finally{a.close();b.close();}
 });
+
+test('same id and revision from a different restored history cannot prove the previously viewed customer document',()=>{
+ const first=base(),replacement=createOrder({businessId:first.businessId,id:first.id,title:'Иное содержимое',lines:[{id:'one',label:'Другая позиция',unit:'piece',quantityMilli:1000,unitPrice:10,unitCost:null}]});
+ assert.equal(first.revision,replacement.revision);
+ const doc=buildOrderDocument(first,business,'invoice');
+ assert.equal(orderDocumentCurrent(doc,replacement,business),false);
+});
