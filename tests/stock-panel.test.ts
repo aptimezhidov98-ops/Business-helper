@@ -18,7 +18,7 @@ import {snapshotCatalogItem} from '../packages/domain/src/catalog.ts';
 // Actual TSX handlers with the real fake-IDB store and a tiny React hook host;
 // this is not a native browser/layout claim.
 const panelURL=new URL('../apps/web/src/StockPanel.tsx',import.meta.url);
-const urls=[panelURL,new URL('../apps/web/src/PlanningSaveControl.tsx',import.meta.url),new URL('../apps/web/src/StockOpeningImportPanel.tsx',import.meta.url)],codes=new Map(await Promise.all(urls.map(async url=>[url.href,(await transformWithOxc(await readFile(url,'utf8'),fileURLToPath(url),{jsx:{runtime:'automatic'}})).code] as const)));
+const urls=[panelURL,new URL('../apps/web/src/SupplierPanel.tsx',import.meta.url),new URL('../apps/web/src/PlanningSaveControl.tsx',import.meta.url),new URL('../apps/web/src/StockOpeningImportPanel.tsx',import.meta.url)],codes=new Map(await Promise.all(urls.map(async url=>[url.href,(await transformWithOxc(await readFile(url,'utf8'),fileURLToPath(url),{jsx:{runtime:'automatic'}})).code] as const)));
 let Panel:typeof import('../apps/web/src/StockPanel.tsx').StockPanel;
 async function loadPanel(){
  const modules=registerHooks({resolve(specifier,context,next){if(codes.has(context.parentURL??'')&&specifier==='react')return {url:import.meta.url,shortCircuit:true};return next(specifier,context);},load(url,context,next){const code=codes.get(url);return code!==undefined?{format:'module',source:code,shortCircuit:true}:next(url,context);}});
@@ -865,4 +865,43 @@ test('stock minimum actual setting handler warns only on available quantity afte
   click(button('Настроить минимум'));render();change(find('input',p=>p.inputMode==='decimal'),'2');render();submit(find('form'));await until(()=>has('Минимальный запас: 2 шт.')&&!has('Ниже минимального запаса'));
   click(button('Настроить минимум'));render();change(find('input',p=>p.inputMode==='decimal'),'0');render();submit(find('form'));await until(()=>has('Минимальный запас не настроен')&&!has('Ниже минимального запаса'));
  }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
+
+
+test('stock opens dedicated supplier panel and actual supplier UI creates, archives, handles stale edit and exact lost save',async()=>{
+ await loadPanel();const {SupplierPanel}=await import('../apps/web/src/SupplierPanel.tsx'),factory=new IDBFactory(),real=await openLocalStore(factory,'supplier-panel'),peer=await openLocalStore(factory,'supplier-panel');await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));
+ let calls=0,lost=false,closed=false;store={...real,createLocalSupplier:async(...args)=>{calls++;const result=await real.createLocalSupplier(...args);if(lost)throw Error('QA lost acknowledgment');return result;}};parentBusy=false;slots=[];
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});
+ const base={store,businessId:'biz',parentBusy:false,isParentBusy:()=>parentBusy,onInteractionState:(dirty:boolean,busy:boolean)=>{interaction={dirty,busy};}};
+ component=()=>Panel({...base,businessName:'QA',demo:false});
+ try{
+  await until(()=>has('Нет товаров для склада'));click(button('Поставщики'));render();assert.ok(visible.some(v=>v.type===SupplierPanel));
+  for(const item of slots)item.cleanup?.();slots=[];component=()=>SupplierPanel({...base,onClose(){closed=true;}});
+  await until(()=>has('Нет поставщиков'));click(button('Добавить поставщика'));render();change(find('input',p=>p.maxLength===200),'QA Поставщик');render();change(find('textarea',p=>p.maxLength===1000),'qa-contact');render();change(find('textarea',p=>p.maxLength===4000),'qa-note');render();
+  const form=find('form');parentBusy=true;submit(form);assert.equal(calls,0);parentBusy=false;lost=true;submit(form);submit(form);assert.equal(calls,1);await until(()=>has('Проверьте сохранение'));assert.equal(interaction.busy,true);
+  click(button('Сверить с базой'));await until(()=>has('Операция уже была сохранена')&&has('QA Поставщик'));assert.equal(calls,1);const original=(await real.readLocalSupplierDirectory()).entries[0];assert.equal(original.contact,'qa-contact');assert.equal(original.note,'qa-note');
+  click(button('Изменить'));render();change(find('input',p=>p.maxLength===200),'Stale');render();const {revision,...input}=original;await peer.updateLocalSupplier({...input,name:'QA Peer'},revision,'peer-edit',0);submit(find('form'));await until(()=>has('Версия поставщика изменилась')&&has('QA Peer'));assert.equal((await real.readLocalSupplierDirectory()).entries[0].name,'QA Peer');assert.equal(find('input',p=>p.maxLength===200).props.value,'Stale');assert.equal(button('Сохранить поставщика').props.disabled,true);
+  click(button('Загрузить актуальные данные'));render();assert.equal(find('input',p=>p.maxLength===200).props.value,'QA Peer');const checkbox=find('input',p=>p.type==='checkbox');(checkbox.props.onChange as (e:{target:{checked:boolean}})=>void)({target:{checked:true}});render();submit(find('form'));await until(()=>has('Поставщик сохранён')&&has('В архиве')&&has('QA Peer'));
+  const archived=(await real.readLocalSupplierDirectory()).entries[0];assert.equal(archived.id,original.id);assert.equal(archived.revision,2);assert.equal(archived.archived,true);change(find('select'),'active');render();assert.equal(has('QA Peer'),false);change(find('select'),'archive');render();assert.equal(has('QA Peer'),true);click(button('К складу'));assert.equal(closed,true);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();peer.close();}
+});
+
+
+test('supplier definite absent confirmation retains typed draft and permits one new exact save, stale retry cannot discard it',async()=>{
+ await loadPanel();const {SupplierPanel}=await import('../apps/web/src/SupplierPanel.tsx'),real=await openLocalStore(new IDBFactory(),'supplier-absent');await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));let calls=0,fail=true;const opIds:string[]=[];
+ store={...real,createLocalSupplier:async(input,opId,generation)=>{calls++;opIds.push(opId);if(fail)throw Error('QA failure before any write');return real.createLocalSupplier(input,opId,generation);}};parentBusy=false;slots=[];
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});component=()=>SupplierPanel({store,businessId:'biz',parentBusy:false,isParentBusy:()=>parentBusy,onClose(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ try{await until(()=>has('Нет поставщиков'));click(button('Добавить поставщика'));render();change(find('input',p=>p.maxLength===200),'QA Черновик');render();change(find('textarea',p=>p.maxLength===1000),'Contact draft');render();change(find('textarea',p=>p.maxLength===4000),'Note draft');render();submit(find('form'));await until(()=>has('Проверьте сохранение'));const stale=button('Повторить ту же операцию');click(button('Сверить с базой'));await until(()=>has('Операция не записана')&&button('Сохранить поставщика').props.disabled===false);
+  assert.equal(find('input',p=>p.maxLength===200).props.value,'QA Черновик');assert.equal(find('textarea',p=>p.maxLength===1000).props.value,'Contact draft');assert.equal(find('textarea',p=>p.maxLength===4000).props.value,'Note draft');assert.equal(interaction.dirty,true);assert.equal((await real.readLocalSupplierDirectory()).entries.length,0);click(stale);assert.equal(calls,1);
+  fail=false;submit(find('form'));await until(()=>has('Поставщик сохранён')&&has('QA Черновик'));assert.equal(calls,2);assert.notEqual(opIds[0],opIds[1]);assert.equal((await real.readLocalSupplierDirectory()).entries.length,1);assert.equal((await real.exportBackup(3)).directoryOperations.length,1);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});
+
+
+test('supplier explicit use-my-fields rebases only after comparison and another save; restored generation retires edit without losing typed draft',async()=>{
+ await loadPanel();const {SupplierPanel}=await import('../apps/web/src/SupplierPanel.tsx'),factory=new IDBFactory(),real=await openLocalStore(factory,'supplier-rebase'),peer=await openLocalStore(factory,'supplier-rebase');await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));const initial={businessId:'biz',id:'supplier',name:'Original',contact:null,note:null,archived:false};await real.createLocalSupplier(initial,'initial',0);const legacy=await real.exportBackup(3);store=real;parentBusy=false;slots=[];
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});component=()=>SupplierPanel({store,businessId:'biz',parentBusy:false,isParentBusy:()=>parentBusy,onClose(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ try{await until(()=>has('Original'));click(button('Изменить'));render();change(find('input',p=>p.maxLength===200),'Mine');render();await peer.updateLocalSupplier({...initial,name:'Peer'},0,'peer',0);submit(find('form'));await until(()=>has('Peer')&&has('Версия поставщика изменилась'));const useMine=button('Использовать мои поля для новой версии');assert.equal(button('Сохранить поставщика').props.disabled,true);click(useMine);render();assert.equal(find('input',p=>p.maxLength===200).props.value,'Mine');assert.equal((await real.readLocalSupplierDirectory()).entries[0].name,'Peer');submit(find('form'));await until(()=>has('Поставщик сохранён')&&has('Mine'));assert.equal((await real.readLocalSupplierDirectory()).entries[0].revision,2);
+  click(button('Изменить'));render();change(find('input',p=>p.maxLength===200),'Uncommitted restore draft');render();await real.restoreBackup(legacy,await real.previewBackup(legacy));submit(find('form'));await until(()=>has('Версия поставщика изменилась')&&has('данные восстановлены'));assert.equal(find('input',p=>p.maxLength===200).props.value,'Uncommitted restore draft');assert.equal(button('Сохранить поставщика').props.disabled,true);assert.equal(visible.some(n=>n.type==='button'&&text(n.props.children).includes('Использовать мои поля')),false);assert.equal((await real.readLocalSupplierDirectory()).entries[0].name,'Original');
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();peer.close();}
 });

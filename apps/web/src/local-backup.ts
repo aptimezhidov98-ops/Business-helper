@@ -40,7 +40,7 @@ export type FullBackupV3=Omit<FullBackupV2,'formatVersion'>&{readonly formatVers
 export type FullBackupV4=Omit<FullBackupV3,'formatVersion'|'stockLedgers'>&{readonly formatVersion:4;readonly stockLedgers:readonly StockLedgerV2[];readonly costingVersions:readonly CalculationVersion[]};
 export type FullBackup=FullBackupV2|FullBackupV3|FullBackupV4;
 export type LocalBackup=SettingsBackup|FullBackup;
-export type BackupCounts={readonly orders:number;readonly clients:number;readonly catalog:number;readonly orderOperations:number;readonly directoryOperations:number;readonly stockLedgers:number;readonly stockEvents:number;readonly costingCalculations:number;readonly costingVersions:number;readonly savedDocuments:number;readonly cashMovements:number};
+export type BackupCounts={readonly orders:number;readonly clients:number;readonly catalog:number;readonly suppliers:number;readonly orderOperations:number;readonly directoryOperations:number;readonly stockLedgers:number;readonly stockEvents:number;readonly costingCalculations:number;readonly costingVersions:number;readonly savedDocuments:number;readonly cashMovements:number};
 export type BackupPreview={readonly value:LocalBackup;readonly revision:number;readonly counts:BackupCounts|null;readonly currentCounts:BackupCounts|null;
  readonly currentToken:string|null;readonly sourceToken:string};
 export const FULL_BACKUP_MAX_BYTES=16*1024*1024;
@@ -64,6 +64,7 @@ export type DirectoryReplacementProjection={readonly records:readonly unknown[];
  * transaction. No additional store, generation or persistent format. */
 export type DirectoryReplacementBackupAccess={
  readonly stores:readonly string[];
+ validate(tx:IDBTransaction,read:TransactionRead,expectedGeneration:number,projection:DirectoryReplacementProjection,done:()=>void):void;
  prepare(tx:IDBTransaction,read:TransactionRead,expectedGeneration:number,planToken:string,projection:DirectoryReplacementProjection,done:(pin:DirectoryReplacementPin)=>void):void;
  verify(tx:IDBTransaction,read:TransactionRead,expectedGeneration:number,pin:DirectoryReplacementPin,projection:DirectoryReplacementProjection,done:(matched:boolean)=>void):void;
 };
@@ -242,9 +243,9 @@ function validateReplacementProjection(value:FullBackup,projection:DirectoryRepl
  compatibleSnapshot({...withStock(value),directoryRecords:ordered(records),directoryOperations:ordered(operations.map(row=>[key(row,true),row] as const))});
 }
 function counts(value:FullBackup):BackupCounts{
- const clients=value.directoryRecords.filter(row=>obj(row)&&row.kind==='client').length;
+ const clients=value.directoryRecords.filter(row=>obj(row)&&row.kind==='client').length,catalog=value.directoryRecords.filter(row=>obj(row)&&row.kind==='catalog').length,suppliers=value.directoryRecords.filter(row=>obj(row)&&row.kind==='supplier').length;
  const stock=value.formatVersion===2?[]:value.stockLedgers,versions=costingVersions(value);
- return {orders:value.orders.length,clients,catalog:value.directoryRecords.length-clients,orderOperations:value.orderOperations.length,directoryOperations:value.directoryOperations.length,stockLedgers:stock.length,stockEvents:stock.reduce((n,ledger)=>n+ledger.events.length,0),costingCalculations:new Set(versions.map(row=>row.snapshot.id)).size,costingVersions:versions.length,savedDocuments:value.savedDocuments?.length??0,cashMovements:value.cashMovements?.length??0};
+ return {orders:value.orders.length,clients,catalog,suppliers,orderOperations:value.orderOperations.length,directoryOperations:value.directoryOperations.length,stockLedgers:stock.length,stockEvents:stock.reduce((n,ledger)=>n+ledger.events.length,0),costingCalculations:new Set(versions.map(row=>row.snapshot.id)).size,costingVersions:versions.length,savedDocuments:value.savedDocuments?.length??0,cashMovements:value.cashMovements?.length??0};
 }
 function sameBusiness(current:WorkspaceState,incoming:WorkspaceState):void{
  if(current.workspace&&current.workspace.id!==incoming.workspace?.id)throw new Error('Это копия другого бизнеса. Текущие данные сохранены.');
@@ -386,6 +387,7 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
  }
  const replacementAccess:DirectoryReplacementBackupAccess={
   stores:STORES,
+  validate:(tx,read,expectedGeneration,projection,done)=>readSnapshot(tx,read,current=>{currentGeneration(current.generation,expectedGeneration);validateReplacementProjection(current.value,projection);done();}),
   prepare:(tx,read,expectedGeneration,planToken,projection,done)=>readSnapshot(tx,read,current=>{
    currentGeneration(current.generation,expectedGeneration);
    if(current.reserve!==undefined)full(current.reserve); // same recovery-slot integrity rule as restore

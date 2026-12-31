@@ -1,3 +1,4 @@
+import {createSupplier,type Supplier,type SupplierInput,type SupplierEditInput} from '../../../packages/domain/src/suppliers.ts';
 import type {TransactionGuard,DirectoryReplacementPin,DirectoryReplacementBackupAccess} from './local-backup.ts';
 import type {CostingRef} from './costing-store.ts';
 import { createClient,type Client,type ClientRecordInput,type ClientEditInput } from '../../../packages/domain/src/clients.ts';
@@ -11,11 +12,12 @@ const [RECORDS,OPERATIONS]=DIRECTORY_STORES;
 const WORKSPACE='workspace_state';
 const SCOPE='scope',ENTITY='entity',OP_KEYS='operation_keys';
 export type DirectoryKind='client'|'catalog';
-type Kind=DirectoryKind;
-type EntryByKind={client:Client;catalog:CatalogItem};
-type InputByKind={client:ClientRecordInput;catalog:CatalogRecordInput};
+type Kind=DirectoryKind|'supplier';
+type EntryByKind={client:Client;catalog:CatalogItem;supplier:Supplier};
+type InputByKind={client:ClientRecordInput;catalog:CatalogRecordInput;supplier:SupplierInput};
 type Entry=EntryByKind[Kind];
-export type DirectoryImportSnapshot={readonly businessId:string;readonly kind:Kind;readonly generation:number;readonly entries:readonly Entry[]};
+export type DirectoryImportSnapshot={readonly businessId:string;readonly kind:DirectoryKind;readonly generation:number;readonly entries:readonly EntryByKind[DirectoryKind][]};
+export type SupplierDirectorySnapshot={readonly businessId:string;readonly generation:number;readonly entries:readonly Supplier[]};
 export type DirectoryAppendCommand=
  | {readonly kind:'client';readonly input:ClientEditInput;readonly expectedRevision:number|null;readonly opId:string;readonly replace?:true}
  | {readonly kind:'catalog';readonly input:CatalogEditInput;readonly expectedRevision:number|null;readonly opId:string;readonly replace?:true};
@@ -30,9 +32,13 @@ export class DirectoryRevisionConflictError extends Error{
   super('Версия записи изменилась. Проверьте текущие данные.');this.name='DirectoryRevisionConflictError';this.current=current;
  }
 }
+export class SupplierRevisionConflictError extends Error{
+ constructor(){super('Версия поставщика изменилась. Откройте актуальную карточку.');this.name='SupplierRevisionConflictError';}
+}
 type Envelope={businessId:string;kind:Kind;entityId:string;operationKeys:readonly string[];record:Entry};
 type Receipt={businessId:string;kind:Kind;entityId:string;opId:string;revision:number;fingerprint:string};
 const CLIENT_FIELDS=['businessId','id','name','phone','contact','note'];
+const SUPPLIER_FIELDS=['businessId','id','name','contact','note','archived'];
 const CATALOG_FIELDS=['businessId','id','name','kind','unit','active','unitCost','priceRule'];
 function obj(value:unknown):value is Record<string,unknown>{return typeof value==='object'&&value!==null&&!Array.isArray(value);}
 function exact(value:unknown,keys:readonly string[]):value is Record<string,unknown>{return obj(value)&&Object.keys(value).length===keys.length&&keys.every(k=>Object.hasOwn(value,k));}
@@ -50,7 +56,7 @@ function sameShape(value:unknown,canonical:unknown):boolean{
  return exact(value,Object.keys(canonical))&&Object.entries(canonical).every(([key,wanted])=>sameShape(value[key],wanted));
 }
 function normalized<K extends Kind>(kind:K,input:unknown,revision:number):EntryByKind[K]{
- const entry=kind==='client'?createClient(input as ClientRecordInput):createCatalogItem(input as CatalogRecordInput);
+ const entry=kind==='client'?createClient(input as ClientRecordInput):kind==='catalog'?createCatalogItem(input as CatalogRecordInput):createSupplier(input as SupplierInput);
  return {...entry,revision} as EntryByKind[K];
 }
 function canonical<K extends Kind>(kind:K,value:unknown):EntryByKind[K]{
@@ -73,7 +79,9 @@ function prepaymentTag(value:unknown):PrepaymentRule{
  return normalizePrepaymentRule(value[1]);
 }
 function fingerprint(kind:Kind,entry:Entry,ref:CostingRef|null=null):string{
- const root=[kind,entry.businessId,entry.id,entry.revision,entry.name],prepayment=entry.prepaymentRule?[['prepayment_v1',entry.prepaymentRule]]:[];
+ const root=[kind,entry.businessId,entry.id,entry.revision,entry.name];
+ if(kind==='supplier'&&'archived'in entry)return JSON.stringify([...root,entry.contact,entry.note,entry.archived]);
+ const prepayment='prepaymentRule'in entry&&entry.prepaymentRule?[['prepayment_v1',entry.prepaymentRule]]:[];
  if(kind==='client'&&'phone'in entry)return JSON.stringify([...root,entry.phone,entry.contact,entry.note,...prepayment]);
  if(kind==='catalog'&&'priceRule'in entry)return JSON.stringify([...root,entry.kind,entry.unit,entry.active,entry.unitCost,entry.unitPrice,priceTuple(entry.priceRule),...(ref?[['costing_apply_v1',ref.costingId,ref.costingRevision]]:[]),...prepayment]);
  throw integrity();
@@ -86,6 +94,9 @@ function decodeFingerprint(kind:Kind,value:string):{entry:Entry;ref:CostingRef|n
   let entry:Entry,ref:CostingRef|null=null;
   if(kind==='client'&&(row.length===8||row.length===9)){
    entry=canonical(kind,{businessId,id:entityId,revision,name,phone:row[5],contact:row[6],note:row[7],...(row.length===9?{prepaymentRule:prepaymentTag(row[8])}:{})});
+  }else if(kind==='supplier'&&row.length===8){
+   entry=canonical(kind,{businessId,id:entityId,revision,name,contact:row[5],note:row[6],archived:row[7]});
+   if(revision===0&&row[7]!==false)throw integrity();
   }else if(kind==='catalog'&&row.length>=11&&row.length<=13){
    let i=11;const tag:unknown=row[i];
    if(Array.isArray(tag)&&tag[0]==='costing_apply_v1'){
@@ -128,16 +139,16 @@ function validateEnvelope<K extends Kind>(kind:K,businessId:string,entityId:stri
  return {envelope:{businessId,kind,entityId,operationKeys,record:entry},entry};
 }
 function wantedEntry<K extends Kind>(kind:K,input:InputByKind[K],expected:number|null):EntryByKind[K]{
- const fields=kind==='client'?CLIENT_FIELDS:CATALOG_FIELDS;
+ const fields=kind==='client'?CLIENT_FIELDS:kind==='catalog'?CATALOG_FIELDS:SUPPLIER_FIELDS;
  const raw:unknown=input;
- if(!obj(raw)||Object.keys(raw).some(k=>k!=='prepaymentRule'&&!fields.includes(k)))throw new Error('Некорректные данные справочника.');
+ if(!obj(raw)||Object.keys(raw).some(k=>!(kind!=='supplier'&&k==='prepaymentRule')&&!fields.includes(k)))throw new Error('Некорректные данные справочника.');
  if(expected!==null&&fields.some(k=>!Object.hasOwn(raw,k)||raw[k]===undefined))throw new Error('Укажите все поля редактируемой записи.');
  if(kind==='catalog'){
   const rule=raw.priceRule;
   if(!obj(rule)||!(rule.kind==='manual'?exact(rule,['kind','unitPrice']):rule.kind==='markup'?exact(rule,['kind','basisPoints']):rule.kind==='fixed_profit'?exact(rule,['kind','profit']):false))throw new Error('Некорректный способ расчёта цены.');
  }
  const revision=expected===null?0:positiveInteger(nonNegativeInteger(expected,'Версия')+1,'Версия');
- return normalized(kind,input,revision);
+ const entry=normalized(kind,input,revision);if(expected===null&&'archived'in entry&&entry.archived)throw Error('Новый поставщик должен быть активным.');return entry;
 }
 
 /** Full archives use the existing record/receipt validation, including historical source versions. */
@@ -145,13 +156,13 @@ export function validateDirectoryArchive(businessId:string|null,records:readonly
  const history=new Map<string,Entry>(),groups=new Map<string,unknown[]>(),opIds=new Set<string>(),entities=new Set<string>();
  const entityKey=(kind:Kind,entityId:string)=>JSON.stringify([kind,entityId]);
  for(const row of receipts){
-  if(!obj(row)||row.businessId!==businessId||businessId===null||(row.kind!=='client'&&row.kind!=='catalog'))throw integrity();
+  if(!obj(row)||row.businessId!==businessId||businessId===null||(row.kind!=='client'&&row.kind!=='catalog'&&row.kind!=='supplier'))throw integrity();
   const entityId=id(row.entityId),opId=id(row.opId),key=entityKey(row.kind,entityId);
   if(opIds.has(opId))throw integrity();opIds.add(opId);
   const group=groups.get(key)??[];group.push(row);groups.set(key,group);
  }
  for(const row of records){
-  if(!obj(row)||row.businessId!==businessId||businessId===null||(row.kind!=='client'&&row.kind!=='catalog'))throw integrity();
+  if(!obj(row)||row.businessId!==businessId||businessId===null||(row.kind!=='client'&&row.kind!=='catalog'&&row.kind!=='supplier'))throw integrity();
   const entityId=id(row.entityId),key=entityKey(row.kind,entityId);
   if(entities.has(key))throw integrity();entities.add(key);
   const own=groups.get(key)??[];groups.delete(key);
@@ -190,7 +201,7 @@ export function applicationProjection(records:readonly unknown[],next:CatalogIte
 }
 
 export interface LocalDirectoryStore{
- readDirectorySnapshot(kind:Kind):Promise<DirectoryImportSnapshot>;
+ readDirectorySnapshot(kind:DirectoryKind):Promise<DirectoryImportSnapshot>;
  prepareDirectoryReplacementBackup(plan:DirectoryAppendPlan):Promise<DirectoryReplacementPin>;
  appendDirectoryImport(plan:DirectoryAppendPlan):Promise<DirectoryAppendResult>;
  createLocalClient(input:ClientRecordInput,opId:string):Promise<Client>;
@@ -201,6 +212,10 @@ export interface LocalDirectoryStore{
  updateLocalCatalogItem(input:CatalogEditInput,expectedRevision:number,opId:string):Promise<CatalogItem>;
  readLocalCatalogItem(id:string):Promise<CatalogItem|null>;
  listLocalCatalogItems():Promise<CatalogItem[]>;
+ readLocalSupplierDirectory():Promise<SupplierDirectorySnapshot>;
+ createLocalSupplier(input:SupplierInput,opId:string,generation:number):Promise<Supplier>;
+ updateLocalSupplier(input:SupplierEditInput,expectedRevision:number,opId:string,generation:number):Promise<Supplier>;
+ reviewLocalSupplierOperation(input:SupplierInput,expectedRevision:number|null,opId:string,generation:number):Promise<'committed'|'absent'|'conflict'>;
 }
 export function createDirectoryStores(db:IDBDatabase){
  if(!db.objectStoreNames.contains(RECORDS)){
@@ -263,8 +278,9 @@ export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=
    assertStockCatalogChange(raw,previous&&'priceRule'in previous?previous:null,next);done();
   });
  }
- function mutate<K extends Kind>(kind:K,input:InputByKind[K],opId:string,mode:'create'|'edit',revision?:number):Promise<EntryByKind[K]>{
+ function mutate<K extends Kind>(kind:K,input:InputByKind[K],opId:string,mode:'create'|'edit',revision?:number,supplierGeneration?:number):Promise<EntryByKind[K]>{
   return run<EntryByKind[K]>(true,(ctx,finish)=>{
+   if(kind==='supplier'&&(!replacementBackup||!Number.isSafeInteger(supplierGeneration)||supplierGeneration!==getGeneration()))throw new SupplierRevisionConflictError();
    const expected=mode==='create'?null:nonNegativeInteger(revision as number,'Версия');
    const next=wantedEntry(kind,input,expected),checkedOp=id(opId);
    if(next.businessId!==ctx.businessId)throw new Error('Запись относится к другому бизнесу.');
@@ -282,14 +298,29 @@ export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=
      if(allocated!==undefined)throw integrity();
      readEnvelope(ctx,kind,entityId,loaded=>{
       if(expected===null&&loaded!==null)throw new Error('Запись с таким идентификатором уже существует.');
-      if(expected!==null&&(!loaded||loaded.entry.revision!==expected))throw new DirectoryRevisionConflictError(loaded?.entry??null);
-      if(loaded?.entry.prepaymentRule&&input.prepaymentRule===undefined)throw new Error('Сохраните или явно измените действующее условие предоплаты.');
+      if(expected!==null&&(!loaded||loaded.entry.revision!==expected)){if(kind==='supplier')throw new SupplierRevisionConflictError();throw new DirectoryRevisionConflictError(loaded?loaded.entry as Client|CatalogItem:null);}
+      if(loaded&&'prepaymentRule'in loaded.entry&&loaded.entry.prepaymentRule&&(!('prepaymentRule'in input)||input.prepaymentRule===undefined))throw new Error('Сохраните или явно измените действующее условие предоплаты.');
       const envelope:Envelope={businessId,kind,entityId,operationKeys:[...(loaded?.envelope.operationKeys??[]),key],record:next};
-      checkStockChange(ctx,loaded?.entry??null,next,()=>{
-       if(expected===null)ctx.records.add(envelope);else ctx.records.put(envelope);
-       ctx.operations.add(receipt);finish(next);
-      });
+      const write=()=>{if(expected===null)ctx.records.add(envelope);else ctx.records.put(envelope);ctx.operations.add(receipt);finish(next);};
+      if(kind==='supplier')replacementBackup!.validate(ctx.records.transaction,ctx.read,supplierGeneration!,{records:[envelope],receipts:[receipt]},write);
+      else checkStockChange(ctx,loaded?.entry??null,next,write);
      });
+    });
+   });
+  },kind==='supplier');
+ }
+ async function reviewSupplier(original:SupplierInput,expected:number|null,opId:string,generation:number):Promise<'committed'|'absent'|'conflict'>{
+  const input=structuredClone(original);
+  return run(false,(ctx,finish)=>{
+   if(!Number.isSafeInteger(generation)||generation!==getGeneration())throw new SupplierRevisionConflictError();
+   const next=wantedEntry('supplier',input,expected),checkedOp=id(opId),businessId=ctx.businessId,entityId=next.id,key=operationKey(businessId,checkedOp);
+   if(next.businessId!==businessId)throw Error('Запись относится к другому бизнесу.');
+   const receipt:Receipt={businessId,kind:'supplier',entityId,opId:checkedOp,revision:next.revision,fingerprint:fingerprint('supplier',next)};
+   ctx.read(ctx.operations.get([businessId,checkedOp]),existing=>{
+    if(existing!==undefined&&!sameShape(existing,receipt)){finish('conflict');return;}
+    readEnvelope(ctx,'supplier',entityId,loaded=>{
+     if(existing!==undefined){if(!loaded||!loaded.envelope.operationKeys.includes(key))throw integrity();finish('committed');return;}
+     ctx.read(ctx.records.index(OP_KEYS).get(key),allocated=>{if(allocated!==undefined)throw integrity();finish('absent');});
     });
    });
   });
@@ -321,7 +352,7 @@ export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=
  function list<K extends Kind>(kind:K):Promise<EntryByKind[K][]> {
   return run(false,(ctx,finish)=>readScope(ctx,kind,finish));
  }
- function readSnapshot(kind:Kind):Promise<DirectoryImportSnapshot>{
+ function readSnapshot(kind:DirectoryKind):Promise<DirectoryImportSnapshot>{
   return run(false,(ctx,finish)=>{
    if(kind!=='client'&&kind!=='catalog')throw new Error('Неизвестный справочник.');
    readScope(ctx,kind,entries=>finish({businessId:ctx.businessId,kind,generation:getGeneration(),entries}));
@@ -430,5 +461,9 @@ export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=
   createLocalCatalogItem:(input,opId)=>mutate('catalog',input,opId,'create'),
   updateLocalCatalogItem:(input,revision,opId)=>mutate('catalog',input,opId,'edit',revision),
   readLocalCatalogItem:entityId=>readEntry('catalog',entityId),listLocalCatalogItems:()=>list('catalog'),
+  readLocalSupplierDirectory:()=>run(false,(ctx,finish)=>readScope(ctx,'supplier',entries=>finish({businessId:ctx.businessId,generation:getGeneration(),entries}))),
+  createLocalSupplier:async(input,opId,generation)=>mutate('supplier',structuredClone(input),opId,'create',undefined,generation),
+  updateLocalSupplier:async(input,revision,opId,generation)=>mutate('supplier',structuredClone(input),opId,'edit',revision,generation),
+  reviewLocalSupplierOperation:reviewSupplier,
  };
 }
