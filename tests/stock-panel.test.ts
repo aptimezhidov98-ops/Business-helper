@@ -847,3 +847,22 @@ test('actual order quick suggestions pin selected card without order write, reop
   const after=await real.exportBackup(3);assert.deepEqual(after.orders,ordersSaved.orders);assert.deepEqual(after.orderOperations,ordersSaved.orderOperations);assert.deepEqual(after.stockLedgers,before.stockLedgers);
  }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();peer.close();}
 });
+
+test('stock minimum actual setting handler warns only on available quantity after reserve, equality and off stay quiet',async()=>{
+ await loadPanel();const real=await openLocalStore(new IDBFactory(),'stock-panel-minimum');await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));
+ const item=await real.createLocalCatalogItem({businessId:'biz',id:'sku',name:'QA товар',kind:'product',unit:'piece',unitCost:100,priceRule:{kind:'manual',unitPrice:200}},'create');
+ await real.applyLocalStock({businessId:'biz',catalogId:'sku',unit:'piece',opId:'opening',expectedRevision:0,action:{type:'opening',quantityMilli:5000}});
+ const order=await real.createLocalOrder({businessId:'biz',id:'order',title:'QA заказ',lines:[{id:'line',label:item.name,unit:'piece',quantityMilli:3000,unitPrice:200,unitCost:100,catalogSnapshot:snapshotCatalogItem(item,'biz')}]},'draft');
+ await real.applyLocalOrder({businessId:'biz',orderId:order.id,opId:'confirm',expectedRevision:0,action:{type:'confirm'}});
+ const original=await real.exportBackup(3);store=real;parentBusy=false;
+ component=()=>Panel({store,businessId:'biz',businessName:'QA',demo:false,parentBusy:false,isParentBusy:()=>parentBusy,onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];
+ try{
+  await until(()=>has('QA товар'));assert.equal(has('Ниже минимального запаса'),false);click(button('Открыть товар'));render();click(button('Настроить минимум'));render();
+  change(find('input',p=>p.inputMode==='decimal'),'3');render();submit(find('form'));await until(()=>has('Минимальный запас сохранён')&&has('Ниже минимального запаса'));
+  const after=await real.exportBackup(3);assert.deepEqual(after.stockLedgers,original.stockLedgers);assert.deepEqual(after.orders,original.orders);assert.deepEqual(after.directoryRecords,original.directoryRecords);
+  click(button('К списку'));render();assert.equal(has('Ниже минимального запаса'),true);click(button('Открыть товар'));render();
+  click(button('Настроить минимум'));render();change(find('input',p=>p.inputMode==='decimal'),'2');render();submit(find('form'));await until(()=>has('Минимальный запас: 2 шт.')&&!has('Ниже минимального запаса'));
+  click(button('Настроить минимум'));render();change(find('input',p=>p.inputMode==='decimal'),'0');render();submit(find('form'));await until(()=>has('Минимальный запас не настроен')&&!has('Ниже минимального запаса'));
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
+});

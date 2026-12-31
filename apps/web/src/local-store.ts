@@ -1,3 +1,4 @@
+import {preserveStockMinimums,withoutStockMinimums,type StockMinimumCommand} from '../../../packages/domain/src/stock-minimum.ts';
 import type {FinanceCashObservation} from './finance-document.ts';
 import type {CashPeriod} from './finance-cash.ts';
 import type {PaymentMetadata} from '../../../packages/domain/src/payment-reference.ts';
@@ -78,6 +79,7 @@ export interface LocalStore extends LocalOrderStore,LocalDirectoryStore,LocalSto
   createFromDraft(id:string,expected:SetupDraft):Promise<StateRecord>;
   readState(): Promise<StateRecord>;
   setLocalCatalogPin(command:CatalogPinCommand):Promise<StateRecord>;
+  setLocalStockMinimum(command:StockMinimumCommand):Promise<StateRecord>;
   saveLocalDocumentTemplate(expected:DocumentTemplate,draft:DocumentTemplateDraft):Promise<StateRecord>;
   saveLocalOrderDocument(document:OrderDocument,note:string,operationId:string):Promise<SavedOrderRecord>;
   saveLocalPlanningDocument(document:PlanningDocument,note:string,operationId:string):Promise<SavedPlanningRecord>;
@@ -173,7 +175,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
       }
       function apply(current:StateRecord) {
         if (!write || !change) { result = current; return; }
-        const state = retainCatalogPins(current.state,validateSnapshot(change(current)));
+        const state = preserveStockMinimums(current.state,retainCatalogPins(current.state,validateSnapshot(change(current))));
         if(current.state.workspace&&state.workspace?.id!==current.state.workspace.id)throw new Error('Нельзя заменить идентификатор действующего бизнеса.');
         assertDocumentTemplateHistory(current.state.workspace?.documentTemplates,state.workspace?.documentTemplates,templateRestore);
         if (current.revision === Number.MAX_SAFE_INTEGER) throw new Error('Достигнут предел версий.');
@@ -285,7 +287,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
       if(stockLedgers.length||hasStockOrderMetadata(value.orders))throw new Error('Склад и подтверждённые складские связи можно сохранить только в полной копии формата 3.');
       return {...legacy,formatVersion:2};
     }
-    return {formatVersion:1,state:(await run(false)).state};
+    return {formatVersion:1,state:withoutStockMinimums((await run(false)).state)};
   }
   async function verifiedImport(value:LocalBackup){
     const beforeGeneration=generation,current=await run(false),previous=current.state.workspace?.documentTemplates,next=value.state.workspace?.documentTemplates;
@@ -303,7 +305,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
     saveSetupDraft:saveDraft, readSetupDraft:readDraft, readJournal,
     createFromDraft:(id,expected)=>run(true,current=>createWorkspace(current.state,id,expected.name,expected.profile),validateDraft(expected)),
     readState: () => run(false),
-    setLocalCatalogPin:fullBackup.setLocalCatalogPin,
+    setLocalCatalogPin:fullBackup.setLocalCatalogPin,setLocalStockMinimum:fullBackup.setLocalStockMinimum,
     saveLocalOrderDocument:fullBackup.saveLocalOrderDocument,saveLocalPlanningDocument:fullBackup.saveLocalPlanningDocument,listLocalSavedDocuments:fullBackup.listLocalSavedDocuments,readLocalSavedDocument:fullBackup.readLocalSavedDocument,
     saveLocalDocumentTemplate:async (expected,draft)=>{
       const pinnedTemplate=structuredClone(expected),pinnedDraft=structuredClone(draft),beforeGeneration=generation;
@@ -320,6 +322,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
       const verified=value.state.workspace?.documentTemplates?await verifiedImport(value):null;
       if(value.formatVersion!==1)return fullBackup.previewFullBackup(value,verified??[]);
       const current=await run(false);
+      preserveStockMinimums(current.state,value.state);
       if(current.state.workspace&&current.state.workspace.id!==value.state.workspace?.id)throw new Error('Это копия другого бизнеса. Текущие данные сохранены.');
       assertDocumentTemplateHistory(current.state.workspace?.documentTemplates,value.state.workspace?.documentTemplates,true);
       assertVerifiedDocumentLogos(current.state.workspace?.documentTemplates,value.state.workspace?.documentTemplates,verified??[]);

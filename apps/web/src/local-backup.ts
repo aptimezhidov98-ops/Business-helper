@@ -1,3 +1,4 @@
+import {assertStockMinimumsTracked,preserveStockMinimums,setStockMinimum,validateStockMinimumCommand,type StockMinimumCommand} from '../../../packages/domain/src/stock-minimum.ts';
 import {CASH_REPORT_FLAVOR,normalizeCashPeriod,projectFinanceCash,type CashPeriod} from './finance-cash.ts';
 import type {FinanceCashObservation} from './finance-document.ts';
 import {normalizePaymentMetadata,type PaymentMetadata} from '../../../packages/domain/src/payment-reference.ts';
@@ -161,8 +162,9 @@ export function validateBackup(input:unknown):LocalBackup{
   checkMaterialPlan(plan,proposal,scope);
  }:undefined);
  const documents=saved.finish(),base={state,revision:input.revision,draft,journal,orders,orderOperations,directoryRecords,directoryOperations,...(documents.length?{savedDocuments:documents}:{}),...(cash.length?{cashMovements:cash}:{})};
- if(input.formatVersion===2){if(evidence.hasScope)throw new Error('Формат 2 не поддерживает новые подтверждения складских связей.');return {formatVersion:2,...base};}
+ if(input.formatVersion===2){assertStockMinimumsTracked(state.workspace?.stockMinimums,[]);if(evidence.hasScope)throw new Error('Формат 2 не поддерживает новые подтверждения складских связей.');return {formatVersion:2,...base};}
  const stockLedgers=validateStockArchive(businessId,rawStock,catalogMap(directoryRecords),MAX_ROWS,evidence.effects,evidence.orderRevisions);
+ assertStockMinimumsTracked(state.workspace?.stockMinimums,stockLedgers);
  if(input.formatVersion===4)return {formatVersion:4,...base,stockLedgers,costingVersions:versions};
  if(stockLedgers.some(ledger=>ledger.events.some(e=>['reserve_v2','material_settle','release_v2'].includes(e.action.type))))throw fail();
  return {formatVersion:3,...base,stockLedgers:stockLedgers as StockLedger[]};
@@ -599,7 +601,7 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
   }),
   readLocalStockDirectory:()=>run<ObservedStockDirectory>(false,(_tx,current,finish)=>{
    const workspace=current.value.state.workspace;if(!workspace)throw new Error('Сначала создайте бизнес.');
-   finish({businessId:workspace.id,businessName:workspace.name,workspaceRevision:current.value.revision,generation:current.generation,...(workspace.documentTemplates?{documentTemplate:documentTemplate(workspace)}:{}),rows:stockDirectoryRows(workspace.id,[...catalogMap(current.value.directoryRecords).values()],withStock(current.value).stockLedgers)});
+   finish({businessId:workspace.id,businessName:workspace.name,workspaceRevision:current.value.revision,generation:current.generation,...(workspace.documentTemplates?{documentTemplate:documentTemplate(workspace)}:{}),rows:stockDirectoryRows(workspace.id,[...catalogMap(current.value.directoryRecords).values()],withStock(current.value).stockLedgers,workspace.stockMinimums)});
   }),
   readLocalOrderStock:(orderId:string)=>run<OrderStockView|null>(false,(_tx,current,finish)=>{
    const record=stockOrderRecord(current.value,orderId);finish(record?stockView(current.value,record):null);
@@ -733,6 +735,17 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    const workspace=current.value.state.workspace;if(!workspace)throw new Error('Сначала создайте бизнес.');
    const key=savedDocumentId(id),row=current.value.savedDocuments?.find(row=>row.id===key);finish(row?(isSavedPlanningRecord(row)?openPlanningRecord(row,workspace,row.kind==='estimate'?historicalEstimate(current.value,row.sourceId,row.sourceRevision):undefined,MAX_ROWS):openSavedDocument(row,workspace)):null);
   }),
+  async setLocalStockMinimum(original:StockMinimumCommand){
+   const command=validateStockMinimumCommand(structuredClone(original));
+   return run<StateRecord>(true,(tx,current,finish)=>{
+    const old=current.value,workspace=old.state.workspace;
+    if(workspace?.id!==command.businessId||old.revision!==command.expectedWorkspaceRevision||current.generation!==command.expectedGeneration)throw Error('Настройки или бизнес изменились. Откройте карточку заново.');
+    const item=catalogMap(old.directoryRecords).get(command.catalogId),ledger=withStock(old).stockLedgers.find(l=>l.scope.catalogId===command.catalogId);
+    if(!item||item.kind!=='product'||item.unit!==command.unit||item.revision!==command.expectedCatalogRevision||!ledger||!ledger.events.length||ledger.scope.unit!==command.unit||ledger.events.length!==command.expectedLedgerRevision)throw Error('Склад или карточка изменились. Откройте карточку заново.');
+    const next=setStockMinimum(old.state,command);
+    finish(next===old.state?{revision:old.revision,state:old.state}:saveWorkspace(tx,current,next));
+   });
+  },
   async setLocalCatalogPin(original:CatalogPinCommand){
    const command=structuredClone(original);
    return run<StateRecord>(true,(tx,current,finish)=>{
@@ -757,7 +770,7 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    sameBusiness(current.value.state,state);assertDocumentTemplateHistory(current.value.state.workspace?.documentTemplates,state.workspace?.documentTemplates,true);
    assertVerifiedDocumentLogos(current.value.state.workspace?.documentTemplates,state.workspace?.documentTemplates,proof);
    if(current.value.revision!==revision)throw new Error('Данные изменились после предпросмотра. Перепроверьте копию.');
-   finish(saveWorkspace(tx,current,state));
+   finish(saveWorkspace(tx,current,preserveStockMinimums(current.value.state,state)));
   }),
   previewFullBackup:(value:FullBackup,proof:readonly DocumentLogo[])=>run<BackupPreview>(false,(_tx,current,finish)=>{
    sameBusiness(current.value.state,value.state);checkLegacyLoss(current.value,value);

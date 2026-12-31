@@ -1,3 +1,4 @@
+import {minimumQuantity,type StockMinimum,type StockMinimumCommand} from '../../../packages/domain/src/stock-minimum.ts';
 import type {DocumentTemplate} from '../../../packages/domain/src/document-template.ts';
 import {applyStockCommandV2,createStockLedger,stockActionFingerprint,stockSummaryV2,type StockAction,type StockCommand,type StockEventV2,type StockLedgerV2,type StockSummaryV2,type StockUnit} from '../../../packages/domain/src/stock.ts';
 import type {MaterialProposal} from './material-order.ts';
@@ -10,7 +11,7 @@ import {chooseConfirmStockLine,type OrderStockView,type StockLineBinding} from '
 import type {StockReturnCommand} from './stock-store.ts';
 import {formatQuantity,UNITS} from './order-view.ts';
 
-export type StockDirectoryRow={readonly item:CatalogItem;readonly ledger:StockLedgerV2|null;readonly summary:StockSummaryV2|null};
+export type StockDirectoryRow={readonly item:CatalogItem;readonly ledger:StockLedgerV2|null;readonly summary:StockSummaryV2|null;readonly minimumMilli?:number};
 export type StockDirectorySnapshot={readonly businessId:string;readonly businessName:string;readonly workspaceRevision:number;readonly documentTemplate?:DocumentTemplate;readonly rows:readonly StockDirectoryRow[]};
 export type ObservedStockDirectory=StockDirectorySnapshot&{readonly generation:number};
 export type DraftStockLine={readonly lineId:string;readonly mode:StockLineBinding['mode']|'unavailable';readonly reservedMilli:number|null;readonly shortMilli:number|null;readonly error?:string};
@@ -21,12 +22,12 @@ const physical=(unit:Unit):unit is StockUnit=>unit==='piece'||unit==='kg'||unit=
 const compare=(a:string,b:string)=>a<b?-1:a>b?1:0;
 export const stockQty=(n:number,unit:Unit)=>`${formatQuantity(n)} ${UNITS[unit]}`;
 export const stockModeLabel:Record<DraftStockLine['mode'],string>={tracked:'Склад отслеживается',untracked:'Учёт не включён, остаток неизвестен',manual:'Ручная позиция, без связи со складом',service:'Услуга, склад не применяется',non_product:'Не складской товар',unknown:'Складская связь не подтверждена',unavailable:'Складская связь требует проверки'};
-export function stockDirectoryRows(businessId:string,catalog:readonly CatalogItem[],ledgers:readonly StockLedgerV2[]):StockDirectoryRow[]{
- const byId=new Map(ledgers.map(l=>[l.scope.catalogId,l]));
+export function stockDirectoryRows(businessId:string,catalog:readonly CatalogItem[],ledgers:readonly StockLedgerV2[],minimums:readonly StockMinimum[]=[]):StockDirectoryRow[]{
+ const byId=new Map(ledgers.map(l=>[l.scope.catalogId,l])),minimumById=new Map(minimums.map(m=>[m.catalogId,m.minimumMilli]));
  if(catalog.some(item=>item.businessId!==businessId)||ledgers.some(l=>l.scope.businessId!==businessId))throw new Error('Склад относится к другому бизнесу.');
  const rows=catalog.filter(item=>item.kind==='product'&&physical(item.unit)).map(item=>{
   const ledger=byId.get(item.id)??null;if(ledger&&ledger.scope.unit!==item.unit)throw new Error('Единицы склада и каталога не совпадают.');
-  byId.delete(item.id);return {item,ledger,summary:ledger?stockSummaryV2(ledger):null};
+  byId.delete(item.id);const minimumMilli=minimumById.get(item.id);return {item,ledger,summary:ledger?stockSummaryV2(ledger):null,...(ledger&&minimumMilli!==undefined?{minimumMilli}:{})};
  });
  if(byId.size)throw new Error('Не найдена карточка отслеживаемого товара.');
  return rows.sort((a,b)=>a.item.name.localeCompare(b.item.name,'ru')||compare(a.item.id,b.item.id));
@@ -102,4 +103,11 @@ export function stockMovementLabel(event:StockEventV2,unit:Unit):string{
  const labels={reserve_v2:'Резерв товаров и материалов',release_v2:'Освобождение резерва',opening:'Начальный остаток',intake:'Приход',writeoff:'Списание',adjust:'Пересчёт остатка',reserve:'Резерв заказа',fulfill:'Выдача по заказу',cancel:'Отмена резерва',cancel_all:'Отмена резерва заказа',return:'Физический возврат'};
  const quantity=action.type==='adjust'?action.physicalMilli:'lines'in action?sumIntegers(action.lines.map(line=>line.quantityMilli)):action.quantityMilli;
  return `${labels[action.type]}: ${stockQty(quantity,unit)}`;
+}
+
+export function belowStockMinimum(row:StockDirectoryRow):boolean{return row.summary!==null&&row.minimumMilli!==undefined&&row.summary.availableMilli<row.minimumMilli;}
+export function stockMinimumCommand(snapshot:ObservedStockDirectory,row:StockDirectoryRow,value:string):StockMinimumCommand{
+ const unit=row.item.unit;if(!row.ledger||!row.summary||!physical(unit))throw Error('Сначала включите складской учёт.');
+ const minimumMilli=minimumQuantity(value.trim()===''?0:quantity(value,true),unit);
+ return {businessId:snapshot.businessId,catalogId:row.item.id,unit,expectedWorkspaceRevision:snapshot.workspaceRevision,expectedGeneration:snapshot.generation,expectedCatalogRevision:row.item.revision,expectedLedgerRevision:row.ledger.events.length,minimumMilli};
 }
