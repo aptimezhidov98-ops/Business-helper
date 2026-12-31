@@ -9,7 +9,8 @@ import {isValidElement} from 'react';
 import {IDBFactory} from 'fake-indexeddb';
 import {openLocalStore} from '../apps/web/src/local-store.ts';
 import {createWorkspace,createDemoState,type Workspace} from '../packages/domain/src/workspace.ts';
-import {documentTemplate,type DocumentTemplate,type DocumentTemplateDraft} from '../packages/domain/src/document-template.ts';
+import {appendDocumentTemplate,documentLogo,documentTemplate,documentTemplateDraft,defaultDocumentTemplate,type DocumentTemplate,type DocumentTemplateDraft} from '../packages/domain/src/document-template.ts';
+import {readDocumentLogo} from '../apps/web/src/document-branding.ts';
 const PNG='iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGOQs4n6/5+BAYxAxH8APuIHruq2P/cAAAAASUVORK5CYII=';
 async function loadPanel(){const url=new URL('../apps/web/src/DocumentTemplateSettings.tsx',import.meta.url),{code}=await transformWithOxc(await readFile(url,'utf8'),fileURLToPath(url),{jsx:{runtime:'automatic'}});const hooks=registerHooks({resolve(specifier,ctx,next){return ctx.parentURL===url.href&&specifier==='react'?{url:import.meta.url,shortCircuit:true}:next(specifier,ctx);},load(u,ctx,next){return u===url.href?{format:'module',source:code,shortCircuit:true}:next(u,ctx);}});try{return (await import('../apps/web/src/DocumentTemplateSettings.tsx')).DocumentTemplateSettings;}finally{hooks.deregister();}}
 type Slot={value?:unknown;deps?:readonly unknown[];cleanup?:()=>void};let slots:Slot[]=[],index=0,effects:(()=>void)[]=[];
@@ -44,4 +45,64 @@ test('actual settings only save explicitly, decode local logo before accepting, 
   hold=true;gate=new Promise<void>(ok=>{release=ok;});upload();await until(()=>decodeCalls===3);const third=await peer.saveLocalDocumentTemplate(documentTemplate(workspace),{logo:null,accent:null,requisites:'Другой редактор',documents:documentTemplate(workspace).documents});workspace=third.state.workspace!;render();release();hold=false;await until(()=>has('Оформление изменилось')&&!!button('Загрузить актуальную версию'));oldSave();await tick();assert.equal(calls,2);assert.equal(documentTemplate(workspace).revision,3);click('Загрузить актуальную версию');assert.ok(!visible.some(n=>n.type==='img'));assert.equal(field('Реквизиты продавца','textarea').props.value,'Другой редактор');
   demo=true;workspace=createDemoState().workspace!;render();assert.ok(!button('Сохранить оформление')&&!button('Настроить оформление'));
  }finally{release();for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');s.close();peer.close();}
+});
+
+const LOGO_FIXTURES={"png":"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGOQs4n6/5+BAYxAxH8APuIHruq2P/cAAAAASUVORK5CYII=","jpeg":"/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAACAAIDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDzqiiivjj+kT//2Q==","pngBad":"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVQAAGOQs4n6/5+BAYxAxH8APuIHrtE1QUAAAAAASUVORK5CYII=","jpegBad":"/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAACAAIDASIAAhEBAxEB/8QAHwD/////////////////////AAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDzqiiivjj+kT//2Q==","indexed":"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACAQMAAABIeJ9nAAAABlBMVEX/AAAA/wDSh+9xAAAAAXRSTlMAQObYZgAAAAxJREFUeJxjcGByAAABCACDGIaLzgAAAABJRU5ErkJggg==","progressive":"/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wgARCAACAAIDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUAQEAAAAAAAAAAAAAAAAAAAAE/9oADAMBAAIQAxAAAAGaCT//xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAEFAn//xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAEDAQE/AX//xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAECAQE/AX//xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAY/An//xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAE/IX//2gAMAwEAAgADAAAAEAf/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAEDAQE/EH//xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAECAQE/EH//xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAE/EH//2Q=="} as const;
+
+function fileLogo(data:string,mime:'image/png'|'image/jpeg'){return new File([Buffer.from(data,'base64')],mime==='image/png'?'qa.png':'qa.jpg',{type:mime});}
+// The native Android case confirmed a permissive Image.decode() accepting a
+// CRC-valid PNG with an invalid zlib header. The mock models that specific
+// boundary; strict compressed-byte validation still runs on actual bytes.
+class TolerantImage{src='';complete=false;naturalWidth=0;naturalHeight=0;async decode(){this.complete=true;this.naturalWidth=2;this.naturalHeight=2;}}
+async function withTolerantDecoder<T>(run:()=>Promise<T>){const old=Object.getOwnPropertyDescriptor(globalThis,'window');Object.defineProperty(globalThis,'window',{configurable:true,value:{Image:TolerantImage}});try{return await run();}finally{if(old)Object.defineProperty(globalThis,'window',old);else Reflect.deleteProperty(globalThis,'window');}}
+
+test('logo upload rejects exact native CRC-valid corrupt PNG even when platform image decoder accepts it',async()=>{
+ await withTolerantDecoder(async()=>{
+  const data=LOGO_FIXTURES.pngBad,mime='image/png';
+  assert.deepEqual([documentLogo(mime,data).width,documentLogo(mime,data).height],[2,2]);
+  await assert.rejects(readDocumentLogo(fileLogo(data,mime)),/Не удалось декодировать логотип PNG/);
+ });
+});
+
+test('logo upload rejects impossible JPEG Huffman table count even if platform image decoder accepts it',async()=>{
+ await withTolerantDecoder(async()=>{
+  const data=LOGO_FIXTURES.jpegBad,mime='image/jpeg';
+  assert.deepEqual([documentLogo(mime,data).width,documentLogo(mime,data).height],[2,2]);
+  await assert.rejects(readDocumentLogo(fileLogo(data,mime)),/Не удалось декодировать логотип JPEG/);
+ });
+});
+
+test('logo upload accepts bounded RGBA and indexed-alpha PNG and baseline and progressive JPEG',async()=>{
+ await withTolerantDecoder(async()=>{
+  for(const [data,mime] of [[LOGO_FIXTURES.png,'image/png'],[LOGO_FIXTURES.indexed,'image/png'],[LOGO_FIXTURES.jpeg,'image/jpeg'],[LOGO_FIXTURES.progressive,'image/jpeg']] as const){
+   assert.deepEqual(await readDocumentLogo(fileLogo(data,mime)),documentLogo(mime,data));
+  }
+ });
+});
+
+test('actual settings keep previous draft logo and workspace unchanged after rejected native corrupt upload',async()=>{
+ const Panel=await loadPanel(),factory=new IDBFactory(),s=await openLocalStore(factory,'template-native-corrupt');await s.updateState(w=>createWorkspace(w,'biz','QA','retail'));const baseline=await s.exportBackup(3);let calls=0;
+ try{await withTolerantDecoder(async()=>{
+  slots=[];component=()=>Panel({workspace:baseline.state.workspace!,disabled:false,demo:false,onSave:async()=>{calls++;return false;}});
+  const upload=(data:string,mime:'image/png'|'image/jpeg')=>{const f=field('Логотип PNG/JPEG','input');(f.props.onChange as (e:{target:unknown})=>void)({target:{files:[fileLogo(data,mime)],value:'x'}});render();};
+  const image=()=>visible.find(n=>n.type==='img')?.props.src;
+  render();click('Настроить оформление');upload(LOGO_FIXTURES.png,'image/png');await until(()=>image()==='data:image/png;base64,'+LOGO_FIXTURES.png);
+  upload(LOGO_FIXTURES.pngBad,'image/png');await until(()=>has('Не удалось декодировать логотип PNG')||image()==='data:image/png;base64,'+LOGO_FIXTURES.pngBad);
+  assert.equal(image(),'data:image/png;base64,'+LOGO_FIXTURES.png);assert.ok(has('Не удалось декодировать логотип PNG'));
+  assert.equal(button('Сохранить оформление')?.props.disabled,false);
+  assert.equal(calls,0);assert.deepEqual(await s.exportBackup(3),baseline);
+ });}finally{for(const item of slots)item.cleanup?.();s.close();}
+});
+
+test('malformed first-header JPEG table cannot enter saved or restored templates despite tolerant image decode',async()=>{
+ const store=await openLocalStore(new IDBFactory(),'template-native-bad-jpeg-storage');await store.updateState(w=>createWorkspace(w,'biz','QA','retail'));const before=await store.exportBackup(3);
+ try{await withTolerantDecoder(async()=>{
+  const base=defaultDocumentTemplate('biz'),logo=documentLogo('image/jpeg',LOGO_FIXTURES.jpegBad),proposed={...documentTemplateDraft(base),logo};
+  await assert.rejects(store.saveLocalDocumentTemplate(base,proposed),/Не удалось декодировать логотип JPEG/);
+  const profile=appendDocumentTemplate(before.state.workspace!,base,proposed)!;
+  const settings={formatVersion:1 as const,state:{...before.state,workspace:{...before.state.workspace!,documentTemplates:profile}}};
+  await assert.rejects(store.previewBackup(settings),/Не удалось декодировать логотип JPEG/);
+  await assert.rejects(store.restoreBackup(settings,before.revision),/Не удалось декодировать логотип JPEG/);
+  assert.deepEqual(await store.exportBackup(3),before);
+ });}finally{store.close();}
 });

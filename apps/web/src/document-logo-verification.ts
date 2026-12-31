@@ -1,5 +1,5 @@
 import {type DocumentLogo,type DocumentTemplateProfile} from '../../../packages/domain/src/document-template.ts';
-import {prepareDocumentLogo} from './document-branding.ts';
+import {prepareDocumentLogo} from './document-logo-browser.ts';
 
 // The profile validator has already proved canonical base64, PNG layout/CRC,
 // JPEG header and dimensions. Pixel proof is required only before admitting
@@ -10,16 +10,18 @@ function introduced(previous:DocumentTemplateProfile|undefined,next:DocumentTemp
 }
 export async function verifyNewDocumentLogos(previous:DocumentTemplateProfile|undefined,next:DocumentTemplateProfile|undefined):Promise<readonly DocumentLogo[]>{
  const logos=introduced(previous,next);
- for(const logo of logos)await verifyPixels(logo);
+ for(const logo of logos)await verifyDocumentLogoPixels(logo);
  return Object.freeze(logos);
 }
 export function assertVerifiedDocumentLogos(previous:DocumentTemplateProfile|undefined,next:DocumentTemplateProfile|undefined,proof:readonly DocumentLogo[]):void{
  const verified=new Set(proof.map(logoKey));if(introduced(previous,next).some(logo=>!verified.has(logoKey(logo))))throw new Error('Логотип изменился после проверки. Проверьте оформление заново.');
 }
-async function verifyPixels(logo:DocumentLogo):Promise<void>{
+/** Shared admission proof, used before presenting a new draft and again
+ * before admitting new immutable bytes to saved/archived history. */
+export async function verifyDocumentLogoPixels(logo:DocumentLogo):Promise<void>{
  try{
-  if(logo.mime==='image/jpeg'){await prepareDocumentLogo(logo);return;}
   const raw=Uint8Array.from(atob(logo.data),ch=>ch.charCodeAt(0));
+  if(logo.mime==='image/jpeg'){verifyJpegHeaderHuffman(raw);await prepareDocumentLogo(logo);return;}
   await verifyPngInflation(raw,logo);
   // Reuse the actual PNG decoder already used by the local PDF renderer.
   const {decode,convertIndexedToRgb}=await import('fast-png'),image=decode(raw,{checkCrc:true});
@@ -29,6 +31,31 @@ async function verifyPixels(logo:DocumentLogo):Promise<void>{
    convertIndexedToRgb(image); // require actual palette values, not just decoded indices
   }
  }catch(error){throw new Error('Не удалось декодировать логотип '+(logo.mime==='image/png'?'PNG':'JPEG')+'. Выберите другое изображение.',{cause:error});}
+}
+// Validate the declared table lengths in the first JPEG header. The
+// native decoder still validates compressed image data; this preflight
+// merely prevents an impossible DHT declaration from being admitted by a
+// permissive decoder. Progressive JPEG scans are not independently decoded.
+function verifyJpegHeaderHuffman(raw:Uint8Array):void{
+ const view=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+ for(let offset=2;offset+4<=raw.length;){
+  if(raw[offset++]!==255)throw Error('JPEG marker');
+  while(raw[offset]===255)offset++;
+  const marker=raw[offset++];if(marker===218)return;
+  if(offset+2>raw.length)throw Error('JPEG header');
+  const end=offset+view.getUint16(offset);
+  if(end<offset+2||end>raw.length)throw Error('JPEG segment');
+  if(marker===196){
+   for(let cursor=offset+2;cursor<end;){
+    if(cursor+17>end)throw Error('JPEG Huffman table length');
+    let symbols=0;for(let i=1;i<=16;i++)symbols+=raw[cursor+i];
+    cursor+=17;
+    if(symbols>256||cursor+symbols>end)throw Error('JPEG Huffman table length');
+    cursor+=symbols;
+   }
+  }
+  offset=end;
+ }
 }
 const pngChannels=(colour:number)=>[1,0,3,1,2,0,4][colour];
 // All admitted IDAT bytes must inflate to exactly the dimensions and PNG

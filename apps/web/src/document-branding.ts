@@ -1,3 +1,6 @@
+import {prepareDocumentLogo,verifyDecoded} from './document-logo-browser.ts';
+import {verifyDocumentLogoPixels} from './document-logo-verification.ts';
+export {logoUrl,prepareDocumentLogo} from './document-logo-browser.ts';
 import {DOCUMENT_LOGO_MAX_BYTES,documentLogo,defaultDocumentTemplate,type DocumentLogo,type DocumentTemplate,type DocumentTemplateKind} from '../../../packages/domain/src/document-template.ts';
 
 /** A compact, immutable projection for one document kind. Canonical heading
@@ -15,25 +18,20 @@ export function brandingFields(branding?:DocumentBranding):readonly {label:strin
 }
 export function brandingLines(branding?:DocumentBranding):string[]{return brandingFields(branding).map(field=>field.label+': '+field.value);}
 export function sameDocumentTemplate(a?:DocumentTemplate,b?:DocumentTemplate):boolean{return JSON.stringify(a??null)===JSON.stringify(b??null);}
-export function logoUrl(logo:DocumentLogo):string{return 'data:'+logo.mime+';base64,'+logo.data;}
 export function accentRgb(color:string|null|undefined):[number,number,number]|null{
  if(!color)return null;if(!/^#[0-9a-f]{6}$/.test(color))throw new Error('Цвет оформления не подтверждён.');return [1,3,5].map(i=>parseInt(color.slice(i,i+2),16)) as [number,number,number];
-}
-function verifyDecoded(image:HTMLImageElement,logo:DocumentLogo){
- if(!image.complete||image.src!==logoUrl(logo)||image.naturalWidth!==logo.width||image.naturalHeight!==logo.height)throw new Error('Логотип не декодирован. Выберите другое изображение.');
-}
-/** Decode the local image before the final readonly source proof. The
- * original decoded element is adopted by the print frame, never loaded
- * again from an external URL. */
-export async function prepareDocumentLogo(logo:DocumentLogo):Promise<HTMLImageElement>{
- const image=new window.Image();image.src=logoUrl(logo);
- try{await image.decode();verifyDecoded(image,logo);return image;}catch(e){throw new Error('Не удалось декодировать логотип. Выберите другое изображение.',{cause:e});}
 }
 export async function readDocumentLogo(file:File):Promise<DocumentLogo>{
  if(file.size<1||file.size>DOCUMENT_LOGO_MAX_BYTES)throw new Error('Логотип должен быть PNG/JPEG до 128 КиБ. Уменьшите изображение или выберите другое.');
  const raw=new Uint8Array(await file.arrayBuffer());let binary='';
  for(let i=0;i<raw.length;i+=0x8000)binary+=String.fromCharCode(...raw.subarray(i,i+0x8000));
- const logo=documentLogo(file.type,btoa(binary));await prepareDocumentLogo(logo);return logo;
+ const logo=documentLogo(file.type,btoa(binary));
+ // Native Image.decode() may display malformed PNGs. Prove the same
+ // bounded compressed-byte invariant used by save/restore before the draft
+ // can change; still require a usable browser image for its preview.
+ await verifyDocumentLogoPixels(logo);
+ if(logo.mime==='image/png')await prepareDocumentLogo(logo);
+ return logo;
 }
 export function attachPrintLogo(target:Document,branding:DocumentBranding|undefined,image:HTMLImageElement|null):void{
  if(!branding?.logo)return;
