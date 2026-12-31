@@ -22,8 +22,8 @@ self.addEventListener('fetch', event => {
 
 async function emit() {
   const root = new URL('../apps/web/dist/', import.meta.url);
-  const files = ['index.html','manifest.webmanifest','icon-192.png','icon-512.png',
-    ...(await readdir(new URL('assets/',root))).filter(x=>/\.(?:js|css)$/.test(x)).map(x=>'assets/'+x)].sort();
+  const files = ['index.html','manifest.webmanifest','icon-192.png','icon-512.png','pdf-notices.txt',
+    ...(await readdir(new URL('assets/',root))).filter(x=>/\.(?:js|css|ttf)$/.test(x)).map(x=>'assets/'+x)].sort();
   const hash = createHash('sha256');
   for (const name of files) { hash.update(name);hash.update(await readFile(new URL(name,root))); }
   const version = hash.digest('hex').slice(0,20);

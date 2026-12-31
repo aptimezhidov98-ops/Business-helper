@@ -1,0 +1,120 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import * as XLSX from 'xlsx';
+import {IDBFactory} from 'fake-indexeddb';
+import {openLocalStore} from '../apps/web/src/local-store.ts';
+import {createWorkspace} from '../packages/domain/src/workspace.ts';
+import {emptyImportConfig,previewDirectoryImport,createAppendPlan,encodeMappingTemplate,decodeMappingTemplate,tableRows,mappingFitsTable,type ImportConfig} from '../apps/web/src/directory-csv.ts';
+import {openDirectoryTable,selectDirectorySheet,selectCsvDelimiter,applyDirectoryTemplate,prepareDirectoryDownload} from '../apps/web/src/directory-tabular.ts';
+import {openDirectoryXlsx} from '../apps/web/src/directory-xlsx.ts';
+
+const bytes=(text:string)=>new TextEncoder().encode(text);
+const write=(book:XLSX.WorkBook)=>new Uint8Array(XLSX.write(book,{type:'array',bookType:'xlsx',compression:true}));
+const bookWith=(name:string,rows:unknown[][])=>{const book=XLSX.utils.book_new();XLSX.utils.book_append_sheet(book,XLSX.utils.aoa_to_sheet(rows),name);return book;};
+async function seed(){
+ const store=await openLocalStore(new IDBFactory(),'xlsx-integration');
+ await store.updateState(state=>createWorkspace(state,'biz','QA','universal'));return store;
+}
+const clientConfig:ImportConfig={...emptyImportConfig('client',';'),hasHeader:true,mapping:{name:0,phone:1,note:2}};
+
+test('source and sheet handlers require explicit visible sheet and fresh header choice, and revalidate template indices',async()=>{
+ const book=bookWith('С заголовком',[['Имя','Телефон','Заметка'],['Анна','00123','Утром']]);
+ XLSX.utils.book_append_sheet(book,XLSX.utils.aoa_to_sheet([['Клиент','00125'],['Борис','00126']]),'Без заголовка');
+ XLSX.utils.book_append_sheet(book,XLSX.utils.aoa_to_sheet([['Скрыто','00000']]),'Скрытый');XLSX.utils.book_set_sheet_visibility(book,'Скрытый',1);
+ const first=await openDirectoryTable('test.XLSX',write(book),clientConfig,true);
+ assert.equal(first.source.format,'xlsx');if(first.source.format!=='xlsx')throw Error('wrong source');
+ assert.deepEqual(first.source.workbook.visibleSheets,['С заголовком','Без заголовка']);
+ assert.equal(first.source.table,null);assert.equal(first.source.sheet,'');assert.equal(first.config.hasHeader,null);
+ const hidden=selectDirectorySheet(first.source,'Скрытый',first.config,true);
+ assert.equal(hidden.source.table,null);assert.match(hidden.error,/лист/i);
+ const selected=selectDirectorySheet(first.source,'С заголовком',first.config,true);
+ assert.ok(selected.source.table);assert.equal(selected.config.hasHeader,null);
+ assert.equal(mappingFitsTable(selected.config,selected.source.table),true);
+ const store=await seed(),snapshot=await store.readDirectorySnapshot('client');
+ assert.throws(()=>previewDirectoryImport(snapshot,selected.source.table!,selected.config),/заголов/i);
+ const preview=previewDirectoryImport(snapshot,selected.source.table,{...selected.config,hasHeader:true});
+ assert.deepEqual(preview.rows.map(row=>[row.number,row.entry?.name]),[[2,'Анна']]);
+ const scheme=encodeMappingTemplate({...selected.config,hasHeader:true});assert.doesNotMatch(scheme,/Анна|00123|С заголовком/);
+ const second=selectDirectorySheet(selected.source,'Без заголовка',{...selected.config,hasHeader:true},true);
+ assert.ok(second.source.table);assert.equal(second.config.hasHeader,null);assert.equal(mappingFitsTable(second.config,second.source.table),false);
+ assert.throws(()=>previewDirectoryImport(snapshot,second.source.table!,{...second.config,hasHeader:false}),/столбцов/i);
+ const loaded=applyDirectoryTemplate(second.source,decodeMappingTemplate(scheme,'client'));
+ assert.equal(loaded.config.hasHeader,null);assert.equal(mappingFitsTable(loaded.config,loaded.source!.table!),false);
+ const repaired={...loaded.config,hasHeader:false,mapping:{name:0,phone:1}};
+ const both=previewDirectoryImport(snapshot,loaded.source!.table!,repaired);
+ assert.deepEqual(both.rows.map(row=>[row.number,row.entry?.name]),[[1,'Клиент'],[2,'Борис']]);
+ const csv=await openDirectoryTable('new.csv',bytes('Имя;Телефон;Заметка\nВера;00001;'),repaired,false);
+ assert.equal(csv.source.format,'csv');assert.equal(csv.config.hasHeader,null);assert.deepEqual(tableRows(csv.source.table!),[['Имя','Телефон','Заметка'],['Вера','00001','']]);
+ const single=await openDirectoryTable('new.xlsx',write(bookWith('Один',[['Имя'],['Галина']])),csv.config,false);
+ assert.equal(single.source.format,'xlsx');if(single.source.format!=='xlsx')throw Error('wrong source');
+ assert.equal(single.source.sheet,'Один');assert.equal(single.config.hasHeader,null);assert.deepEqual(tableRows(single.source.table!),[['Имя'],['Галина']]);
+ await assert.rejects(openDirectoryTable('bad.xlsx',bytes('Имя;Телефон'),clientConfig,false),/XLSX/);
+ await assert.rejects(openDirectoryTable('bad.xlsm',write(book),clientConfig,false),/XLSX/);
+ store.close();
+});
+
+test('same preview/append pipeline blocks mapped XLSX issues and booleans but preserves unmapped formulas, exact text and explicit zero format',async()=>{
+ const book=bookWith('Клиенты',[['Имя','Телефон','Заметка','Не используется'],['=текст',123,'Обычная',1],['Формула',42,'',0],['Булево',true,'',0],['Ошибка',7,'',0],['Текст','+7 00123','',0],['Длинный',1234567890123456,'',0]]);
+ const sheet=book.Sheets['Клиенты'];sheet.B2.z='00000';sheet.D2={t:'n',v:1,f:'1'};
+ sheet.B3={t:'n',v:42,f:'40+2'};sheet.B5={t:'e',v:7};
+ const selected=await openDirectoryTable('clients.xlsx',write(book),clientConfig,false);
+ const store=await seed();const before=await store.createLocalClient({businessId:'biz',id:'existing',name:'Старый',phone:'00123'},'existing-op');
+ const snapshot=await store.readDirectorySnapshot('client'),config={...selected.config,hasHeader:true};
+ const preview=previewDirectoryImport(snapshot,selected.source.table!,config);
+ assert.deepEqual(preview.rows.map(row=>row.number),[2,3,4,5,6,7]);
+ assert.equal(preview.rows[0].entry?.name,'=текст');assert.equal(preview.rows[0].entry&&'phone'in preview.rows[0].entry?preview.rows[0].entry.phone:null,'00123');
+ assert.ok(preview.rows[0].duplicates.length);assert.equal(preview.rows[0].error,'');
+ assert.match(preview.rows[1].error,/B3.*формул/i);assert.match(preview.rows[2].error,/B4.*логическ/i);
+ assert.match(preview.rows[3].error,/B5.*ошиб/i);assert.match(preview.rows[5].error,/B7.*числ/i);
+ assert.equal(preview.rows[4].entry&&'phone'in preview.rows[4].entry?preview.rows[4].entry.phone:null,'+7 00123');
+ assert.throws(()=>createAppendPlan(preview,{}));
+ assert.deepEqual(await store.listLocalClients(),[before]);
+ const decisions={2:'separate',3:'skip',4:'skip',5:'skip',7:'skip'} as const;
+ const plan=createAppendPlan(preview,decisions);
+ assert.equal((await store.appendDirectoryImport(plan)).count,2);assert.equal((await store.appendDirectoryImport(plan)).replayed,true);
+ assert.deepEqual(await store.readLocalClient('existing'),before);assert.equal((await store.listLocalClients()).length,3);
+ store.close();
+});
+
+test('catalog XLSX uses activity boolean only and prevents defaults from masking mapped error, distinguishes blank and zero, real export is read-only',async()=>{
+ const book=bookWith('Каталог',[['Название','Вид позиции','Единица','Активность','Себестоимость','Способ расчёта цены','Цена'],['Ноль','product','piece',false,0,'manual',null],['Пусто','service','service',true,null,'manual',0],['Ошибка','product','piece',true,1,'manual',2],['Неизвестный формат','product','piece',true,5,'manual',3]]);
+ const sheet=book.Sheets['Каталог'];sheet.E4={t:'n',v:1,f:'1'};sheet.E5.z='0%';
+ const source=await openDirectoryTable('catalog.xlsx',write(book),emptyImportConfig('catalog',';'),false);
+ const store=await seed(),snapshot=await store.readDirectorySnapshot('catalog');
+ const config:ImportConfig={...source.config,hasHeader:true,defaults:{active:true,priceMode:'manual'}};
+ const preview=previewDirectoryImport(snapshot,source.source.table!,config);
+ const first=preview.rows[0].entry,second=preview.rows[1].entry;
+ assert.ok(first&&'unitPrice'in first&&second&&'unitPrice'in second);
+ assert.equal(first.active,false);assert.equal(first.unitCost,0);assert.equal(first.unitPrice,null);
+ assert.equal(second.active,true);assert.equal(second.unitCost,null);assert.equal(second.unitPrice,0);
+ assert.match(preview.rows[2].error,/E4.*формул/i);assert.match(preview.rows[3].error,/E5.*формат/i);
+ const plan=createAppendPlan(preview,{4:'skip',5:'skip'});await store.appendDirectoryImport(plan);
+ const before=await store.exportBackup(2),entries=(await store.readDirectorySnapshot('catalog')).entries;
+ const file=await prepareDirectoryDownload('catalog',entries,'xlsx');
+ assert.equal(file.name,'catalog.xlsx');assert.match(file.type,/spreadsheetml.sheet/);assert.ok(file.data instanceof Uint8Array);
+ assert.deepEqual([...file.data.subarray(0,4)],[0x50,0x4b,0x03,0x04]);
+ const out=(await openDirectoryXlsx(file.data)).readSheet();
+ const byName=new Map(out.rows.slice(1).map(row=>[row[0],row]));
+ assert.equal(byName.get('Ноль')?.[4],'0');assert.equal(byName.get('Ноль')?.[6],'');
+ assert.equal(byName.get('Пусто')?.[4],'');assert.equal(byName.get('Пусто')?.[6],'0');
+ assert.deepEqual(await store.exportBackup(2),before);store.close();
+});
+
+test('CSV source delimiter and reusable template behavior still have an explicit header and protected export',async()=>{
+ const ambiguous=await openDirectoryTable('source.tsv',bytes('Клиент\nАнна'),clientConfig,false);
+ assert.equal(ambiguous.source.format,'csv');if(ambiguous.source.format!=='csv')throw Error('wrong source');
+ assert.equal(ambiguous.source.table,null);assert.match(ambiguous.error,/разделитель/i);
+ const chosen=selectCsvDelimiter(ambiguous.source,'\t',ambiguous.config,false);
+ assert.ok(chosen.source.table);assert.equal(chosen.config.hasHeader,null);
+ const loaded=applyDirectoryTemplate(chosen.source,{...clientConfig,delimiter:'\t',mapping:{name:0}});
+ assert.equal(loaded.config.hasHeader,null);
+ const store=await seed(),snapshot=await store.readDirectorySnapshot('client');
+ const preview=previewDirectoryImport(snapshot,loaded.source!.table!,{...loaded.config,hasHeader:false});
+ assert.deepEqual(preview.rows.map(row=>row.entry?.name),['Клиент','Анна']);
+ const entry=await store.createLocalClient({businessId:'biz',id:'one',name:'=текст',phone:'001'},'one-op');
+ const csv=await prepareDirectoryDownload('client',[entry],'csv');
+ assert.equal(csv.name,'clients.csv');assert.equal(typeof csv.data,'string');assert.match(csv.data as string,/"'=текст";"'001"/);
+ const xlsx=await prepareDirectoryDownload('client',[entry],'xlsx');
+ assert.ok(xlsx.data instanceof Uint8Array);const out=(await openDirectoryXlsx(xlsx.data)).readSheet();
+ assert.deepEqual(out.rows[1].slice(0,2),['=текст','001']);store.close();
+});
