@@ -148,13 +148,16 @@ export function orderDashboard(orders:readonly Order[],today:string){
  const deadlines=orderDeadlines(orders,today);
  return {openCount:deadlines.open.length,draftCount:orders.filter(o=>o.status==='draft').length,todayCount:deadlines.dueToday.length,overdueCount:deadlines.overdue.length,next:deadlines.next,finance:businessSummary(orders)};
 }
-export async function readScopedOrders(store:Pick<LocalStore,'listLocalOrders'|'readState'>,businessId:string):Promise<Order[]>{
- // The guarded order query validates receipts and scopes to the current workspace.
- // Check identity even for an empty list, and reject a workspace revision change during observation.
+export async function readScopedOrderSnapshot(store:Pick<LocalStore,'listLocalOrders'|'readState'>,businessId:string){
+ // The guarded query validates receipts and scopes to the current workspace.
+ // Check identity even for an empty list, and bind the display name to the same observation.
  const before=await store.readState();if(before.state.workspace?.id!==businessId)throw new Error('Отчёт относится к другому бизнесу.');
  const rows=await store.listLocalOrders(),after=await store.readState();
- if(after.state.workspace?.id!==businessId||before.revision!==after.revision)throw new Error('Рабочее пространство изменилось. Обновите отчёт.');
- return rows;
+ if(after.state.workspace?.id!==businessId||before.revision!==after.revision||before.state.workspace.name!==after.state.workspace.name)throw new Error('Рабочее пространство изменилось. Обновите отчёт.');
+ return {rows,businessName:after.state.workspace.name,workspaceRevision:after.revision};
+}
+export async function readScopedOrders(store:Pick<LocalStore,'listLocalOrders'|'readState'>,businessId:string):Promise<Order[]>{
+ return (await readScopedOrderSnapshot(store,businessId)).rows;
 }
 
 export type OrderIntent={readonly businessId:string;readonly orderId:string;readonly expectedRevision:number;readonly opId:string};

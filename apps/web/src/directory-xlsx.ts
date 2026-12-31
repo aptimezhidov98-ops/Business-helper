@@ -9,6 +9,9 @@ import type {DirectoryEntry} from './directory-view.ts';
 import type {DirectoryKind} from './directory-store.ts';
 import {verifyXlsxZip,checkGeneratedXlsxZip,XLSX_MAX_BYTES} from './xlsx-zip.ts';
 import {inspectOoxml,XLSX_MAX_ROWS,type OoxmlSheet,type RawXlsxCell} from './xlsx-ooxml.ts';
+import {FINANCE_ROW_HEADERS,financeRowAmounts} from './finance-view.ts';
+import {financeDocumentMetrics,FINANCE_DOCUMENT_SCOPE,FINANCE_DOCUMENT_LIMITS,type FinanceDocument} from './finance-document.ts';
+import {STATUS_LABEL} from './order-view.ts';
 
 export type XlsxCellKind='blank'|'text'|'number'|'zero-padded'|'boolean'|'issue';
 export type XlsxIssueReason='formula'|'error'|'number_format'|'ambiguous_number'|'unsupported_cell';
@@ -180,4 +183,30 @@ export function exportEstimateXlsx(s:EstimateSnapshot,businessName:string):Uint8
  XLSX.utils.book_append_sheet(book,positions,'Позиции');XLSX.utils.book_append_sheet(book,totals,'Итоги');XLSX.utils.book_append_sheet(book,zones,'Зоны');
  const bytes=new Uint8Array(XLSX.write(book,{type:'array',bookType:'xlsx',compression:true,bookSST:false}));
  checkGeneratedXlsxZip(bytes);return bytes;
+}
+
+/** Actual signed financial amounts; do not use the nonnegative order-price
+ * helper for margin. Exact large decimals remain literal strings. */
+function financeMoneyCell(value:number|null):ExportCell{
+ if(value===null)return stringCell('Неизвестно');
+ if(!Number.isSafeInteger(value))throw new Error('Сумма должна быть целым числом копеек.');
+ const n=BigInt(Math.abs(value)),raw=(value<0?'-':'')+(n/100n).toString()+'.'+(n%100n).toString().padStart(2,'0');
+ return decimalCell(raw,'0.00');
+}
+export function exportFinanceXlsx(document:FinanceDocument):Uint8Array{
+ const report=document.report;
+ if(report.rows.length>=XLSX_MAX_ROWS)throw tooLarge();
+ const summary:ExportCell[][]=[
+  [stringCell(document.title)],[stringCell('Бизнес'),stringCell(document.businessName)],[stringCell(FINANCE_DOCUMENT_SCOPE)],[stringCell(FINANCE_DOCUMENT_LIMITS)],
+  [stringCell('Подтверждённых заказов'),decimalCell(String(report.rows.length),'0')],[stringCell('Черновиков исключено'),decimalCell(String(report.draftCount),'0')],[],
+  ['Показатель','Сумма, ₽','Известный итог, ₽','Неизвестных заказов'].map(stringCell),
+ ];
+ for(const {label,amount} of financeDocumentMetrics(report))summary.push([stringCell(label),financeMoneyCell(amount.value),amount.unknownOrders>0&&amount.unknownOrders===report.rows.length?stringCell('Нет известных значений'):financeMoneyCell(amount.known),decimalCell(String(amount.unknownOrders),'0')]);
+ summary.push([stringCell('Маржа рассчитана только по заказам, в которых известны и стоимость выполненного, и расчётная себестоимость.')]);
+ const rows:ExportCell[][]=[FINANCE_ROW_HEADERS.map(stringCell)];
+ for(const row of report.rows)rows.push([stringCell(row.id),stringCell(row.title),stringCell(STATUS_LABEL[row.status]),...financeRowAmounts(row.summary).map(financeMoneyCell)]);
+ const book=XLSX.utils.book_new(),totals=XLSX.utils.aoa_to_sheet(summary),orders=XLSX.utils.aoa_to_sheet(rows);
+ totals['!cols']=[44,36,26,22].map(wch=>({wch}));orders['!cols']=[20,36,22,...Array(9).fill(22)].map(wch=>({wch}));
+ XLSX.utils.book_append_sheet(book,totals,'Итоги');XLSX.utils.book_append_sheet(book,orders,'Заказы');
+ const bytes=new Uint8Array(XLSX.write(book,{type:'array',bookType:'xlsx',compression:true,bookSST:false}));checkGeneratedXlsxZip(bytes);return bytes;
 }
