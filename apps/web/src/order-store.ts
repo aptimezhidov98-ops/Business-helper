@@ -7,9 +7,9 @@ import { snapshotClient,type ClientSnapshot } from '../../../packages/domain/src
 import { snapshotCatalogItem,type CatalogLineSnapshot } from '../../../packages/domain/src/catalog.ts';
 import { DIRECTORY_STORES,readValidatedDirectoryEntry } from './directory-store.ts';
 import {STOCK_STORE} from './stock-store.ts';
-import {executionAction,inspectStockEvent,storedOrderFingerprint,type StoredOrderEvent,type StockLineBinding,type ExpectedStockEffect,type CatalogEvidence} from './order-stock.ts';
+import {executionAction,inspectStockEvent,storedOrderFingerprint,normalizeOrderLocationSources,matchesOrderLocations,type LocationOrderCommand,type StoredOrderEvent,type StockLineBinding,type ExpectedStockEffect,type CatalogEvidence} from './order-stock.ts';
 import type {MaterialEvidence} from './material-order.ts';
-import type {StockLedgerV4} from '../../../packages/domain/src/stock.ts';
+import type {StockLedgerV5} from '../../../packages/domain/src/stock.ts';
 
 export const ORDER_STORE='orders';
 export const OPERATION_STORE='order_operations';
@@ -133,8 +133,8 @@ export function validateOrderArchive(businessId:string|null,records:readonly unk
  return {effects,hasScope,orderRevisions:orders};
 }
 
-export type OrderStockCommit={readonly record:RecordEnvelope;readonly receipt:Receipt;readonly ledgers:readonly StockLedgerV4[]};
-export type OrderStockCoordination={readonly record:RecordEnvelope;readonly order:Order;readonly next:Order;readonly scope:readonly StockLineBinding[]|undefined;readonly command:OrderCommand;readonly receipt:Receipt;readonly repeated:boolean};
+export type OrderStockCommit={readonly record:RecordEnvelope;readonly receipt:Receipt;readonly ledgers:readonly StockLedgerV5[]};
+export type OrderStockCoordination={readonly record:RecordEnvelope;readonly order:Order;readonly next:Order;readonly scope:readonly StockLineBinding[]|undefined;readonly command:LocationOrderCommand;readonly receipt:Receipt;readonly repeated:boolean};
 export type OrderStockAccess={readonly stores:readonly string[];coordinate(tx:IDBTransaction,read:TxContext['read'],request:OrderStockCoordination,done:(commit:OrderStockCommit|null)=>void):void};
 export function appendOrderEvent(record:RecordEnvelope,event:StoredOrderEvent,receipt:Receipt):OrderStockCommit{
  return {record:{...record,events:[...record.events,event],operationKeys:[...record.operationKeys,opKey(receipt.businessId,receipt.opId)]},receipt:{...receipt,fingerprint:storedOrderFingerprint(event)},ledgers:[]};
@@ -215,7 +215,7 @@ export type OrderDocumentSnapshot={readonly businessId:string;readonly businessN
 export type OrderListSnapshot={readonly businessId:string;readonly businessName:string;readonly workspaceRevision:number;readonly documentTemplate?:DocumentTemplate;readonly rows:readonly Order[]};
 export interface LocalOrderStore{
  createLocalOrder(input:OrderInput,opId:string,expectedAutomaticStage?:OrderStage|null):Promise<Order>;
- applyLocalOrder(command:OrderCommand):Promise<Order>;
+ applyLocalOrder(command:LocationOrderCommand):Promise<Order>;
  readLocalOrder(orderId:string):Promise<Order|null>;
  readLocalOrderDocumentSnapshot(orderId:string):Promise<OrderDocumentSnapshot>;
  listLocalOrders():Promise<Order[]>;
@@ -315,13 +315,13 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
   applyLocalOrder:async original=>{
    // A submitted receipt/refund keeps its exact operation and references even
    // if the caller changes an input object while IndexedDB is opening.
-   const payment=original?.action?.type==='receive'||original?.action?.type==='refund',priority=original?.action?.type==='set_priority',command=payment||priority?structuredClone(original):original;
+   const payment=original?.action?.type==='receive'||original?.action?.type==='refund',priority=original?.action?.type==='set_priority',command=payment||priority||original.locationSources!==undefined?structuredClone(original):original;
    const checkArchive=priority||payment&&Object.hasOwn(command.action,'payment');
    return run<Order>(true,(ctx,finish)=>{
    if(command.businessId!==ctx.businessId)throw new Error('Операция относится к другому бизнесу.');
    const orderId=id(command.orderId),opId=id(command.opId),action=normalizeOrderAction(command.action);
    if(action.type==='confirm'&&action.prepayment?.kind==='quick_sale')throw new Error('Быстрая продажа выполняется отдельной операцией.');
-   const normalized:OrderCommand={businessId:ctx.businessId,orderId,opId,expectedRevision:command.expectedRevision,action};
+   const normalized:LocationOrderCommand={businessId:ctx.businessId,orderId,opId,expectedRevision:command.expectedRevision,action,...(Object.hasOwn(command,'locationSources')?{locationSources:normalizeOrderLocationSources(command.locationSources)}:{})};if(normalized.locationSources&&!['fulfill_line','manufacture_line'].includes(action.type))throw integrityError();
    const receipt:Receipt={businessId:ctx.businessId,opId,orderId,kind:'command',fingerprint:orderActionFingerprint(action),revision:command.expectedRevision+1};
    ctx.read(ctx.operations.get([ctx.businessId,opId]),rawReceipt=>{
     // For stock-aware commands the full fingerprint also binds the persisted
@@ -344,6 +344,7 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
       finish(next);
      }
      if(repeated){
+      const prior=record.events.find(event=>event.opId===opId);if(!matchesOrderLocations(prior,normalized)||normalized.locationSources&&prior?.expectedRevision!==normalized.expectedRevision)throw integrityError();
       if(v2&&record.events.find(event=>event.opId===opId)?.expectedRevision!==normalized.expectedRevision)throw integrityError();
       if(next!==order)throw integrityError();
       if(withStock)stockAccess!.coordinate(ctx.transaction,ctx.read,needed,value=>{if(value!==null)throw integrityError();finish(order);});

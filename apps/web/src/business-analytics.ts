@@ -1,6 +1,6 @@
 import {applyOrderCommand,createOrder,type Order,type OrderLine,type Unit} from '../../../packages/domain/src/orders.ts';
 import {lineAmount} from '../../../packages/domain/src/money.ts';
-import {stockReturnExecutionDay,type StockLedgerV4} from '../../../packages/domain/src/stock.ts';
+import {stockReturnExecutionDay,type StockLedgerV5} from '../../../packages/domain/src/stock.ts';
 import {stockCivilDay} from '../../../packages/domain/src/stock-lots.ts';
 import {validateBackup,type FullBackup} from './local-backup.ts';
 import {orderExecutionDay} from './order-stock.ts';
@@ -28,7 +28,7 @@ export type AnalyticsFilter={readonly kind:'all_time'}|{readonly kind:'undated'}
 type Coverage={fulfillments:number;manufacture:number;cancellations:number;returns:number;payments:number};
 const blankCoverage=():Coverage=>({fulfillments:0,manufacture:0,cancellations:0,returns:0,payments:0});
 export type BusinessAnalytics={readonly businessId:string|null;readonly clientAssignment:'current_order';readonly groupKey:string|null;readonly groups:readonly AnalyticsGroup[];readonly cashScope:'all_orders'|'unallocated_for_group';readonly daily:readonly DailySales[];readonly scope:AnalyticsFilter['kind'];readonly period?:{readonly fromDay:string;readonly toDay:string};readonly undated:Readonly<Coverage>;readonly operations:Readonly<Coverage>;readonly sales:readonly AnalyticsSale[];readonly materials:readonly MaterialSpend[];readonly totals:{readonly fulfilledOrders:number;readonly grossSales:AnalyticsAmount;readonly estimatedCost:AnalyticsAmount;readonly estimatedMargin:AnalyticsAmount;readonly directCost:AnalyticsAmount;readonly materialCost:AnalyticsAmount;readonly returnedCost:AnalyticsAmount;readonly actualDirectMargin:AnalyticsAmount;readonly orderReceipts:number|null;readonly orderRefunds:number|null};readonly clients:{readonly distinctIdentifiedClients:number;readonly repeatClients:number;readonly identifiedFulfilledOrders:number;readonly anonymousFulfilledOrders:number};readonly createdCohorts:readonly {readonly createdDayUtc:string|null;readonly fulfilledOrders:number}[]};
-function facts(ledgers:readonly StockLedgerV4[],records:readonly RecordEnvelope[],accept:(day:string|null)=>boolean,undated:Coverage,operationsCount:Coverage,includeLine:(orderId:string,lineId:string)=>boolean){
+function facts(ledgers:readonly StockLedgerV5[],records:readonly RecordEnvelope[],accept:(day:string|null)=>boolean,undated:Coverage,operationsCount:Coverage,includeLine:(orderId:string,lineId:string)=>boolean){
  const direct=new Map<string,DirectFacts>(),returnedAll=new Set<string>(),materials:MaterialMovementFact[]=[],operations=new Map<string,RecordEnvelope['events'][number]>();
  for(const row of records)for(const e of row.events)operations.set(e.opId,e);
  for(const ledger of ledgers)for(const e of ledger.events){const a=e.action;if(a.type==='material_settle'&&a.actualMilli>0){const origin=operations.get(e.opId),op=origin?.action;if(!origin||origin.orderId!==a.orderId||!op||op.type!=='manufacture_line'&&op.type!=='fulfill_line')throw Error('Источник расхода материала не согласован.');const day=orderExecutionDay(origin);if(!includeLine(a.orderId,op.lineId)||!accept(day))continue;materials.push({executionDay:day,orderId:a.orderId,operationId:e.opId,producedLineId:op.lineId,catalogId:ledger.scope.catalogId,unit:ledger.scope.unit,quantityMilli:a.actualMilli,costKopecks:e.cost?.kind==='consume'?e.cost.totalKopecks:null,operation:op.type});continue;}
@@ -50,7 +50,7 @@ export function projectBusinessAnalytics(raw:unknown,filter:AnalyticsFilter={kin
 export function projectValidatedBusinessAnalytics(archive:FullBackup,filter:AnalyticsFilter={kind:'all_time'},groupKey:string|null=null):BusinessAnalytics{
  if(filter.kind==='period'){stockCivilDay(filter.fromDay);stockCivilDay(filter.toDay);if(filter.fromDay>filter.toDay)throw Error('Начало периода позже окончания.');}else if(filter.kind!=='all_time'&&filter.kind!=='undated')throw Error('Неизвестный период аналитики.');
  const accept=(day:string|null)=>filter.kind==='all_time'||(filter.kind==='undated'?day===null:day!==null&&day>=filter.fromDay&&day<=filter.toDay),undated=blankCoverage(),operationsCount=blankCoverage();
- const records=archive.orders as RecordEnvelope[],ledgers:readonly StockLedgerV4[]=archive.formatVersion===2?[]:archive.stockLedgers;
+ const records=archive.orders as RecordEnvelope[],ledgers:readonly StockLedgerV5[]=archive.formatVersion===2?[]:archive.stockLedgers;
  // Replay once per order and build stable identity indexes for both stock and
  // order events. Never classify by a name or assume the current catalog kind.
  const orders=records.map(record=>({record,order:record.events.reduce((previous,e)=>applyOrderCommand(previous,e),createOrder(record.initial))})),lineGroups=new Map<string,string>(),groupRows=new Map<string,{key:string;catalogId:string|null;manualOrderId?:string;manualLineId?:string;labels:Set<string>;unit:Unit}>();

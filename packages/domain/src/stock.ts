@@ -1,3 +1,4 @@
+import {LocationAuthority,StockLocationProjection,normalizeLocationAction,normalizeLocationEvidence,attestLocationPins,type StockLocation,type LocationEnable,type LocationTransfer,type LocationEvidence,type LocationSummary,type LocationAllocation} from './stock-locations.ts';
 import {StockCostProjection,costTotal,normalizeStockCostAction,normalizeStockCostEvidence,type StockCostEnable,type StockCostChange,type StockCostEvidence,type StockCostSummary,type StockCostSlice,type CostLotPortion} from './stock-actual-cost.ts';
 import {applyLotEvidence,eligibleStockLots,eligibleStockLotsAtDays,lotSummary,normalizeExpiryEnable,normalizeLotEvidence,selectFefo,startLots,stockCivilDay,type StockLot,type StockLotEvidence,type StockExpiryEnable,type StockExpirySummary,type LotProjection} from './stock-lots.ts';
 import {nonNegativeInteger,positiveInteger,sumIntegers} from './money.ts';
@@ -43,7 +44,11 @@ export type StockActionV4=StockActionV3|StockCostEnable|StockCostChange;
 export type StockCommandV4=Omit<StockCommandV3,'action'>&{readonly action:StockActionV4;readonly cost?:StockCostEvidence;readonly executionDay?:string};
 export type StockEventV4=Omit<StockEventV3,'action'>&{readonly action:StockActionV4;readonly cost?:StockCostEvidence;readonly executionDay?:string};
 export type StockLedgerV4={readonly scope:StockScope;readonly events:readonly StockEventV4[]};
-export function stockReturnExecutionDay(event:StockEventV4):string|null{return event.action.type==='return'?event.executionDay??event.lot?.day??null:null;}
+export type StockActionV5=StockActionV4|LocationEnable|LocationTransfer;
+export type StockCommandV5=Omit<StockCommandV4,'action'>&{readonly action:StockActionV5;readonly location?:LocationEvidence;readonly directoryRevision?:number};
+export type StockEventV5=Omit<StockEventV4,'action'>&{readonly action:StockActionV5;readonly location?:LocationEvidence;readonly directoryRevision?:number};
+export type StockLedgerV5={readonly scope:StockScope;readonly events:readonly StockEventV5[]};
+export function stockReturnExecutionDay(event:StockEventV5):string|null{return event.action.type==='return'?event.executionDay??event.lot?.day??null:null;}
 
 export type StockReservation={
  readonly orderId:string;readonly lineId:string;readonly catalogVersion:number;readonly confirmSequence:number;
@@ -62,6 +67,7 @@ export type MaterialReservation={
 export type StockSummaryV2=Omit<StockSummary,'reservations'> & {readonly reservations:readonly (StockReservation|MaterialReservation)[]};
 export type StockSummaryV3=StockSummaryV2&{readonly expiry?:StockExpirySummary};
 export type StockSummaryV4=StockSummaryV3&{readonly cost?:StockCostSummary};
+export type StockSummaryV5=StockSummaryV4&{readonly locations?:LocationSummary};
 const PHYSICAL_UNITS:readonly StockUnit[]=['piece','kg','g','liter','meter'];
 function id(value:unknown):string{
  if(typeof value!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(value))throw new Error('Некорректный идентификатор склада.');
@@ -331,7 +337,7 @@ function summarize(state:Projection,revision:number):StockSummaryV2{if(!state.op
 }
 
 export function stockSummary(ledger:StockLedger):StockSummary{return summary(ledger,false);}
-export function stockSummaryV2(ledger:StockLedgerV4):StockSummaryV2{return summary(ledger as StockLedgerV2,true);}
+export function stockSummaryV2(ledger:StockLedgerV5):StockSummaryV2{return summary(ledger as StockLedgerV2,true);}
 /** Historical aggregate balances from one validated replay, without storing
  * repeated arrays of reservations or reparsing every event prefix. */
 export function stockPurchaseBalancesAt(ledger:StockLedgerV2,revisions:ReadonlySet<number>):ReadonlyMap<number,Pick<StockSummaryV2,'availableMilli'|'shortMilli'>>{
@@ -372,7 +378,7 @@ export function applyStockCommandV3(ledger:StockLedgerV3,command:StockCommandV3)
  if(previous!==undefined){if(previous!==key)throw Error('Идентификатор операции склада уже занят другими данными.');return ledger;}
  if(expected!==ledger.events.length)throw Error('Версия склада изменилась. Проверьте текущие данные.');const revision=positiveInteger(ledger.events.length+1,'Версия склада');reduceV3(state,scope,action,revision,opId,lot);return {scope,events:[...ledger.events,{opId,revision,fingerprint:key,action,...(lot?{lot}:{})}]};
 }
-export function stockSummaryV3(ledger:StockLedgerV4,asOfDay?:string):StockSummaryV3{if(asOfDay!==undefined)stockCivilDay(asOfDay);const state=replayV3(ledger as StockLedgerV3);if(!state.lots)return summarize(state.aggregate,ledger.events.length);const expiry=lotSummary(state.lots,stockCivilDay(asOfDay));state.aggregate.eligible=expiry.eligibleMilli;return {...summarize(state.aggregate,ledger.events.length),expiry};}
+export function stockSummaryV3(ledger:StockLedgerV5,asOfDay?:string):StockSummaryV3{if(asOfDay!==undefined)stockCivilDay(asOfDay);const state=replayV3(ledger as StockLedgerV3);if(!state.lots)return summarize(state.aggregate,ledger.events.length);const expiry=lotSummary(state.lots,stockCivilDay(asOfDay));state.aggregate.eligible=expiry.eligibleMilli;return {...summarize(state.aggregate,ledger.events.length),expiry};}
 export function planStockFefo(ledger:StockLedgerV3,day:string,quantityMilli:number):StockLot[]{const state=replayV3(ledger);if(!state.lots)throw Error('Учёт сроков не включён.');return selectFefo(state.lots,day,quantityMilli);}
 export function stockReturnLots(ledger:StockLedgerV3,orderId:string,lineId:string):{lots:StockLot[];legacyMilli:number}|undefined{
  const state=replayV3(ledger);if(!state.lots)return undefined;const key=lineKey(orderId,lineId);return {lots:[...(state.issued.get(key)?.values()??[])].filter(r=>r.returnableMilli>0).map(r=>({...r.lot,quantityMilli:r.returnableMilli})),legacyMilli:state.legacyReturnable.get(key)??0};
@@ -447,15 +453,15 @@ export function applyStockCommandV4(ledger:StockLedgerV4,command:StockCommandV4)
 /** Plan evidence before a new operation. Explicit actual cost is only allowed
  * on an acquisition, never on a consumption, return, or administrative event.
  * The committed event retains this exact evidence for idempotent retry. */
-export function stockCostEvidenceFor(ledger:StockLedgerV4,command:StockCommandV3,actual?:number|null):StockCostEvidence|undefined{
- const state=replayV4(ledger),scope=scopeOf(ledger.scope),normalized=commandV4(scope,command);if(normalized.expected!==ledger.events.length||state.stock.aggregate.operations.has(normalized.opId)||normalized.action.type==='cost_enable'||normalized.action.type==='cost_method'||normalized.cost)throw Error('Версия склада изменилась. Проверьте текущие данные.');
+export function stockCostEvidenceFor(ledger:StockLedgerV5,command:StockCommandV3,actual?:number|null):StockCostEvidence|undefined{
+ const state=replayV4(ledger as StockLedgerV4),scope=scopeOf(ledger.scope),normalized=commandV4(scope,command);if(normalized.expected!==ledger.events.length||state.stock.aggregate.operations.has(normalized.opId)||normalized.action.type==='cost_enable'||normalized.action.type==='cost_method'||normalized.cost)throw Error('Версия склада изменилась. Проверьте текущие данные.');
  const before=state.stock.aggregate.physical;reduceV3(state.stock,scope,normalized.action,normalized.expected+1,normalized.opId,normalized.lot);const after=state.stock.aggregate.physical;
  if(!state.cost){if(actual!==undefined)throw Error('Сначала включите фактическую себестоимость.');return undefined;}
  if(actual!==undefined&&(after<=before||normalized.action.type==='return'))throw Error('Фактическая сумма вводится только для прихода или увеличения остатка.');
  const amount=actual===undefined||actual===null?null:nonNegativeInteger(actual,'Фактическая сумма');return projectCost(state.cost,normalized.action,normalized.lot,before,after,amount);
 }
-export function stockSummaryV4(ledger:StockLedgerV4,asOfDay?:string):StockSummaryV4{
- if(asOfDay!==undefined)stockCivilDay(asOfDay);const state=replayV4(ledger),stock=state.stock,expiry=stock.lots?lotSummary(stock.lots,stockCivilDay(asOfDay)):undefined;if(expiry)stock.aggregate.eligible=expiry.eligibleMilli;
+export function stockSummaryV4(ledger:StockLedgerV5,asOfDay?:string):StockSummaryV4{
+ if(asOfDay!==undefined)stockCivilDay(asOfDay);const state=replayV4(ledger as StockLedgerV4),stock=state.stock,expiry=stock.lots?lotSummary(stock.lots,stockCivilDay(asOfDay)):undefined;if(expiry)stock.aggregate.eligible=expiry.eligibleMilli;
  return {...summarize(stock.aggregate,ledger.events.length),...(expiry?{expiry}:{}),...(state.cost?{cost:state.cost.summary()}:{})};
 }
 export function stockLedgerExpiryDayV4(ledger:StockLedgerV4):string|undefined{
@@ -471,9 +477,67 @@ export function stockReturnLotsV4(ledger:StockLedgerV4,orderId:string,lineId:str
 }
 export function stockPlanningFactsAtV4(ledger:StockLedgerV4,points:readonly StockBalancePoint[]):ReadonlyMap<string,StockPlanningFacts>{return planningFacts(ledger.events.length,points,observe=>{replayV4(ledger,(revision,state)=>observe(revision,state.stock));});}
 export function stockPurchaseBalancesAtV4(ledger:StockLedgerV4,points:readonly StockBalancePoint[]):ReadonlyMap<string,Pick<StockPlanningFacts,'availableMilli'|'shortMilli'>>{return new Map([...stockPlanningFactsAtV4(ledger,points)].map(([key,{availableMilli,shortMilli}])=>[key,{availableMilli,shortMilli}]));}
-export function stockActualCostAtV4(ledger:StockLedgerV4,revisions:ReadonlySet<number>):ReadonlyMap<number,StockCostSummary|null>{
- const result=new Map<number,StockCostSummary|null>();for(const rev of revisions)if(!Number.isSafeInteger(rev)||rev<1||rev>ledger.events.length)throw Error('Некорректная версия склада.');replayV4(ledger,(revision,state)=>{if(revisions.has(revision))result.set(revision,state.cost?.summary()??null);});return result;
+export function stockActualCostAtV4(ledger:StockLedgerV5,revisions:ReadonlySet<number>):ReadonlyMap<number,StockCostSummary|null>{
+ const result=new Map<number,StockCostSummary|null>();for(const rev of revisions)if(!Number.isSafeInteger(rev)||rev<1||rev>ledger.events.length)throw Error('Некорректная версия склада.');replayV4(ledger as StockLedgerV4,(revision,state)=>{if(revisions.has(revision))result.set(revision,state.cost?.summary()??null);});return result;
 }
+// V5 keeps the complete V4 reducer and fingerprints unchanged for old events.
+// A transfer changes only the ephemeral place partition, never stock/cost counters.
+type ProjectionV5=ProjectionV4&{locations:StockLocationProjection|null};
+function isLocationAction(a:StockActionV5):a is LocationEnable|LocationTransfer{return a.type==='location_enable'||a.type==='location_transfer';}
+function commandV5(scope:StockScope,command:StockCommandV5){
+ const hasLocation=Object.hasOwn(command,'location'),location=hasLocation?normalizeLocationEvidence(command.location,scope.unit):undefined,hasDirectoryRevision=Object.hasOwn(command,'directoryRevision'),directoryRevision=hasDirectoryRevision?nonNegativeInteger(command.directoryRevision as number,'Версия мест хранения'):undefined;if(hasDirectoryRevision&&!hasLocation&&!isLocationAction(command.action))throw Error('Версия мест без движения мест хранения.');
+ if(!exact(command,['businessId','catalogId','unit','opId','expectedRevision','action',...(Object.hasOwn(command,'lot')?['lot']:[]),...(Object.hasOwn(command,'cost')?['cost']:[]),...(Object.hasOwn(command,'executionDay')?['executionDay']:[]),...(hasLocation?['location']:[]),...(hasDirectoryRevision?['directoryRevision']:[])]))throw Error('Некорректная команда склада.');
+ if(isLocationAction(command.action)){
+  if(hasLocation||Object.hasOwn(command,'lot')||Object.hasOwn(command,'cost')||Object.hasOwn(command,'executionDay'))throw Error('Перемещение места не является приходом, расходом или возвратом.');sameScope(scope,command);
+  const opId=id(command.opId),expected=nonNegativeInteger(command.expectedRevision,'Версия склада'),action=normalizeLocationAction(command.action,scope.unit),key=JSON.stringify([scope.businessId,scope.catalogId,scope.unit,opId,action,{locationVersion:1,...(directoryRevision!==undefined?{directoryRevision}:{})}]);return {opId,expected,action,directoryRevision,location:undefined,lot:undefined,cost:undefined,executionDay:undefined,key};
+ }
+ const {location:_,directoryRevision:__,...base}=command;const normalized=commandV4(scope,base as StockCommandV4),key=location?JSON.stringify([...JSON.parse(normalized.key),{location,...(directoryRevision!==undefined?{directoryRevision}:{})}]):normalized.key;return {...normalized,location,directoryRevision,key};
+}
+export function stockCommandFingerprintV5(scope:StockScope,command:StockCommandV5):string{return commandV5(scopeOf(scope),command).key;}
+function applyLocationEvidence(state:ProjectionV5,action:StockActionV4,location:LocationEvidence|undefined,lot:StockLotEvidence|undefined){
+ const {locations,stock}=state;if(!locations){if(location)throw Error('Сначала включите учёт мест хранения.');return;}
+ const physical=stock.aggregate.physical,lots=stock.lots?.lots.values()??null;
+ if(action.type==='expiry_enable'){if(!location)throw Error('Укажите партии для каждого места хранения.');locations.classify(location);locations.assertAgainst(physical,lots);return;}
+ if(action.type==='adjust'){if(!location)throw Error('Укажите место фактического пересчёта.');locations.countPlace(location,stock.lots!==null);locations.assertAgainst(physical,lots);return;}
+ const adding=action.type==='intake'||action.type==='purchase_intake'||action.type==='return',taking=action.type==='writeoff'||action.type==='fulfill'||action.type==='material_settle'&&action.actualMilli>0;
+ if(adding||taking){if(!location)throw Error('Укажите фактическое место движения товара.');locations.movement(location,adding?'add':'take',action.type==='material_settle'?action.actualMilli:action.quantityMilli,lot?.lots??null);}
+ else if(location)throw Error('Места хранения не меняются данной операцией.');locations.assertTotal(physical);
+}
+function reduceV5(state:ProjectionV5,scope:StockScope,action:StockActionV5,revision:number,opId:string,lot?:StockLotEvidence,cost?:StockCostEvidence,location?:LocationEvidence){
+ if(action.type==='location_enable'){if(state.locations||!state.stock.aggregate.opened)throw Error('Учёт мест можно включить только один раз для открытого склада.');state.locations=new StockLocationProjection(state.stock.aggregate.physical,state.stock.lots?.lots.values()??null);return;}
+ if(action.type==='location_transfer'){if(!state.locations)throw Error('Сначала включите учёт мест хранения.');state.locations.transfer(action);state.locations.assertTotal(state.stock.aggregate.physical);return;}
+ reduceV4(state,scope,action,revision,opId,lot,cost);applyLocationEvidence(state,action,location,lot);
+}
+function replayV5(ledger:StockLedgerV5,authority:LocationAuthority,observe?:(revision:number,state:ProjectionV5)=>void):ProjectionV5{
+ if(!exact(ledger,['scope','events'])||!Array.isArray(ledger.events)||Object.keys(ledger.events).length!==ledger.events.length)throw Error('Некорректная история склада.');const scope=scopeOf(ledger.scope),state:ProjectionV5={stock:initializeV3(),cost:null,locations:null};let directoryRevision=0,archiveIndex=0;
+ for(const [index,event] of ledger.events.entries()){
+  const {revision,fingerprint,...body}=event;if(!exact(event,['opId','revision','fingerprint','action',...(Object.hasOwn(event,'lot')?['lot']:[]),...(Object.hasOwn(event,'cost')?['cost']:[]),...(Object.hasOwn(event,'executionDay')?['executionDay']:[]),...(Object.hasOwn(event,'location')?['location']:[]),...(Object.hasOwn(event,'directoryRevision')?['directoryRevision']:[])])||revision!==index+1)throw Error('Нарушена последовательность операций склада.');
+  const n=commandV5(scope,{...scope,...body,expectedRevision:index});if(state.stock.aggregate.operations.has(n.opId)||fingerprint!==n.key||n.location&&JSON.stringify(n.location)!==JSON.stringify(event.location)||isLocationAction(n.action)&&JSON.stringify(n.action)!==JSON.stringify(event.action))throw Error('История операций склада не согласована.');
+  const bearing=!!n.location||isLocationAction(n.action);if(bearing!==(n.directoryRevision!==undefined))throw Error('Отсутствует версия истории мест хранения.');if(n.directoryRevision!==undefined){if(n.directoryRevision<directoryRevision)throw Error('Версия мест хранения не может уменьшаться.');directoryRevision=n.directoryRevision;archiveIndex=authority.advanceArchives(archiveIndex,directoryRevision,id=>state.locations?.occupied(id)??false);}attestLocationPins(isLocationAction(n.action)?n.action:undefined,n.location,authority,false,n.directoryRevision);reduceV5(state,scope,n.action,revision,n.opId,n.lot,n.cost,n.location);state.stock.aggregate.operations.set(n.opId,n.key);observe?.(revision,state);
+ }
+ authority.advanceArchives(archiveIndex,authority.length,id=>state.locations?.occupied(id)??false);state.locations?.assertAgainst(state.stock.aggregate.physical,state.stock.lots?.lots.values()??null);state.locations?.assertCurrent(authority);return state;
+}
+export function applyStockCommandV5(ledger:StockLedgerV5,command:StockCommandV5,places:readonly StockLocation[]=[]):StockLedgerV5{
+ const scope=scopeOf(ledger.scope),authority=new LocationAuthority(scope.businessId,places),state=replayV5(ledger,authority),bearing=!!command.location||isLocationAction(command.action),priorEvent=ledger.events.find(e=>e.opId===command.opId),stamp=bearing?(priorEvent?priorEvent.directoryRevision:authority.length):undefined;if(Object.hasOwn(command,'directoryRevision')&&command.directoryRevision!==stamp)throw Error('Версия мест хранения изменилась.');const n=commandV5(scope,{...command,...(stamp!==undefined?{directoryRevision:stamp}:{})}),previous=state.stock.aggregate.operations.get(n.opId);
+ if(previous!==undefined){if(previous!==n.key||(n.location||isLocationAction(n.action))&&ledger.events.find(e=>e.opId===n.opId)?.revision!==n.expected+1)throw Error('Идентификатор операции склада уже занят другими данными.');return ledger;}
+ if(n.expected!==ledger.events.length)throw Error('Версия склада изменилась. Проверьте текущие данные.');const revision=positiveInteger(ledger.events.length+1,'Версия склада');attestLocationPins(isLocationAction(n.action)?n.action:undefined,n.location,authority,true,n.directoryRevision);reduceV5(state,scope,n.action,revision,n.opId,n.lot,n.cost,n.location);state.locations?.assertAgainst(state.stock.aggregate.physical,state.stock.lots?.lots.values()??null);state.locations?.assertCurrent(authority);
+ return {scope,events:[...ledger.events,{opId:n.opId,revision,fingerprint:n.key,action:n.action,...(n.lot?{lot:n.lot}:{}),...(n.cost?{cost:n.cost}:{}),...(n.executionDay?{executionDay:n.executionDay}:{}),...(n.location?{location:n.location}:{}),...(n.directoryRevision!==undefined?{directoryRevision:n.directoryRevision}:{})}]};
+}
+export function stockCostEvidenceForV5(ledger:StockLedgerV5,command:StockCommandV5,places:readonly StockLocation[]=[],actual?:number|null):StockCostEvidence|undefined{
+ const scope=scopeOf(ledger.scope),authority=new LocationAuthority(scope.businessId,places),state=replayV5(ledger,authority),n=commandV5(scope,command);if(n.expected!==ledger.events.length||state.stock.aggregate.operations.has(n.opId)||isLocationAction(n.action)||n.action.type==='cost_enable'||n.action.type==='cost_method'||n.cost)throw Error('Версия склада изменилась. Проверьте текущие данные.');attestLocationPins(undefined,n.location,authority,true);
+ const before=state.stock.aggregate.physical;reduceV3(state.stock,scope,n.action,n.expected+1,n.opId,n.lot);const after=state.stock.aggregate.physical;applyLocationEvidence(state,n.action,n.location,n.lot);state.locations?.assertAgainst(after,state.stock.lots?.lots.values()??null);state.locations?.assertCurrent(authority);
+ if(!state.cost){if(actual!==undefined)throw Error('Сначала включите фактическую себестоимость.');return undefined;}if(actual!==undefined&&(after<=before||n.action.type==='return'))throw Error('Фактическая сумма вводится только для прихода или увеличения остатка.');return projectCost(state.cost,n.action,n.lot,before,after,actual===undefined||actual===null?null:nonNegativeInteger(actual,'Фактическая сумма'));
+}
+export function stockSummaryV5(ledger:StockLedgerV5,places:readonly StockLocation[]=[],asOfDay?:string):StockSummaryV5{
+ if(asOfDay!==undefined)stockCivilDay(asOfDay);const state=replayV5(ledger,new LocationAuthority(ledger.scope.businessId,places)),stock=state.stock,expiry=stock.lots?lotSummary(stock.lots,stockCivilDay(asOfDay)):undefined;if(expiry)stock.aggregate.eligible=expiry.eligibleMilli;return {...summarize(stock.aggregate,ledger.events.length),...(expiry?{expiry}:{}),...(state.cost?{cost:state.cost.summary()}:{}),...(state.locations?{locations:state.locations.summary()}:{})};
+}
+export function planStockLotsV5(ledger:StockLedgerV5,places:readonly StockLocation[],day:string,quantityMilli:number):StockLot[]{const state=replayV5(ledger,new LocationAuthority(ledger.scope.businessId,places)).stock;if(!state.lots)throw Error('Учёт сроков не включён.');return selectFefo(state.lots,day,quantityMilli);}
+export function planStockFefoV5(ledger:StockLedgerV5,places:readonly StockLocation[],day:string,quantityMilli:number):LocationAllocation[]{const authority=new LocationAuthority(ledger.scope.businessId,places),state=replayV5(ledger,authority);if(!state.locations)throw Error('Учёт мест хранения не включён.');stockCivilDay(day);quantity(quantityMilli,scopeOf(ledger.scope),true);return state.stock.lots?state.locations.plan(selectFefo(state.stock.lots,day,quantityMilli),authority):state.locations.planUntracked(quantityMilli,authority);}
+export function stockLedgerExpiryDayV5(ledger:StockLedgerV5):string|undefined{for(let i=ledger.events.length-1;i>=0;i--){const event=ledger.events[i];if(isLocationAction(event.action)||event.action.type==='cost_enable'||event.action.type==='cost_method')continue;return event.action.type==='expiry_enable'?event.action.day:event.lot?.day;}return undefined;}
+export function stockLedgerCostMethodV5(ledger:StockLedgerV5):import('./stock-actual-cost.ts').StockCostMethod|undefined{for(let i=ledger.events.length-1;i>=0;i--){const event=ledger.events[i];if(event.action.type==='cost_enable'||event.action.type==='cost_method')return event.action.method;if(event.cost)return event.cost.method;}return undefined;}
+export function stockReturnLotsV5(ledger:StockLedgerV5,places:readonly StockLocation[],orderId:string,lineId:string):{lots:StockLot[];legacyMilli:number}|undefined{const state=replayV5(ledger,new LocationAuthority(ledger.scope.businessId,places)).stock;if(!state.lots)return undefined;const key=lineKey(orderId,lineId);return {lots:[...(state.issued.get(key)?.values()??[])].filter(r=>r.returnableMilli>0).map(r=>({...r.lot,quantityMilli:r.returnableMilli})),legacyMilli:state.legacyReturnable.get(key)??0};}
+export function stockActualCostAtV5(ledger:StockLedgerV5,places:readonly StockLocation[],revisions:ReadonlySet<number>):ReadonlyMap<number,StockCostSummary|null>{const result=new Map<number,StockCostSummary|null>();for(const rev of revisions)if(!Number.isSafeInteger(rev)||rev<1||rev>ledger.events.length)throw Error('Некорректная версия склада.');replayV5(ledger,new LocationAuthority(ledger.scope.businessId,places),(revision,state)=>{if(revisions.has(revision))result.set(revision,state.cost?.summary()??null);});return result;}
+export function stockPlanningFactsAtV5(ledger:StockLedgerV5,places:readonly StockLocation[],points:readonly StockBalancePoint[]):ReadonlyMap<string,StockPlanningFacts>{return planningFacts(ledger.events.length,points,observe=>{replayV5(ledger,new LocationAuthority(ledger.scope.businessId,places),(revision,state)=>observe(revision,state.stock));});}
 /** The total is the explicitly agreed, already representable material plan.
  * The caller supplies cumulative output closed by production/unmade
  * cancellation, not shipment of already manufactured output. The delta of

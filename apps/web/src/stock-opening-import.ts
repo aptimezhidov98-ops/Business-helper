@@ -1,4 +1,4 @@
-import {createStockLedger,applyStockCommandV2,type StockCommand,type StockLedgerV4,type StockUnit} from '../../../packages/domain/src/stock.ts';
+import {createStockLedger,applyStockCommandV2,type StockCommand,type StockLedgerV5,type StockUnit} from '../../../packages/domain/src/stock.ts';
 import {nonNegativeInteger} from '../../../packages/domain/src/money.ts';
 import type {CatalogItem} from '../../../packages/domain/src/catalog.ts';
 import {UNITS} from './order-view.ts';
@@ -101,7 +101,7 @@ function openingCommands(plan:StockOpeningPlan,digest:string):StockCommand[]{
 }
 /** Use existing immutable opening events as receipts; no separate import
  * registry or stock overwrite. A mixed or conflicting retry fails closed. */
-export function openingImportReceipt(plan:StockOpeningPlan,digest:string,businessId:string|null,ledgers:readonly StockLedgerV4[]):'committed'|'absent'|'conflict'{
+export function openingImportReceipt(plan:StockOpeningPlan,digest:string,businessId:string|null,ledgers:readonly StockLedgerV5[]):'committed'|'absent'|'conflict'{
  validatePlan(plan);if(plan.businessId!==businessId)throw new StockOpeningConflictError();
  const existing=new Map(ledgers.map(ledger=>[ledger.scope.catalogId,ledger])),prefix=OPENING_PREFIX+plan.batchId+'_',commands=openingCommands(plan,digest);
  // Recognize batch membership independently from its digest, so a change
@@ -111,13 +111,13 @@ export function openingImportReceipt(plan:StockOpeningPlan,digest:string,busines
  if(prior.length!==commands.length)return 'conflict';
  try{return commands.every(command=>stockReceiptStatus(existing.get(command.catalogId)??null,command)==='committed')?'committed':'conflict';}catch{return 'conflict';}
 }
-export function projectStockOpening(plan:StockOpeningPlan,digest:string,businessId:string|null,generation:number,catalog:ReadonlyMap<string,CatalogItem>,ledgers:readonly StockLedgerV4[]):{added:readonly StockLedgerV4[];result:StockOpeningResult}{
+export function projectStockOpening(plan:StockOpeningPlan,digest:string,businessId:string|null,generation:number,catalog:ReadonlyMap<string,CatalogItem>,ledgers:readonly StockLedgerV5[]):{added:readonly StockLedgerV5[];result:StockOpeningResult}{
  const receipt=openingImportReceipt(plan,digest,businessId,ledgers);
  if(receipt==='conflict')throw new StockOpeningConflictError();
  if(receipt==='committed')return {added:[],result:{count:plan.entries.length,replayed:true}};
  if(plan.generation!==generation)throw new StockOpeningConflictError();
  const existing=new Map(ledgers.map(ledger=>[ledger.scope.catalogId,ledger])),commands=openingCommands(plan,digest);
- const added:StockLedgerV4[]=[];
+ const added:StockLedgerV5[]=[];
  const names=new Map<string,number>();for(const item of catalog.values())if(item.kind==='product'&&PHYSICAL.includes(item.unit as StockUnit)){const key=JSON.stringify([item.name,item.unit]);names.set(key,(names.get(key)??0)+1);}
  for(const [index,entry] of plan.entries.entries()){
   const item=catalog.get(entry.catalogId);

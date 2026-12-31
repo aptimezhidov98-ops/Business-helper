@@ -1,3 +1,4 @@
+import {locationRecords,type StockLocation} from '../../../packages/domain/src/stock-locations.ts';
 import {createSupplier,type Supplier,type SupplierInput,type SupplierEditInput} from '../../../packages/domain/src/suppliers.ts';
 import type {TransactionGuard,DirectoryReplacementPin,DirectoryReplacementBackupAccess} from './local-backup.ts';
 import type {CostingRef} from './costing-store.ts';
@@ -228,7 +229,7 @@ export function createDirectoryStores(db:IDBDatabase){
  }
 }
 type TxContext={
- businessId:string;records:IDBObjectStore;operations:IDBObjectStore;
+ businessId:string;records:IDBObjectStore;operations:IDBObjectStore;places?:readonly StockLocation[];
  read:<T>(request:IDBRequest<T>,success:(value:T)=>void)=>void;
 };
 type Loaded<K extends Kind>={envelope:Envelope;entry:EntryByKind[K]};
@@ -267,7 +268,7 @@ export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=
    tx.onabort=()=>reject(failure??tx.error??new Error('Сохранение прервано.'));
    const start=()=>read(tx.objectStore(WORKSPACE).get('current'),raw=>{
     const businessId=readWorkspaceId(raw);
-    work({businessId,records,operations,read},value=>{result=value;completed=true;});
+    work({businessId,records,operations,read,places:locationRecords((raw as {state?:import('../../../packages/domain/src/workspace.ts').WorkspaceState})?.state?.workspace?.stockLocations)},value=>{result=value;completed=true;});
    });
    if(guard)guard(tx,read,start);else start();
   });
@@ -275,7 +276,7 @@ export function makeDirectoryStore(db:IDBDatabase,readWorkspaceId:(raw:unknown)=
  function checkStockChange(ctx:TxContext,previous:Entry|null,next:Entry,done:()=>void):void{
   if(!('priceRule'in next)){done();return;}
   ctx.read(ctx.records.transaction.objectStore(STOCK_STORE).get([next.businessId,next.id]),raw=>{
-   assertStockCatalogChange(raw,previous&&'priceRule'in previous?previous:null,next);done();
+   assertStockCatalogChange(raw,previous&&'priceRule'in previous?previous:null,next,ctx.places);done();
   });
  }
  function mutate<K extends Kind>(kind:K,input:InputByKind[K],opId:string,mode:'create'|'edit',revision?:number,supplierGeneration?:number):Promise<EntryByKind[K]>{

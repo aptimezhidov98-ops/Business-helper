@@ -1,3 +1,6 @@
+import {systemLocationPin,SYSTEM_LOCATION_NAME,type LocationPin,type LocationAllocation} from '../../../packages/domain/src/stock-locations.ts';
+import {normalizeOrderLocationSources,type OrderLocationSource,type LocationOrderCommand} from './order-stock.ts';
+import type {QuickLocationSource} from './local-backup.ts';
 import {orderPriority} from '../../../packages/domain/src/business-alerts.ts';
 import type {OrderPriority} from '../../../packages/domain/src/orders.ts';
 import {watchStockCivilDay,lotFormEvidence,existingLotField,renderLotFields,type LotField} from './lot-form.ts';
@@ -54,7 +57,10 @@ function quickReceived(payment:QuickPayment,total:number|null):number|null{
  if(payment.choice==='none')return 0;if(payment.choice==='full')return total;if(payment.choice!=='partial')return null;
  try{const value=parseMoney(payment.amount);return value>0&&value<total?value:null;}catch{return null;}
 }
-type CreateAttempt=OrderCreationAttempt&{readonly received?:number;readonly payment?:PaymentMetadata;readonly automaticStage?:OrderStage|null};
+type CreateAttempt=OrderCreationAttempt&{readonly received?:number;readonly payment?:PaymentMetadata;readonly automaticStage?:OrderStage|null;readonly locations?:readonly QuickLocationSource[]};
+type LocationChoice={readonly kind:'order';readonly command:LocationOrderCommand;readonly groups:readonly QuickLocationSource[];readonly places:readonly (LocationPin&{name:string})[]}|{readonly kind:'quick';readonly attempt:CreateAttempt;readonly groups:readonly QuickLocationSource[];readonly places:readonly (LocationPin&{name:string})[]};
+const actualPlaceKey=(p:LocationPin)=>p.id+':'+p.revision;
+function selectedSources(sources:readonly OrderLocationSource[]):OrderLocationSource[]{return normalizeOrderLocationSources(sources.map(source=>{if(source.location.kind!=='take')throw Error('Не указаны фактические места выдачи.');const merged=new Map<string,LocationAllocation>();for(const r of source.location.rows){const key=JSON.stringify([r.place.id,r.lotId]),old=merged.get(key);merged.set(key,{...r,quantityMilli:(old?.quantityMilli??0)+r.quantityMilli});}return {...source,location:{kind:'take',rows:[...merged.values()]}};}));}
 type WorkflowEdit={base:OrderWorkflow;draft:OrderWorkflow};
 type Editing={form:OrderForm;existing:Order|null;detailsOnly:boolean;repeat?:RepeatReview;quick?:QuickPayment;automaticStage?:OrderStage|null};
 function initialStageChanged(edit:Editing,workflow:OrderWorkflow):boolean{
@@ -136,15 +142,17 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
   const current=typeof next==='function'?next(actionFormRef.current):next;
   actionFormRef.current=current;setActionFormState(current);
  }
- const [returnForm,setReturnFormState]=useState<{intent:PhysicalReturnIntent;value:string;lots?:LotField[]}|null>(null),[failedReturn,setFailedReturn]=useState<StockReturnCommand|null>(null);
+ const [returnForm,setReturnFormState]=useState<{intent:PhysicalReturnIntent;value:string;lots?:LotField[];place?:string}|null>(null),[failedReturn,setFailedReturn]=useState<StockReturnCommand|null>(null);
  const returnFormRef=useRef<typeof returnForm>(null);function setReturnForm(next:typeof returnForm){returnFormRef.current=next;setReturnFormState(next);}
  const [expandedCosting,setExpandedCosting]=useState<string|null>(null),[expandedDemand,setExpandedDemand]=useState<string|null>(null);
  const snapshotStore=useRef<LocalStore|null>(null);
  const returnPending=useRef<StockReturnCommand|null>(null),stockRef=useRef<OrderStockSnapshot|null>(null),stockSeq=useRef(0);
  const [stockSnapshot,setStockSnapshot]=useState<OrderStockSnapshot|null>(null),[stockLoading,setStockLoading]=useState(false),[stockError,setStockError]=useState(''),[stockEpoch,setStockEpoch]=useState(0);
- const [failedCommand,setFailedCommandState]=useState<OrderCommand|null>(null);
- const failedCommandRef=useRef<OrderCommand|null>(null);
- function setFailedCommand(next:OrderCommand|null){failedCommandRef.current=next;setFailedCommandState(next);}
+ const [locationChoice,setLocationChoiceState]=useState<LocationChoice|null>(null),locationChoiceRef=useRef<LocationChoice|null>(null);
+ function setLocationChoice(next:LocationChoice|null){locationChoiceRef.current=next;setLocationChoiceState(next);}
+ const [failedCommand,setFailedCommandState]=useState<LocationOrderCommand|null>(null);
+ const failedCommandRef=useRef<LocationOrderCommand|null>(null);
+ function setFailedCommand(next:LocationOrderCommand|null){failedCommandRef.current=next;setFailedCommandState(next);}
  const [failedCreate,setFailedCreateState]=useState<CreateAttempt|null>(null);
  // A retry is authorized only while its exact unresolved attempt is current.
  // Retire it synchronously on rejection, confirmed success or scope change.
@@ -182,7 +190,7 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
  useEffect(()=>{
   if(activeScope.current!==scope){
    activeScope.current=scope;setGrouping(null);invalidateStock();busyRef.current=false;pendingRefresh.current=false;returnPending.current=null;
-   setOrderList(demo?{scope,orders:[]}:null);setWorkflowEditor(null);setSelectedId(null);setEditing(null);setActionForm(null);setReturnForm(null);setFailedReturn(null);setFailedCommand(null);setFailedCreate(null);setSourceConflict(null);setSourceConflictLines([]);setEditConflict(null);setExpandedCosting(null);setExpandedDemand(null);setBusy(false);setError('');setSuccess('');setLoadError('');setLoading(!demo);
+   setOrderList(demo?{scope,orders:[]}:null);setWorkflowEditor(null);setSelectedId(null);setEditing(null);setActionForm(null);setReturnForm(null);setFailedReturn(null);setLocationChoice(null);setFailedCommand(null);setFailedCreate(null);setSourceConflict(null);setSourceConflictLines([]);setEditConflict(null);setExpandedCosting(null);setExpandedDemand(null);setBusy(false);setError('');setSuccess('');setLoadError('');setLoading(!demo);
   }
   if(demo){setLoading(false);return;}
   const workspace='BroadcastChannel'in window?new BroadcastChannel('business-helper-local'):null;
@@ -214,31 +222,34 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
   if(!editing?.repeat)void refreshSources();const focus=()=>void refreshSources();window.addEventListener('focus',focus);
   return()=>{choiceSeq.current++;bc?.close();window.removeEventListener('focus',focus);};
  },[editingSources,store,businessId,demo]);
- useLayoutEffect(()=>{onInteractionState(Boolean(workflowEditor||editing||actionForm||returnFormRef.current||failedCommand||failedCreate||failedReturn||editConflict),busy||Boolean(failedCommand||failedCreate||failedReturn));return()=>onInteractionState(false,false);},[workflowEditor,editing,actionForm,returnForm,failedCommand,failedCreate,failedReturn,editConflict,busy]);
+ useLayoutEffect(()=>{onInteractionState(Boolean(workflowEditor||editing||actionForm||returnFormRef.current||locationChoice||failedCommand||failedCreate||failedReturn||editConflict),busy||Boolean(failedCommand||failedCreate||failedReturn));return()=>onInteractionState(false,false);},[workflowEditor,editing,actionForm,returnForm,locationChoice,failedCommand,failedCreate,failedReturn,editConflict,busy]);
  useEffect(()=>{
-  const warn=(event:BeforeUnloadEvent)=>{if(workflowEditor||editing||actionForm||returnFormRef.current||busyRef.current||returnPending.current||failedCommand||failedCreate||editConflict){event.preventDefault();event.returnValue='';}};
+  const warn=(event:BeforeUnloadEvent)=>{if(workflowEditor||editing||actionForm||returnFormRef.current||locationChoiceRef.current||busyRef.current||returnPending.current||failedCommand||failedCreate||editConflict){event.preventDefault();event.returnValue='';}};
   window.addEventListener('beforeunload',warn);return()=>window.removeEventListener('beforeunload',warn);
  },[workflowEditor,editing,actionForm,returnForm,failedCommand,failedCreate,editConflict]);
  function notify(stockChanged=false){
   if(!demo){try{channel.current?.postMessage({businessId,stockChanged});}catch{}onChanged();}
  }
- function begin(){
+ function begin(preserveStock=false){
   if(!scopeCurrent()||!listCurrent||isParentBusy()||busyRef.current)return false;
-  busyRef.current=true;onInteractionState(true,true);setBusy(true);setError('');setSuccess('');loadSeq.current++;invalidateStock();
+  busyRef.current=true;onInteractionState(true,true);setBusy(true);setError('');setSuccess('');loadSeq.current++;if(!preserveStock)invalidateStock();
   return true;
  }
- function end(){
+ function end(preserveStock=false){
   if(!scopeCurrent())return;
   busyRef.current=false;setBusy(false);
-  if(pendingRefresh.current)void refresh();else setStockEpoch(n=>n+1);
+  if(pendingRefresh.current)void refresh();else if(!preserveStock)setStockEpoch(n=>n+1);
  }
  function reportSourceConflict(error:OrderSourceConflictError){
   setSourceConflict(error);setSourceConflictLines(error.sourceKind==='catalog'?(error.affectedLineIds!==undefined?[...error.affectedLineIds]:editing?affectedCatalogLineIds(editing.form,editing.existing,error.sourceId):[]):[]);setFailedCommand(null);setFailedCreate(null);
   setError(error.message+' Заказ не изменён. Обновите справочник, явно выберите источник заново или отвяжите его.');
  }
- async function runCommand(command:OrderCommand,retry=false):Promise<boolean>{
-  if((retry?failedCommandRef.current!==command:failedCommandRef.current!==null)||failedCreateRef.current||returnPending.current||returnFormRef.current||!begin())return false;
-  try{
+ async function sourcePlaces(groups:readonly QuickLocationSource[]){const snapshot=await store!.readLocalLocations();if(snapshot.businessId!==businessId||groups.some(g=>g.sources.some(s=>s.directoryRevision!==snapshot.directoryRevision||s.generation!==snapshot.generation)))throw Error('Места хранения изменились. Обновите исходные данные.');return [{...systemLocationPin,name:SYSTEM_LOCATION_NAME},...snapshot.locations.filter(p=>!p.archived)];}
+ function submitLocationChoice(choice:LocationChoice){if(locationChoiceRef.current!==choice||!scopeCurrent()||busyRef.current||isParentBusy())return;try{const groups=choice.groups.map(g=>({...g,sources:selectedSources(g.sources)}));setLocationChoice(null);if(choice.kind==='order')void runCommand({...choice.command,locationSources:groups[0].sources});else void executeCreate({...choice.attempt,locations:groups});}catch(e){setError(errorText(e));}}
+ async function runCommand(command:LocationOrderCommand,retry=false):Promise<boolean>{
+  const needsPreview=!retry&&!command.locationSources&&!!stockRef.current?.locationOptions&&['fulfill_line','manufacture_line'].includes(command.action.type);
+  if(locationChoiceRef.current||(retry?failedCommandRef.current!==command:failedCommandRef.current!==null)||failedCreateRef.current||returnPending.current||returnFormRef.current||!begin(needsPreview))return false;
+  let previewOnly=false;try{
    let next:Order;
    if(demo){
     const current=orders.find(o=>o.id===command.orderId);
@@ -246,12 +257,13 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
     next=applyOrderCommand(current,command);
    }else{
     if(!store)throw new Error('Локальные данные недоступны.');
+    if(needsPreview){try{const sources=await store.previewLocalOrderLocations(command);if(!scopeCurrent())return false;if(sources.length){const groups=[{lineId:'order',sources}],places=await sourcePlaces(groups);if(scopeCurrent())setLocationChoice({kind:'order',command,groups,places});previewOnly=true;return false;}}catch(e){if(scopeCurrent())setError(errorText(e));previewOnly=true;return false;}}
     next=await store.applyLocalOrder(command);
    }
    if(!scopeCurrent())return false;
    upsert(next);setSourceConflict(null);setSourceConflictLines([]);setFailedCommand(null);setActionForm(null);if(command.action.type==='replace_draft'||command.action.type==='set_details'){setEditing(null);setEditConflict(null);}setSuccess('Изменение сохранено'+(demo?' в демо.':' на устройстве.'));notify(['confirm','manufacture_line','fulfill_line','cancel_line','cancel_all'].includes(command.action.type));return true;
   }catch(e){if(!scopeCurrent())return false;if(e instanceof OrderSourceConflictError)reportSourceConflict(e);else if(e instanceof OrderStageConflictError){setError(e.message);setFailedCommand(null);onWorkspaceChanged();}else{setError(errorText(e));if(!demo)setFailedCommand(command);}pendingRefresh.current=true;return false;}
-  finally{end();}
+  finally{end(previewOnly);}
  }
  function commandFor(o:Order,action:OrderAction,opId:string=crypto.randomUUID()):OrderCommand{
   return {businessId,orderId:o.id,opId,expectedRevision:o.revision,action};
@@ -267,7 +279,7 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
    if(['confirm','manufacture_line','fulfill_line','cancel_line','cancel_all'].includes(failedCommand.action.type)){
     const stock=await store.readLocalOrderStockSnapshot(actual.id);if(!scopeCurrent())return;if(!stock||stock.orderRevision!==actual.revision)throw new Error('Складские движения и актуальная версия заказа не подтверждены.');
    }
-   const op=actual.operations.find(x=>x.id===failedCommand.opId);
+   const op=actual.operations.find(x=>x.id===failedCommand.opId);if(op&&failedCommand.locationSources&&await store.reviewLocalOrderLocations(failedCommand)!=='committed')throw new Error('Найдена другая фактическая операция с тем же идентификатором.');if(!scopeCurrent())return;
    if(op&&(op.fingerprint!==orderActionFingerprint(failedCommand.action)||((failedCommand.action.type==='receive'||failedCommand.action.type==='refund')&&failedCommand.action.payment&&op.revision!==failedCommand.expectedRevision+1)))throw new Error('Найдена другая операция с тем же идентификатором.');
    if(op){setSuccess('Операция уже была сохранена. Повтор не нужен.');setEditing(null);setEditConflict(null);setActionForm(null);if(['confirm','manufacture_line','fulfill_line','cancel_line','cancel_all'].includes(failedCommand.action.type))notify(true);}
    else{
@@ -284,7 +296,7 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
   }catch(e){if(scopeCurrent())setError(errorText(e));}
   finally{end();}
  }
- function idleEditable(){return scopeCurrent()&&listCurrent&&!isParentBusy()&&!busyRef.current&&!returnPending.current&&!failedCommandRef.current&&!failedCreateRef.current;}
+ function idleEditable(){return scopeCurrent()&&listCurrent&&!isParentBusy()&&!busyRef.current&&!returnPending.current&&!failedCommandRef.current&&!failedCreateRef.current&&!locationChoiceRef.current;}
  function formEditable(){return idleEditable()&&!workflowEditorRef.current;}
  function workflowEditable(edit:WorkflowEdit){return idleEditable()&&workflowEditorRef.current===edit;}
  function openWorkflowEditor(){
@@ -390,11 +402,12 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
   if(editing?.quick&&editEditable(editing))setEditing({...editing,quick:{...editing.quick,...patch}});
  }
  async function executeCreate(attempt:CreateAttempt,retry=false){
-  if((retry?failedCreateRef.current!==attempt:failedCreateRef.current!==null)||returnPending.current||returnFormRef.current||!begin())return;
+  if(locationChoiceRef.current||(retry?failedCreateRef.current!==attempt:failedCreateRef.current!==null)||returnPending.current||returnFormRef.current||!begin())return;
   try{
    if(!demo&&!store)throw new Error('Локальные данные недоступны.');
    const quick=attempt.received!==undefined;if(quick&&demo)throw new Error('Быстрая продажа доступна в локальном бизнесе.');
-   const next=demo?createOrder(attempt.input):quick?await store!.completeLocalQuickSale(attempt.input,attempt.opId,attempt.received!,attempt.payment):await store!.createLocalOrder(attempt.input,attempt.opId,attempt.automaticStage);
+   if(quick&&!retry&&!attempt.locations){try{const groups=await store!.previewLocalQuickSaleLocations(attempt.input,attempt.opId,attempt.received!,attempt.payment);if(!scopeCurrent())return;if(groups.length){const places=await sourcePlaces(groups);if(scopeCurrent())setLocationChoice({kind:'quick',attempt,groups,places});return;}}catch(e){if(e instanceof OrderSourceConflictError)throw e;throw new QuickSaleRejectedError(e);}}
+   const next=demo?createOrder(attempt.input):quick?await store!.completeLocalQuickSale(attempt.input,attempt.opId,attempt.received!,attempt.payment,attempt.locations):await store!.createLocalOrder(attempt.input,attempt.opId,attempt.automaticStage);
    if(!scopeCurrent())return;
    upsert(next);setFailedCreate(null);setSourceConflict(null);setSourceConflictLines([]);setEditing(null);setSelectedId(next.id);setSuccess(quick?'Продажа сохранена на устройстве.':demo?'Черновик создан в демо.':'Черновик сохранён на устройстве.');notify(quick);
   }catch(e){if(!scopeCurrent())return;if(e instanceof OrderSourceConflictError)reportSourceConflict(e);else if(e instanceof OrderStageConflictError){setError(e.message);setFailedCreate(null);onWorkspaceChanged();}else if(e instanceof QuickSaleRejectedError){setError(e.message+' Продажа не сохранена. Проверьте данные.');setFailedCreate(null);}else{setError(errorText(e));if(!demo)setFailedCreate(attempt);}pendingRefresh.current=true;}
@@ -459,7 +472,7 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
  const costingByLine=new Map(stock?.costingSources.map(row=>[row.lineId,row.snapshot]));
  function openPhysicalReturn(lineId:string){
   if(!selected||!formEditable()||actionFormRef.current||returnFormRef.current||editingRef.current||selectedIdRef.current!==selected.id||!stockRef.current||snapshotStore.current!==store)return;
-  try{const intent=capturePhysicalReturn(selected,stockRef.current,lineId,crypto.randomUUID());setReturnForm({intent,value:formatQuantity(intent.maxMilli),...(intent.expiry?{lots:[...intent.expiry.lots.map(l=>existingLotField(l,'0')),...(intent.expiry.legacyMilli?[existingLotField({id:intent.command.opId,expiresOn:null,quantityMilli:intent.expiry.legacyMilli},'0')]:[])]}:{})});setError('');setSuccess('');}catch(e){setError(errorText(e));}
+  try{const intent=capturePhysicalReturn(selected,stockRef.current,lineId,crypto.randomUUID());setReturnForm({intent,value:formatQuantity(intent.maxMilli),...(intent.locations?{place:''}:{}),...(intent.expiry?{lots:[...intent.expiry.lots.map(l=>existingLotField(l,'0')),...(intent.expiry.legacyMilli?[existingLotField({id:intent.command.opId,expiresOn:null,quantityMilli:intent.expiry.legacyMilli},'0')]:[])]}:{})});setError('');setSuccess('');}catch(e){setError(errorText(e));}
  }
  function clearPhysicalReturn(retain=false){returnPending.current=null;setFailedReturn(null);if(!retain)setReturnForm(null);}
  async function runPhysicalReturn(command:StockReturnCommand){
@@ -474,21 +487,21 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
  async function reviewPhysicalReturn(){
   const command=returnPending.current;if(!command||!store||!begin())return;
   try{
-   const ledger=await store.readLocalStock(command.catalogId),status=stockReceiptStatus(ledger,stockReturnReceiptCommand(command));if(!scopeCurrent())return;const retained=status!=='committed'&&!!returnFormRef.current?.lots;clearPhysicalReturn(retained);if(retained&&status==='conflict'&&returnFormRef.current){const old=returnFormRef.current,opId=crypto.randomUUID();setReturnForm({...old,intent:{...old.intent,command:{...old.intent.command,opId}},lots:old.lots!.map(l=>l.id===old.intent.command.opId?{...l,id:opId}:l)});}
+   if(command.location&&(await store.readLocalLocations()).generation!==command.expectedGeneration)throw Error('Данные восстановления изменились. Старый возврат больше не действует.');const ledger=await store.readLocalStock(command.catalogId),status=stockReceiptStatus(ledger,stockReturnReceiptCommand(command));if(!scopeCurrent())return;const retained=status!=='committed'&&!!(returnFormRef.current?.lots||returnFormRef.current?.intent.locations);clearPhysicalReturn(retained);if(retained&&status==='conflict'&&returnFormRef.current){const old=returnFormRef.current,opId=crypto.randomUUID();setReturnForm({...old,intent:{...old.intent,command:{...old.intent.command,opId}},lots:old.lots?.map(l=>l.id===old.intent.command.opId?{...l,id:opId}:l)});}
    if(status==='committed'){setSuccess('Физический возврат уже был сохранён. Повтор не нужен.');notify(true);}else if(status==='absent')setSuccess(retained?'Возврат не записан. Введённые партии сохранены в форме.':'Возврат не записан. Проверьте актуальные данные и откройте действие заново.');else setError(retained?'Этот идентификатор занят другой операцией. Введённые партии сохранены; проверьте склад.':'Этот идентификатор занят другой операцией. Проверьте склад.');
   }catch(e){if(scopeCurrent())setError(errorText(e));}
   finally{if(scopeCurrent()){pendingRefresh.current=true;end();}}
  }
  function rebasePhysicalReturn(base:NonNullable<typeof returnForm>){
-  if(!base.lots||returnFormRef.current!==base||!selected||!formEditable()||!stockRef.current||selectedIdRef.current!==selected.id||!window.confirm('Проверили актуальную выдачу и хотите сохранить введённые партии возврата в обновлённой форме?'))return;
-  try{const intent=capturePhysicalReturn(selected,stockRef.current,base.intent.command.lineId,crypto.randomUUID());if(!intent.expiry)throw Error('Учёт партий изменился. Откройте актуальный возврат заново.');
+  if(!base.lots&&!base.intent.locations||returnFormRef.current!==base||!selected||!formEditable()||!stockRef.current||selectedIdRef.current!==selected.id||!window.confirm('Проверили актуальную выдачу и хотите сохранить введённые партии возврата в обновлённой форме?'))return;
+  try{const intent=capturePhysicalReturn(selected,stockRef.current,base.intent.command.lineId,crypto.randomUUID());if(!base.lots){setReturnForm({...base,intent});setError('');setSuccess('');return;}if(!intent.expiry)throw Error('Учёт партий изменился. Откройте актуальный возврат заново.');
    const latest=new Map(intent.expiry.lots.map(l=>[l.id,l]));if(intent.expiry.legacyMilli)latest.set(intent.command.opId,{id:intent.command.opId,expiresOn:null,quantityMilli:intent.expiry.legacyMilli});
    const lots:LotField[]=base.lots.map(l=>{const id=l.id===base.intent.command.opId?intent.command.opId:l.id,actual=latest.get(id);latest.delete(id);return {...l,id,limit:actual?.quantityMilli??0};});for(const l of latest.values())lots.push(existingLotField(l,'0'));
    setReturnForm({...base,intent,lots});setError('');setSuccess('');}catch(e){setError(errorText(e));}
  }
  function submitPhysicalReturn(event:FormEvent){
   event.preventDefault();if(!returnForm||returnFormRef.current!==returnForm||!selected||!formEditable())return;
-  try{if(selected.revision!==returnForm.intent.command.expectedOrderRevision)throw new Error('Заказ изменился. Откройте возврат заново.');const lot=returnForm.lots&&returnForm.intent.expiry?lotFormEvidence(returnForm.lots,returnForm.intent.command.unit,returnForm.intent.expiry.day,'take'):undefined;const evidence=lot?{...lot,kind:'add' as const}:undefined;void runPhysicalReturn(preparePhysicalReturn(returnForm.intent,stockRef.current,lot?formatQuantity(lotTotal(lot.lots)):returnForm.value,evidence));}catch(e){setError(errorText(e));}
+  try{if(selected.revision!==returnForm.intent.command.expectedOrderRevision)throw new Error('Заказ изменился. Откройте возврат заново.');const lot=returnForm.lots&&returnForm.intent.expiry?lotFormEvidence(returnForm.lots,returnForm.intent.command.unit,returnForm.intent.expiry.day,'take'):undefined;const evidence=lot?{...lot,kind:'add' as const}:undefined;void runPhysicalReturn(preparePhysicalReturn(returnForm.intent,stockRef.current,lot?formatQuantity(lotTotal(lot.lots)):returnForm.value,evidence,returnForm.place));}catch(e){setError(errorText(e));}
  }
 
  const viewOrders=filterOrders(orders,filter,search);
@@ -565,8 +578,8 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
  if(!listCurrent)return <><div className="heading"><h1>Заказы</h1></div>{activeScope.current===scope&&!loading&&loadError?<div className="notice error" role="alert">{loadError}<button className="btn secondary" onClick={()=>void refresh()}>Повторить загрузку</button></div>:<p role="status">Загружаем заказы…</p>}</>;
  const affectedPositions=editing?.form.lines.flatMap((line,index)=>sourceConflictLines.includes(line.id)?[`${index+1}: ${line.catalogSnapshot?.name??line.label}`]:[])??[];
  const sourceConflictCaption=sourceConflict?.sourceKind==='client'?`Клиент: ${editing?.form.clientSnapshot?.name??'выбранная запись'}`:affectedPositions.length?`Позиции: ${affectedPositions.join(', ')}`:'';
- const alerts=<>{error&&<div className="notice error" role="alert">{error}</div>}{success&&<div className="notice" role="status">{success}</div>}{sourceConflict&&<div className="notice"><strong>Источник требует проверки</strong>{sourceConflictCaption&&<p>{sourceConflictCaption}</p>}<p>Обновление списка не меняет выбранный снимок и согласованную цену. Выберите источник заново или явно отвяжите его.</p><button type="button" className="btn secondary" disabled={parentBusy||busy||choices.loading} onClick={()=>void refreshSources()}>Обновить справочники</button></div>}{failedCommand&&<section className="card"><h2>Проверьте сохранение</h2><p className="muted">Не отправляйте новую операцию, пока не проверена предыдущая.</p><div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void runCommand(failedCommand,true)}>Повторить ту же операцию</button>{!demo&&<button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void reviewFailed()}>Сверить с базой</button>}</div></section>}{failedCreate&&<section className="card"><h2>{failedCreate.received!==undefined?'Проверьте сохранение быстрой продажи':'Проверьте создание заказа'}</h2><p className="muted">Результат не подтверждён. Повтор с теми же данными не создаст второй заказ.</p><button type="button" className="btn secondary" disabled={parentBusy||busy} onClick={()=>void executeCreate(failedCreate,true)}>Повторить ту же операцию</button></section>}{failedReturn&&busy&&<p role="status">Проверяем или сохраняем физический возврат…</p>}{failedReturn&&!busy&&<section className="card"><h2>Проверьте физический возврат</h2><p>Результат записи склада не подтверждён. Не создавайте другой возврат до проверки.</p><div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>{if(returnPending.current===failedReturn)void runPhysicalReturn(failedReturn);}}>Повторить тот же физический возврат</button><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>{if(returnPending.current===failedReturn)void reviewPhysicalReturn();}}>Сверить возврат с базой</button></div></section>}</>;
- const locked=parentBusy||busy||!!failedCommand||!!failedCreate||!!failedReturn;
+ const alerts=<>{locationChoice&&<section className="card"><h2>Подтвердите фактические места выдачи</h2><p>Предложение учитывает сроки годности и общий резерв. Можно выбрать другое место той же партии; недостаточный или несовместимый остаток будет отклонён.</p>{locationChoice.groups.map((group,gi)=><div key={group.lineId}>{group.lineId!=='order'&&<p>Позиция продажи {gi+1}</p>}{group.sources.map((source,si)=><div key={source.catalogId}><strong>{choices.catalog?.find(c=>c.id===source.catalogId)?.name??source.catalogId}</strong>{source.location.kind==='take'&&source.location.rows.map((r,ri)=><label key={ri}>{r.lotId?'Партия '+r.lotId.slice(0,8)+' · ':''}{stockQty(r.quantityMilli,source.unit)}<select aria-label={'Место выдачи '+(gi+1)+':'+(si+1)+':'+(ri+1)} value={actualPlaceKey(r.place)} disabled={busy||parentBusy} onChange={e=>{if(locationChoiceRef.current!==locationChoice||busyRef.current||isParentBusy())return;const p=locationChoice.places.find(p=>actualPlaceKey(p)===e.target.value);if(!p)return;setLocationChoice({...locationChoice,groups:locationChoice.groups.map((g,i)=>i!==gi?g:{...g,sources:g.sources.map((src,j)=>j!==si||src.location.kind!=='take'?src:{...src,location:{kind:'take',rows:src.location.rows.map((row,k)=>k!==ri?row:{...row,place:{id:p.id,revision:p.revision}})}})})});}}>{locationChoice.places.map(p=><option key={actualPlaceKey(p)} value={actualPlaceKey(p)}>{p.name}</option>)}</select></label>)}</div>)}</div>)}<button type="button" className="btn" disabled={busy||parentBusy} onClick={()=>submitLocationChoice(locationChoice)}>Подтвердить места выдачи</button><button type="button" className="btn secondary" disabled={busy||parentBusy} onClick={()=>{if(locationChoiceRef.current===locationChoice&&!busyRef.current)setLocationChoice(null);}}>Отмена выбора мест</button></section>}{error&&<div className="notice error" role="alert">{error}</div>}{success&&<div className="notice" role="status">{success}</div>}{sourceConflict&&<div className="notice"><strong>Источник требует проверки</strong>{sourceConflictCaption&&<p>{sourceConflictCaption}</p>}<p>Обновление списка не меняет выбранный снимок и согласованную цену. Выберите источник заново или явно отвяжите его.</p><button type="button" className="btn secondary" disabled={parentBusy||busy||choices.loading} onClick={()=>void refreshSources()}>Обновить справочники</button></div>}{failedCommand&&<section className="card"><h2>Проверьте сохранение</h2><p className="muted">Не отправляйте новую операцию, пока не проверена предыдущая.</p><div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void runCommand(failedCommand,true)}>Повторить ту же операцию</button>{!demo&&<button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void reviewFailed()}>Сверить с базой</button>}</div></section>}{failedCreate&&<section className="card"><h2>{failedCreate.received!==undefined?'Проверьте сохранение быстрой продажи':'Проверьте создание заказа'}</h2><p className="muted">Результат не подтверждён. Повтор с теми же данными не создаст второй заказ.</p><button type="button" className="btn secondary" disabled={parentBusy||busy} onClick={()=>void executeCreate(failedCreate,true)}>Повторить ту же операцию</button></section>}{failedReturn&&busy&&<p role="status">Проверяем или сохраняем физический возврат…</p>}{failedReturn&&!busy&&<section className="card"><h2>Проверьте физический возврат</h2><p>Результат записи склада не подтверждён. Не создавайте другой возврат до проверки.</p><div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>{if(returnPending.current===failedReturn)void runPhysicalReturn(failedReturn);}}>Повторить тот же физический возврат</button><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>{if(returnPending.current===failedReturn)void reviewPhysicalReturn();}}>Сверить возврат с базой</button></div></section>}</>;
+ const locked=parentBusy||busy||!!locationChoice||!!failedCommand||!!failedCreate||!!failedReturn;
 
  if(workflowEditor){
   const edit=workflowEditor,draft=edit.draft;
@@ -689,8 +702,8 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
    <div className="actions"><button className="btn" type="submit" disabled={locked||staleMaterial||stalePrepayment||actionForm.intent.expectedRevision!==selected.revision||!!actionForm.materialSnapshot?.materialProposal?.groups.some(g=>g.suggestedMilli===null)}>{busy?'Сохраняем…':actionForm.kind==='confirm_materials'?'Подтвердить норму и заказ':actionForm.kind==='confirm_prepayment'?'Подтвердить условия и заказ':actionForm.kind==='manufacture_line'||production.length>0?'Подтвердить фактический расход':actionForm.kind==='receive'?'Подтвердить запись оплаты':actionForm.kind==='refund'?'Подтвердить возврат денег':actionForm.kind==='cancel_all'||actionForm.kind==='cancel_line'?'Подтвердить отмену':actionForm.kind==='fulfill_line'?'Подтвердить выполнение':'Сохранить цену'}</button><button className="btn secondary" type="button" disabled={locked} onClick={()=>cancelAction(actionForm)}>Отмена</button></div>
   </form></section>}
   {returnForm&&<section className="card order-action" ref={actionRef}><h2 tabIndex={-1}>Физический возврат товара</h2><p><strong>{selected.lines.find(l=>l.id===returnForm.intent.command.lineId)?.label}</strong> · Можно вернуть до {stockQty(returnForm.intent.maxMilli,returnForm.intent.command.unit)}.</p><p className="muted">Отметьте только фактически принятый обратно товар. Запись увеличит складской остаток, но не изменит оплату, задолженность или статус заказа.</p>
-  {!stockLoading&&!stockReturnCurrent(returnForm.intent,stock)&&<div className="notice error" role="alert">Заказ или склад изменился. {returnForm.lots?'Введённые партии сохранены; проверьте актуальные данные.':'Откройте возврат заново.'}{returnForm.lots&&stock&&<button type="button" disabled={locked||stockLoading} onClick={()=>rebasePhysicalReturn(returnForm)}>Обновить исходные данные партий</button>}</div>}
-  <form className="form" onSubmit={submitPhysicalReturn}>{returnForm.lots?<>{renderLotFields(returnForm.lots,next=>{if(formEditable()&&returnFormRef.current===returnForm)setReturnForm({...returnForm,lots:next});},locked,false)}</>:<label>Количество возврата, {UNITS[returnForm.intent.command.unit]}<input inputMode="decimal" required disabled={locked} value={returnForm.value} onChange={e=>{if(formEditable()&&returnFormRef.current===returnForm)setReturnForm({...returnForm,value:e.target.value});}}/></label>}<div className="actions"><button className="btn" type="submit" disabled={locked||stockLoading||!stockReturnCurrent(returnForm.intent,stock)}>Подтвердить физический возврат</button><button className="btn secondary" type="button" disabled={locked} onClick={()=>{if(formEditable()&&returnFormRef.current===returnForm)setReturnForm(null);}}>Отмена</button></div></form></section>}
+  {!stockLoading&&!stockReturnCurrent(returnForm.intent,stock)&&<div className="notice error" role="alert">Заказ или склад изменился. {returnForm.lots?'Введённые партии сохранены; проверьте актуальные данные.':'Откройте возврат заново.'}{(returnForm.lots||returnForm.intent.locations)&&stock&&<button type="button" disabled={locked||stockLoading} onClick={()=>rebasePhysicalReturn(returnForm)}>Обновить исходные данные партий</button>}</div>}
+  <form className="form" onSubmit={submitPhysicalReturn}>{returnForm.intent.locations&&<label>Фактическое место возврата<select aria-label="Место возврата" value={returnForm.place??''} disabled={locked} onChange={e=>{if(formEditable()&&returnFormRef.current===returnForm)setReturnForm({...returnForm,place:e.target.value});}}><option value="">Выберите место</option>{[{...systemLocationPin,name:SYSTEM_LOCATION_NAME},...returnForm.intent.locations.places].map(p=><option key={actualPlaceKey(p)} value={actualPlaceKey(p)}>{p.name}</option>)}</select></label>}{returnForm.lots?<>{renderLotFields(returnForm.lots,next=>{if(formEditable()&&returnFormRef.current===returnForm)setReturnForm({...returnForm,lots:next});},locked,false)}</>:<label>Количество возврата, {UNITS[returnForm.intent.command.unit]}<input inputMode="decimal" required disabled={locked} value={returnForm.value} onChange={e=>{if(formEditable()&&returnFormRef.current===returnForm)setReturnForm({...returnForm,value:e.target.value});}}/></label>}<div className="actions"><button className="btn" type="submit" disabled={locked||stockLoading||!stockReturnCurrent(returnForm.intent,stock)}>Подтвердить физический возврат</button><button className="btn secondary" type="button" disabled={locked} onClick={()=>{if(formEditable()&&returnFormRef.current===returnForm)setReturnForm(null);}}>Отмена</button></div></form></section>}
   <OrderDocuments key={selected.id} order={selected} context={{businessId,businessName,demo,template:documentTemplate}} store={store} disabled={locked||!!actionForm||!!returnForm||!!loadError||loading} isParentBusy={isParentBusy} onObserved={upsert} onWorkspaceChanged={onWorkspaceChanged}/>
   {selected.notes&&<section className="card"><h2>Комментарий</h2><p>{selected.notes}</p></section>}
   {stock?.componentDemand?.hasRecipes&&demandView(stock.componentDemand,selected.id+'@'+selected.revision,expandedDemand,key=>{if(scopeCurrent())setExpandedDemand(expandedDemand===key?null:key);})}
