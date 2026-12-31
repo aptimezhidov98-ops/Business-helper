@@ -11,14 +11,14 @@ import {createSavedDocumentStore,type SavedOrderRecord,type SavedDocumentSummary
 import type {OrderDocument} from './order-document.ts';
 import {assertVerifiedDocumentLogos,verifyNewDocumentLogos} from './document-logo-verification.ts';
 import {appendDocumentTemplate,assertDocumentTemplateHistory,documentTemplate,type DocumentTemplate,type DocumentTemplateDraft} from '../../../packages/domain/src/document-template.ts';
-import { retainCatalogPins,type CatalogPinCommand,orderWorkflow,createWorkspace, initialState, PROFILES, validateSnapshot, type ProfileId, type WorkspaceState } from '../../../packages/domain/src/workspace.ts';
+import { retainCatalogPins,preserveAlertPreferences,withoutAlertPreferences,type CatalogPinCommand,orderWorkflow,createWorkspace, initialState, PROFILES, validateSnapshot, type ProfileId, type WorkspaceState } from '../../../packages/domain/src/workspace.ts';
 
 import { createOrderStores,makeOrderStore,type LocalOrderStore } from './order-store.ts';
 import { createDirectoryStores,makeDirectoryStore,type LocalDirectoryStore } from './directory-store.ts';
 import {createStockStore,type LocalStockStore} from './stock-store.ts';
 import {createCostingStore,type LocalCostingStore} from './costing-store.ts';
-import {makeFullBackupStore,localStockCivilDay,validateBackup,hasStockOrderMetadata,readRestoreGeneration,RESTORE_GENERATION_KEY,RestoreGenerationError,type TransactionGuard,type TransactionRead,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type FullBackupV4,type FullBackupV5,type FullBackupV6,type FullBackupV7,type SettingsBackup,type BackupPreview} from './local-backup.ts';
-export {validateBackup,RestoreGenerationError,QuickSaleRejectedError,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type FullBackupV4,type FullBackupV5,type FullBackupV6,type FullBackupV7,type SettingsBackup,type BackupPreview} from './local-backup.ts';
+import {makeFullBackupStore,localStockCivilDay,validateBackup,hasStockOrderMetadata,readRestoreGeneration,RESTORE_GENERATION_KEY,RestoreGenerationError,type TransactionGuard,type TransactionRead,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type FullBackupV4,type FullBackupV5,type FullBackupV6,type FullBackupV7,type FullBackupV8,type AlertObservation,type AlertPreferenceCommand,type SettingsBackup,type BackupPreview} from './local-backup.ts';
+export {validateBackup,RestoreGenerationError,QuickSaleRejectedError,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type FullBackupV4,type FullBackupV5,type FullBackupV6,type FullBackupV7,type FullBackupV8,type AlertObservation,type AlertPreferenceCommand,type SettingsBackup,type BackupPreview} from './local-backup.ts';
 
 export type StateRecord = { readonly revision: number; readonly state: WorkspaceState };
 export type SetupDraft = { readonly name: string; readonly profile: ProfileId };
@@ -44,8 +44,8 @@ const STORE = 'workspace_state';
 const KEY = 'current';
 const DRAFT_KEY = 'setup_draft';
 const journalKey = (revision: number) => 'journal:' + String(revision).padStart(16,'0');
-// Material confirmations retire v7 writers. No rows or stores are rewritten.
-const DB_VERSION = 22; // Purchase plan versions; additive store, retire old writers.
+// Priority and notification metadata retire old writers. No rows or stores are rewritten.
+const DB_VERSION = 23;
 const initialRecord = (): StateRecord => ({ revision: 0, state: initialState() });
 function validateRecord(value: unknown): StateRecord {
   if (typeof value !== 'object' || value === null || !('revision' in value) || !('state' in value) ||
@@ -79,6 +79,8 @@ export interface LocalStore extends LocalOrderStore,LocalDirectoryStore,LocalSto
   readJournal(): Promise<JournalEntry[]>;
   createFromDraft(id:string,expected:SetupDraft):Promise<StateRecord>;
   readState(): Promise<StateRecord>;
+  readLocalAlerts():Promise<AlertObservation>;
+  setLocalAlertPreference(command:AlertPreferenceCommand):Promise<StateRecord>;
   setLocalCatalogPin(command:CatalogPinCommand):Promise<StateRecord>;
   setLocalStockMinimum(command:StockMinimumCommand):Promise<StateRecord>;
   readLocalPurchaseDraft():Promise<PurchaseDraftObservation>;
@@ -108,6 +110,7 @@ export interface LocalStore extends LocalOrderStore,LocalDirectoryStore,LocalSto
   exportBackup(version:5): Promise<FullBackupV5>;
   exportBackup(version:6): Promise<FullBackupV6>;
   exportBackup(version:7): Promise<FullBackupV7>;
+  exportBackup(version:8): Promise<FullBackupV8>;
   exportBackup(version:'full'): Promise<FullBackup>;
   previewBackup(input:unknown):Promise<BackupPreview>;
   restoreBackup(input: unknown, expectedRevision: number|BackupPreview): Promise<StateRecord>;
@@ -187,7 +190,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number,today:()=>string): L
       }
       function apply(current:StateRecord) {
         if (!write || !change) { result = current; return; }
-        const state = preserveStockMinimums(current.state,retainCatalogPins(current.state,validateSnapshot(change(current))));
+        const state = preserveAlertPreferences(current.state,preserveStockMinimums(current.state,retainCatalogPins(current.state,validateSnapshot(change(current)))));
         if(current.state.workspace&&state.workspace?.id!==current.state.workspace.id)throw new Error('Нельзя заменить идентификатор действующего бизнеса.');
         assertDocumentTemplateHistory(current.state.workspace?.documentTemplates,state.workspace?.documentTemplates,templateRestore);
         if (current.revision === Number.MAX_SAFE_INTEGER) throw new Error('Достигнут предел версий.');
@@ -280,9 +283,11 @@ function makeStore(db: IDBDatabase,initialGeneration:number,today:()=>string): L
   function exportBackup(version:5):Promise<FullBackupV5>;
   function exportBackup(version:6):Promise<FullBackupV6>;
   function exportBackup(version:7):Promise<FullBackupV7>;
+  function exportBackup(version:8):Promise<FullBackupV8>;
   function exportBackup(version:'full'):Promise<FullBackup>;
-  async function exportBackup(version?:2|3|4|5|6|7|'full'):Promise<LocalBackup>{
+  async function exportBackup(version?:2|3|4|5|6|7|8|'full'):Promise<LocalBackup>{
     if(version==='full')return fullBackup.exportFullBackup();
+    if(version===8){const value=await fullBackup.exportFullBackup();if(value.formatVersion!==8)throw Error('Доступна полная копия формата '+value.formatVersion+'.');return value;}
     if(version===7){const value=await fullBackup.exportFullBackup();if(value.formatVersion!==7)throw new Error('Нет подтверждённых дат исполнения.');return value;}
     if(version===6){const value=await fullBackup.exportFullBackup();if(value.formatVersion!==6)throw new Error('Нет учёта фактической себестоимости.');return value;}
     if(version===5){const value=await fullBackup.exportFullBackup();if(value.formatVersion!==5)throw new Error('Доступна полная копия формата '+value.formatVersion+'.');return value;}
@@ -293,19 +298,19 @@ function makeStore(db: IDBDatabase,initialGeneration:number,today:()=>string): L
     }
     if(version===3){
       const value=await fullBackup.exportFullBackup();
-      if(value.formatVersion===4||value.formatVersion===5||value.formatVersion===6||value.formatVersion===7)throw new Error('Сохранённые расчёты, закупку или складскую историю можно сохранить только в полной копии формата '+value.formatVersion+'.');
+      if(value.formatVersion===4||value.formatVersion===5||value.formatVersion===6||value.formatVersion===7||value.formatVersion===8)throw new Error('Сохранённые расчёты, закупку или складскую историю можно сохранить только в полной копии формата '+value.formatVersion+'.');
       if(value.formatVersion!==3)throw new Error('Копия формата 3 превышает локальный предел размера. Доступна полная копия формата 2 без склада.');
       return value;
     }
     if(version===2){
       const value=await fullBackup.exportFullBackup();
       if(value.formatVersion===2)return value;
-      if(value.formatVersion===4||value.formatVersion===5||value.formatVersion===6||value.formatVersion===7)throw new Error('Сохранённые расчёты, закупку или складскую историю можно сохранить только в полной копии формата '+value.formatVersion+'.');
+      if(value.formatVersion===4||value.formatVersion===5||value.formatVersion===6||value.formatVersion===7||value.formatVersion===8)throw new Error('Сохранённые расчёты, закупку или складскую историю можно сохранить только в полной копии формата '+value.formatVersion+'.');
       const {stockLedgers,...legacy}=value;
       if(stockLedgers.length||hasStockOrderMetadata(value.orders))throw new Error('Склад и подтверждённые складские связи можно сохранить только в полной копии формата 3.');
       return {...legacy,formatVersion:2};
     }
-    return {formatVersion:1,state:withoutStockMinimums((await run(false)).state)};
+    return {formatVersion:1,state:withoutAlertPreferences(withoutStockMinimums((await run(false)).state))};
   }
   async function verifiedImport(value:LocalBackup){
     const beforeGeneration=generation,current=await run(false),previous=current.state.workspace?.documentTemplates,next=value.state.workspace?.documentTemplates;
@@ -323,6 +328,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number,today:()=>string): L
     saveSetupDraft:saveDraft, readSetupDraft:readDraft, readJournal,
     createFromDraft:(id,expected)=>run(true,current=>createWorkspace(current.state,id,expected.name,expected.profile),validateDraft(expected)),
     readState: () => run(false),
+    readLocalAlerts:fullBackup.readLocalAlerts,setLocalAlertPreference:fullBackup.setLocalAlertPreference,
     setLocalCatalogPin:fullBackup.setLocalCatalogPin,setLocalStockMinimum:fullBackup.setLocalStockMinimum,readLocalPurchaseDraft:fullBackup.readLocalPurchaseDraft,saveLocalPurchaseDraft:fullBackup.saveLocalPurchaseDraft,reviewLocalPurchaseDraft:fullBackup.reviewLocalPurchaseDraft,confirmLocalPurchaseOrder:fullBackup.confirmLocalPurchaseOrder,reviewLocalPurchaseOrder:fullBackup.reviewLocalPurchaseOrder,applyLocalPurchaseMovement:fullBackup.applyLocalPurchaseMovement,reviewLocalPurchaseMovement:fullBackup.reviewLocalPurchaseMovement,
     saveLocalOrderDocument:fullBackup.saveLocalOrderDocument,saveLocalPlanningDocument:fullBackup.saveLocalPlanningDocument,listLocalSavedDocuments:fullBackup.listLocalSavedDocuments,readLocalSavedDocument:fullBackup.readLocalSavedDocument,
     saveLocalDocumentTemplate:async (expected,draft)=>{
@@ -340,7 +346,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number,today:()=>string): L
       const verified=value.state.workspace?.documentTemplates?await verifiedImport(value):null;
       if(value.formatVersion!==1)return fullBackup.previewFullBackup(value,verified??[]);
       const current=await run(false);
-      preserveStockMinimums(current.state,value.state);
+      preserveAlertPreferences(current.state,preserveStockMinimums(current.state,value.state));
       if(current.state.workspace&&current.state.workspace.id!==value.state.workspace?.id)throw new Error('Это копия другого бизнеса. Текущие данные сохранены.');
       assertDocumentTemplateHistory(current.state.workspace?.documentTemplates,value.state.workspace?.documentTemplates,true);
       assertVerifiedDocumentLogos(current.state.workspace?.documentTemplates,value.state.workspace?.documentTemplates,verified??[]);

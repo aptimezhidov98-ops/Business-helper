@@ -104,7 +104,7 @@ function sameArchiveValue(value:unknown,wanted:unknown):boolean{
  return value===wanted;
 }
 function archiveEvent(value:unknown):boolean{
- if(!archiveObject(value,['businessId','orderId','opId','expectedRevision','action'],['stock','executionDay'])||!archiveObject(value.action,['type'],['amount','lineId','quantityMilli','unitPrice','title','dueDate','notes','clientId','clientSnapshot','lines','materialPlan','material','archived','acknowledgedObligations','stage','prepayment','payment']))return false;
+ if(!archiveObject(value,['businessId','orderId','opId','expectedRevision','action'],['stock','executionDay'])||!archiveObject(value.action,['type'],['amount','lineId','quantityMilli','unitPrice','title','dueDate','notes','clientId','clientSnapshot','lines','materialPlan','material','archived','acknowledgedObligations','stage','prepayment','payment','priority']))return false;
  const normalized=normalizeOrderAction(value.action as OrderAction);
  return sameArchiveValue(value.action,normalized);
 }
@@ -315,8 +315,8 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
   applyLocalOrder:async original=>{
    // A submitted receipt/refund keeps its exact operation and references even
    // if the caller changes an input object while IndexedDB is opening.
-   const payment=original?.action?.type==='receive'||original?.action?.type==='refund',command=payment?structuredClone(original):original;
-   const checkArchive=payment&&Object.hasOwn(command.action,'payment');
+   const payment=original?.action?.type==='receive'||original?.action?.type==='refund',priority=original?.action?.type==='set_priority',command=payment||priority?structuredClone(original):original;
+   const checkArchive=priority||payment&&Object.hasOwn(command.action,'payment');
    return run<Order>(true,(ctx,finish)=>{
    if(command.businessId!==ctx.businessId)throw new Error('Операция относится к другому бизнесу.');
    const orderId=id(command.orderId),opId=id(command.opId),action=normalizeOrderAction(command.action);

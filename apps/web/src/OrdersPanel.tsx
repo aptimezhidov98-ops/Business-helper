@@ -1,3 +1,5 @@
+import {orderPriority} from '../../../packages/domain/src/business-alerts.ts';
+import type {OrderPriority} from '../../../packages/domain/src/orders.ts';
 import {watchStockCivilDay,lotFormEvidence,existingLotField,renderLotFields,type LotField} from './lot-form.ts';
 import {lotTotal} from '../../../packages/domain/src/stock-lots.ts';
 import {CASH_METHODS,normalizePaymentMetadata,type CashMethod,type PaymentMetadata} from '../../../packages/domain/src/payment-reference.ts';
@@ -416,7 +418,10 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
   }catch(e){setError(errorText(e));}
  }
  const selected=orders.find(o=>o.id===selectedId)??null;
+ const selectedSnapshotRef=useRef(selected);selectedSnapshotRef.current=selected;
  const selectedPrepayment=selected?(selected.confirmed?selected.prepayment??null:quotePrepayment(selected)):null;
+ const priorityNames={low:'Низкий',normal:'Обычный',high:'Высокий'} as const;
+ function assignPriority(value:string){if(!selected||selectedSnapshotRef.current!==selected||!formEditable()||editingRef.current||actionFormRef.current||returnFormRef.current||selectedIdRef.current!==selected.id||!['draft','confirmed','in_progress'].includes(selected.status)||selected.archived||!['low','normal','high'].includes(value)||orderPriority(selected)===value)return;void runCommand(commandFor(selected,{type:'set_priority',priority:value as OrderPriority}));}
  function assignWorkStage(id:string){
   if(!selected||!formEditable()||editingRef.current||actionFormRef.current||returnFormRef.current||selectedIdRef.current!==selected.id||!['draft','confirmed','in_progress'].includes(selected.status))return;
   const stage=id?workflow.stages.find(row=>row.id===id):null;if(id&&!stage)return;
@@ -555,7 +560,7 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
  }
  function orderCard(o:Order){
   const summary=orderSummary(o);
-  return <article className="card order-card" key={o.id}><div className="order-top"><div><h2>{o.title}</h2><p className="muted">{o.dueDate?'Срок: '+o.dueDate:'Срок не установлен'}</p>{o.clientId!==null&&<p className="muted">Клиент: {clientCaption(o)}</p>}</div><span className="status">{STATUS_LABEL[o.status]}{o.archived?' · Архив':''}</span></div>{(o.workStage||['draft','confirmed','in_progress'].includes(o.status))&&<p className="muted">Этап: {workStageCaption(o,workflow)}</p>}<strong>{displayAmount(summary.total)}</strong><p className="muted">Получено: {formatMoney(summary.received)}{summary.refunded>0?' · Возвращено '+formatMoney(summary.refunded):''}</p><button className="btn secondary" onClick={()=>openOrder(o)} aria-label={'Открыть заказ: '+o.title}>Подробнее</button></article>;
+  return <article className="card order-card" key={o.id}><div className="order-top"><div><h2>{o.title}</h2><p className="muted">{o.dueDate?'Срок: '+o.dueDate:'Срок не установлен'}</p>{o.clientId!==null&&<p className="muted">Клиент: {clientCaption(o)}</p>}</div><span className="status">{STATUS_LABEL[o.status]}{o.archived?' · Архив':''}</span></div><p className="muted">Приоритет: {priorityNames[orderPriority(o)]}</p>{(o.workStage||['draft','confirmed','in_progress'].includes(o.status))&&<p className="muted">Этап: {workStageCaption(o,workflow)}</p>}<strong>{displayAmount(summary.total)}</strong><p className="muted">Получено: {formatMoney(summary.received)}{summary.refunded>0?' · Возвращено '+formatMoney(summary.refunded):''}</p><button className="btn secondary" onClick={()=>openOrder(o)} aria-label={'Открыть заказ: '+o.title}>Подробнее</button></article>;
  }
  if(!listCurrent)return <><div className="heading"><h1>Заказы</h1></div>{activeScope.current===scope&&!loading&&loadError?<div className="notice error" role="alert">{loadError}<button className="btn secondary" onClick={()=>void refresh()}>Повторить загрузку</button></div>:<p role="status">Загружаем заказы…</p>}</>;
  const affectedPositions=editing?.form.lines.flatMap((line,index)=>sourceConflictLines.includes(line.id)?[`${index+1}: ${line.catalogSnapshot?.name??line.label}`]:[])??[];
@@ -660,6 +665,7 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
   </>}<button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>void openRepeat(selected)}>Повторить заказ</button>{selected.archived?<button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>changeArchive(false)}>Вернуть в список</button>:canArchiveOrder(selected)?<button className="btn secondary" disabled={locked||!!actionForm||!!returnForm} onClick={()=>changeArchive(true)}>Переместить в архив</button>:null}</div>
   {selected.archived?<p className="muted">Заказ в архиве. Данные, оплаты и складские движения сохранены.</p>:canArchiveOrder(selected)?<p className="muted">Архив скрывает заказ из обычного списка и доски, не удаляя данные.</p>:null}
   {(selected.archived||canArchiveOrder(selected))&&archivedBalance(selected)&&<p className="notice">{archivedBalance(selected)} Заказ учитывается в финансах, оплату и возврат можно записать из архивной карточки.</p>}</section>
+  <section className="card"><h2>Приоритет заказа</h2>{['draft','confirmed','in_progress'].includes(selected.status)&&!selected.archived?<label>Изменить приоритет<select aria-label="Приоритет заказа" value={orderPriority(selected)} disabled={locked||!!actionForm||!!returnForm} onChange={e=>assignPriority(e.target.value)}>{Object.entries(priorityNames).map(([v,label])=><option key={v} value={v}>{label}</option>)}</select></label>:<p>{priorityNames[orderPriority(selected)]}</p>}<p className="muted">Не изменяет срок, статус, оплату или склад.</p></section>
   {(selected.workStage||['draft','confirmed','in_progress'].includes(selected.status))&&<section className="card"><h2>Рабочий этап</h2><p>{workStageCaption(selected,workflow)}</p>
    {['draft','confirmed','in_progress'].includes(selected.status)&&<label>Изменить этап<select aria-label="Рабочий этап" value={selected.workStage?.id??''} disabled={locked||!!actionForm||!!returnForm} onChange={e=>assignWorkStage(e.target.value)}><option value="">Не назначен</option>{selected.workStage&&!workflow.stages.some(row=>row.id===selected.workStage?.id)&&<option value={selected.workStage.id} disabled>{workStageCaption(selected,workflow)}</option>}{workflow.stages.map(stage=><option key={stage.id} value={stage.id}>{stage.name}</option>)}</select></label>}
    <p className="muted">Этап не изменяет фактический статус, оплату или склад.</p></section>}

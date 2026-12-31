@@ -1,3 +1,4 @@
+import {scopedAlertPreferences,type AlertPreferences} from './alert-preferences.ts';
 import {normalizeStockMinimums,type StockMinimum} from './stock-minimum.ts';
 import {normalizeDocumentTemplateProfile,type DocumentTemplateProfile} from './document-template.ts';
 export const THEMES = {
@@ -25,12 +26,13 @@ export type DashboardCard = { readonly module: ModuleId; readonly visible: boole
 export type OrderStage={readonly id:string;readonly name:string};
 export type OrderBoardGrouping='stage'|'status';
 export type OrderWorkflow={readonly stages:readonly OrderStage[];readonly autoAssignFirst:boolean;readonly boardGrouping?:OrderBoardGrouping};
-export type Workspace = { readonly cards: readonly DashboardCard[]; readonly id: string; readonly name: string; readonly profile: ProfileId; readonly orderWorkflow?:OrderWorkflow; readonly documentTemplates?:DocumentTemplateProfile; readonly pinnedCatalogIds?:readonly string[]; readonly stockMinimums?:readonly StockMinimum[]; readonly modules: readonly ModuleId[]; readonly page: PageId };
+export type Workspace = { readonly cards: readonly DashboardCard[]; readonly id: string; readonly name: string; readonly profile: ProfileId; readonly orderWorkflow?:OrderWorkflow; readonly documentTemplates?:DocumentTemplateProfile; readonly pinnedCatalogIds?:readonly string[]; readonly stockMinimums?:readonly StockMinimum[]; readonly alertPreferences?:AlertPreferences; readonly modules: readonly ModuleId[]; readonly page: PageId };
 export type WorkspaceState = { readonly version: 1; readonly theme: ThemeId; readonly workspace: Workspace | null };
 const moduleIds = Object.keys(MODULES) as ModuleId[];
 const has = <T extends object>(record: T, key: unknown): key is keyof T => typeof key === 'string' && Object.hasOwn(record, key);
 const obj = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const exactKeys = (value: Record<string, unknown>, keys: readonly string[]) => Object.keys(value).length === keys.length && keys.every(k => Object.hasOwn(value, k));
+function checkedAlertPreferences(value:unknown,businessId:string):AlertPreferences{const p=scopedAlertPreferences(value,businessId);if(!p.read.length&&!p.muted.length)throw Error('Пустые настройки уведомлений должны отсутствовать.');return p;}
 function checkedName(value: unknown): string {
   if (typeof value !== 'string' || value.trim().length < 1 || value.trim().length > 100) throw new Error('Введите название бизнеса (1–100 символов).');
   return value.trim();
@@ -168,7 +170,7 @@ export function validateSnapshot(input: unknown): WorkspaceState {
   const state: WorkspaceState = { version: 1, theme: input.theme, workspace: null };
   if (input.workspace === null) return state;
   const w = input.workspace;
-  if (!obj(w) || !exactKeys(w,['id','name','profile','modules','page','cards',...(Object.hasOwn(w,'orderWorkflow')?['orderWorkflow']:[]),...(Object.hasOwn(w,'documentTemplates')?['documentTemplates']:[]),...(Object.hasOwn(w,'pinnedCatalogIds')?['pinnedCatalogIds']:[]),...(Object.hasOwn(w,'stockMinimums')?['stockMinimums']:[])])) throw new Error('Некорректные данные бизнеса.');
+  if (!obj(w) || !exactKeys(w,['id','name','profile','modules','page','cards',...(Object.hasOwn(w,'orderWorkflow')?['orderWorkflow']:[]),...(Object.hasOwn(w,'documentTemplates')?['documentTemplates']:[]),...(Object.hasOwn(w,'pinnedCatalogIds')?['pinnedCatalogIds']:[]),...(Object.hasOwn(w,'stockMinimums')?['stockMinimums']:[]),...(Object.hasOwn(w,'alertPreferences')?['alertPreferences']:[])])) throw new Error('Некорректные данные бизнеса.');
   if (w.id === 'demo') throw new Error('Демо нельзя сохранять как реальный бизнес.');
   const id = checkedId(w.id), name = checkedName(w.name);
   if (!has(PROFILES, w.profile)) throw new Error('Некорректный профиль бизнеса.');
@@ -177,5 +179,9 @@ export function validateSnapshot(input: unknown): WorkspaceState {
   if (w.page !== 'home' && w.page !== 'settings' && (!has(MODULES,w.page) || !modules.includes(w.page))) throw new Error('Некорректный открытый раздел.');
   if (!Array.isArray(w.cards) || w.cards.length !== moduleIds.length || !w.cards.every(c => obj(c) && exactKeys(c,['module','visible','size']) && has(MODULES,c.module) && typeof c.visible === 'boolean' && (c.size === 'normal' || c.size === 'wide')) || new Set(w.cards.map(c => c.module)).size !== moduleIds.length) throw new Error('Некорректные карточки.');
   const cards = w.cards.map(c => ({ module: c.module, visible: c.visible, size: c.size })) as DashboardCard[];
-  return { ...state, workspace: { id, name, profile: w.profile, cards, modules, page: w.page as PageId,...(Object.hasOwn(w,'orderWorkflow')?{orderWorkflow:normalizeWorkflow(w.orderWorkflow)}:{}),...(Object.hasOwn(w,'documentTemplates')?{documentTemplates:normalizeDocumentTemplateProfile(w.documentTemplates,id)}:{}),...(Object.hasOwn(w,'pinnedCatalogIds')?{pinnedCatalogIds:normalizeCatalogPins(w.pinnedCatalogIds)}:{}),...(Object.hasOwn(w,'stockMinimums')?{stockMinimums:normalizeStockMinimums(w.stockMinimums)}:{}) } };
+  return { ...state, workspace: { id, name, profile: w.profile, cards, modules, page: w.page as PageId,...(Object.hasOwn(w,'orderWorkflow')?{orderWorkflow:normalizeWorkflow(w.orderWorkflow)}:{}),...(Object.hasOwn(w,'documentTemplates')?{documentTemplates:normalizeDocumentTemplateProfile(w.documentTemplates,id)}:{}),...(Object.hasOwn(w,'pinnedCatalogIds')?{pinnedCatalogIds:normalizeCatalogPins(w.pinnedCatalogIds)}:{}),...(Object.hasOwn(w,'stockMinimums')?{stockMinimums:normalizeStockMinimums(w.stockMinimums)}:{}),...(Object.hasOwn(w,'alertPreferences')?{alertPreferences:checkedAlertPreferences(w.alertPreferences,id)}:{}) } };
 }
+
+/** Alert markers are changed only by the scoped notification transaction or a full restore. */
+export function preserveAlertPreferences(current:WorkspaceState,proposed:WorkspaceState):WorkspaceState{const old=current.workspace,next=proposed.workspace;if(!next)return proposed;const saved=old?.id===next.id?old.alertPreferences:undefined;if(next.alertPreferences!==undefined&&JSON.stringify(saved)!==JSON.stringify(next.alertPreferences))throw Error('Настройки уведомлений меняются в списке уведомлений или полной резервной копией.');return saved!==undefined&&next.alertPreferences===undefined?{...proposed,workspace:{...next,alertPreferences:saved}}:proposed;}
+export function withoutAlertPreferences(state:WorkspaceState):WorkspaceState{if(!state.workspace?.alertPreferences)return state;const {alertPreferences:_,...workspace}=state.workspace;return {...state,workspace};}
