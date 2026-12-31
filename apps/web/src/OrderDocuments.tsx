@@ -1,29 +1,68 @@
 import {useLayoutEffect,useRef,useState} from 'react';
 import type {Order} from '../../../packages/domain/src/orders.ts';
 import type {LocalStore} from './local-store.ts';
-import {buildOrderDocument,DOCUMENT_LABEL,orderDocumentCurrent,orderDocumentObservationCurrent,printOrderDocument,type OrderDocument,type OrderDocumentContext,type OrderDocumentKind} from './order-document.ts';
+import {buildOrderDocument,DOCUMENT_LABEL,orderActLines,orderDocumentCurrent,orderDocumentObservationCurrent,printOrderDocument,type OrderActMode,type OrderDocument,type OrderDocumentContext,type OrderDocumentKind} from './order-document.ts';
+
+import {formatQuantity,UNITS} from './order-view.ts';
 
 type Props={order:Order;context:OrderDocumentContext;store:LocalStore|null;disabled:boolean;isParentBusy:()=>boolean;onObserved:(order:Order)=>void;onWorkspaceChanged:()=>void};
-const kinds:OrderDocumentKind[]=['invoice','proposal','summary'];
+const kinds:OrderDocumentKind[]=['invoice','proposal','summary','act'];
 type Selection={document:OrderDocument;store:LocalStore;rejected:boolean};
+type ActDraft={order:Order;context:OrderDocumentContext;store:LocalStore;mode:OrderActMode|null;lineIds:readonly string[]};
+function scopeMatches(draft:Pick<ActDraft,'order'|'context'|'store'>,live:Props){
+ return live.store===draft.store&&live.order===draft.order&&live.context.businessId===draft.context.businessId&&live.context.businessName===draft.context.businessName&&live.context.demo===draft.context.demo;
+}
 
 export function OrderDocuments(props:Props){
  const {order,context,store,disabled,isParentBusy}=props;
  const [preview,setPreview]=useState<OrderDocument|null>(null);
+ const [actDraft,setActDraft]=useState<ActDraft|null>(null);
  const [message,setMessage]=useState('');
  const [rejected,setRejected]=useState(false);
  const [working,setWorking]=useState(false);
- const mounted=useRef(false),workingRef=useRef(false),selection=useRef<Selection|null>(null);
+ const mounted=useRef(false),workingRef=useRef(false),selection=useRef<Selection|null>(null),draftRef=useRef<ActDraft|null>(null);
  const latest=useRef(props);
- useLayoutEffect(()=>{mounted.current=true;return()=>{mounted.current=false;selection.current=null;};},[]);
+ useLayoutEffect(()=>{mounted.current=true;return()=>{mounted.current=false;selection.current=null;draftRef.current=null;};},[]);
  useLayoutEffect(()=>{latest.current=props;},[props]);
  const current=!rejected&&preview!==null&&selection.current?.document===preview&&selection.current.store===store&&orderDocumentCurrent(preview,order,context);
  const available=!context.demo&&store!==null&&!disabled&&!working;
- function open(kind:OrderDocumentKind){
+ const draftCurrent=actDraft!==null&&scopeMatches(actDraft,props);
+ const partialLines=draftCurrent?orderActLines(order,'partial'):[];
+ const actLines=actDraft?.mode==='full'&&draftCurrent?orderActLines(order,'full'):partialLines;
+ const selectedIds=new Set(actDraft?.lineIds);
+ function sameScope(draft:Pick<ActDraft,'order'|'context'|'store'>){
+  return mounted.current&&scopeMatches(draft,latest.current);
+ }
+ function canOpen(){
   const live=latest.current;
-  if(!available||!store||!mounted.current||workingRef.current||isParentBusy()||live.store!==store||live.order!==order||live.context.businessId!==context.businessId||live.context.businessName!==context.businessName||live.context.demo!==context.demo||live.disabled||live.isParentBusy())return;
-  try{const doc=buildOrderDocument(order,context,kind);selection.current={document:doc,store,rejected:false};setPreview(doc);setRejected(false);setMessage('');}
+  return available&&store!==null&&!workingRef.current&&!isParentBusy()&&!live.disabled&&!live.isParentBusy()&&sameScope({order,context,store});
+ }
+ function editDraft(next:ActDraft|null){draftRef.current=next;setActDraft(next);}
+ function show(doc:OrderDocument,origin:LocalStore){
+  editDraft(null);selection.current={document:doc,store:origin,rejected:false};setPreview(doc);setRejected(false);setMessage('');
+ }
+ function open(kind:OrderDocumentKind){
+  if(!store||!canOpen())return;
+  if(kind==='act'){
+   selection.current=null;setPreview(null);setRejected(false);setMessage('');
+   editDraft({order,context,store,mode:null,lineIds:[]});return;
+  }
+  try{show(buildOrderDocument(order,context,kind),store);}
   catch(e){setMessage(e instanceof Error?e.message:'Документ не подготовлен.');}
+ }
+ function draftEditable(draft:ActDraft){return canOpen()&&draftRef.current===draft&&sameScope(draft);}
+ function chooseMode(draft:ActDraft,mode:OrderActMode){
+  if(!draftEditable(draft))return;
+  editDraft({...draft,mode,lineIds:orderActLines(draft.order,mode).map(item=>item.id)});
+ }
+ function toggleLine(draft:ActDraft,id:string){
+  if(!draftEditable(draft)||!draft.mode||!orderActLines(draft.order,draft.mode).some(item=>item.id===id))return;
+  editDraft({...draft,lineIds:draft.lineIds.includes(id)?draft.lineIds.filter(old=>old!==id):[...draft.lineIds,id]});
+ }
+ function previewAct(draft:ActDraft){
+  if(!draftEditable(draft)||!draft.mode)return;
+  try{show(buildOrderDocument(draft.order,draft.context,'act',{mode:draft.mode,lineIds:draft.lineIds}),draft.store);}
+  catch(e){setMessage(e instanceof Error?e.message:'Акт не подготовлен.');}
  }
  function close(doc:OrderDocument){
   if(workingRef.current||selection.current?.document!==doc)return;
@@ -78,9 +117,25 @@ export function OrderDocuments(props:Props){
   }catch(e){if(stillShown(doc)){if(mode!=='pdf'||phase==='verify')reject(doc);setMessage(e instanceof Error?e.message:'Не удалось подтвердить актуальность документа.');}}
   finally{workingRef.current=false;if(mounted.current)setWorking(false);}
  }
- if(context.demo)return <section className="card"><h2>Документы</h2><p className="muted">Счета, предложения и копирование сводки доступны в реальном бизнесе. Демо-данные не экспортируются.</p></section>;
+ if(context.demo)return <section className="card"><h2>Документы</h2><p className="muted">Счета, предложения, акты и копирование сводки доступны в реальном бизнесе. Демо-данные не экспортируются.</p></section>;
  return <section className="card order-documents"><h2>Документы</h2>
-  <div className="actions">{kinds.map(kind=><button type="button" className={'btn '+(preview?.kind===kind?'':'secondary')} key={kind} aria-pressed={preview?.kind===kind} disabled={!available} onClick={()=>open(kind)}>{DOCUMENT_LABEL[kind]}</button>)}</div>
+  <div className="actions">{kinds.map(kind=>{const active=preview?.kind===kind||kind==='act'&&actDraft!==null;return <button type="button" className={'btn '+(active?'':'secondary')} key={kind} aria-pressed={active} disabled={!available} onClick={()=>open(kind)}>{DOCUMENT_LABEL[kind]}</button>;})}</div>
+  {actDraft&&<>
+   <h3>Акт выполненных работ</h3>
+   {!draftCurrent?<div className="notice" role="status">Заказ или бизнес изменился. Откройте актуальный акт.</div>:!partialLines.length?<p className="muted" role="status">Нет подтверждённого выполнения. Сначала отметьте выполненные количества в заказе.</p>:<>
+    <p className="muted">Выберите, какие фактически выполненные работы включить. Для полного режима нужны позиции, выполненные во всём заказанном объёме.</p>
+    <div className="actions">
+     <button type="button" className={'btn '+(actDraft.mode==='partial'?'':'secondary')} aria-pressed={actDraft.mode==='partial'} disabled={!available} onClick={()=>chooseMode(actDraft,'partial')}>Частичное выполнение</button>
+     <button type="button" className={'btn '+(actDraft.mode==='full'?'':'secondary')} aria-pressed={actDraft.mode==='full'} disabled={!available} onClick={()=>chooseMode(actDraft,'full')}>Только полностью выполненные</button>
+    </div>
+    {actDraft.mode&&<>
+     {actLines.map(item=><label key={item.id} className="check"><input type="checkbox" value={item.id} checked={selectedIds.has(item.id)} disabled={!available} onChange={()=>toggleLine(actDraft,item.id)}/>{item.label} · выполнено {formatQuantity(item.fulfilledMilli)} из {formatQuantity(item.quantityMilli)} {UNITS[item.unit]}</label>)}
+     {!actLines.length&&<p className="muted">Нет полностью выполненных позиций. Можно выбрать частичное выполнение.</p>}
+     <div className="actions"><button type="button" className="btn" disabled={!available||!actDraft.lineIds.length} onClick={()=>previewAct(actDraft)}>Предпросмотр акта</button></div>
+    </>}
+   </>}
+   <button type="button" className="btn secondary" disabled={working} onClick={()=>{if(draftRef.current===actDraft&&!workingRef.current){editDraft(null);setMessage('');}}}>Закрыть</button>
+  </>}
   {preview&&<>
    <h3>{preview.title}</h3>
    {!current&&<div className="notice" role="status">Заказ или название бизнеса изменились. Актуальность документа не подтверждена. Откройте его заново.</div>}

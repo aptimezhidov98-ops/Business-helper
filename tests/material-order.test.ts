@@ -195,3 +195,22 @@ test('archive reserve observations never rewind the same SKU catalogue version a
  await assert.rejects(target.previewBackup(forged));await assert.rejects(target.restoreBackup(forged,await target.previewBackup(archive)));
  assert.deepEqual(await target.exportBackup(4),before);assert.deepEqual(await s.exportBackup(4),archive);target.close();s.close();
 });
+
+test('completion act never treats manufactured-but-not-issued items or cancelled remainder as work; stock and money remain unchanged',async()=>{
+ const {s,order}=await fixture(),context={businessId,businessName:'QA',demo:false};
+ const {buildOrderDocument,orderDocumentObservationCurrent}=await import('../apps/web/src/order-document.ts');
+ try{
+  const confirmed=await s.applyLocalOrder(cmd(order,'confirm',confirmAction()));
+  const made=await s.applyLocalOrder(cmd(confirmed,'make',{type:'manufacture_line',lineId:'cake',quantityMilli:1000,material:actual(320,2)}));
+  assert.equal(made.lines[0].fulfilledMilli,0);assert.equal(made.lines[0].manufacturedMilli,1000);
+  assert.throws(()=>buildOrderDocument(made,context,'act',{mode:'partial',lineIds:['cake']}),/выполн/i);
+  const issued=await s.applyLocalOrder(cmd(made,'issue',{type:'fulfill_line',lineId:'cake',quantityMilli:1000,material:{pins:[],actual:[]}}));
+  const canceled=await s.applyLocalOrder(cmd(issued,'cancel',{type:'cancel_all',material:{pins:[{catalogId:'flour',revision:3}],actual:[]}}));
+  const before=await s.exportBackup(4);
+  const doc=buildOrderDocument(canceled,context,'act',{mode:'partial',lineIds:['cake']});
+  assert.match(doc.text,/cake — 1 шт\. × 3,00 ₽ = 3,00 ₽/);assert.equal(doc.payable,null);
+  assert.throws(()=>buildOrderDocument(canceled,context,'act',{mode:'full',lineIds:['cake']}),/выполн/i);
+  assert.equal(orderDocumentObservationCurrent(doc,await s.readLocalOrderDocumentSnapshot(order.id),context),true);
+  assert.deepEqual(await s.exportBackup(4),before);
+ }finally{s.close();}
+});

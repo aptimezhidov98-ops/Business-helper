@@ -117,3 +117,46 @@ test('same id and revision from a different restored history cannot prove the pr
  const doc=buildOrderDocument(first,business,'invoice');
  assert.equal(orderDocumentCurrent(doc,replacement,business),false);
 });
+
+test('completion act selects only confirmed fulfillment, with strict full-line mode and exact local amounts',()=>{
+ let order=act(createOrder({businessId:'biz',id:'work',title:'Монтаж',notes:'PRIVATE INTERNAL',lines:[
+  {id:'full',label:'Установка',unit:'service',quantityMilli:1000,unitPrice:10000,unitCost:73123},
+  {id:'partial',label:'Настройка',unit:'hour',quantityMilli:2000,unitPrice:12345,unitCost:2000},
+  {id:'closed',label:'Доставка',unit:'piece',quantityMilli:10000,unitPrice:10000,unitCost:null},
+  {id:'waiting',label:'Неисполненная работа',unit:'service',quantityMilli:1000,unitPrice:70000,unitCost:null},
+  {id:'cancelled',label:'Отменённая работа',unit:'service',quantityMilli:1000,unitPrice:50000,unitCost:null},
+  {id:'unknown',label:'Цена неизвестна',unit:'hour',quantityMilli:2000,unitPrice:null,unitCost:1},
+  {id:'free',label:'Бесплатная работа',unit:'service',quantityMilli:1000,unitPrice:0,unitCost:null}
+ ]}),{type:'confirm'});
+ for(const [lineId,quantityMilli] of [['full',1000],['partial',1250],['closed',4000],['unknown',1000],['free',1000]] as const)order=act(order,{type:'fulfill_line',lineId,quantityMilli});
+ for(const [lineId,quantityMilli] of [['closed',6000],['cancelled',1000]] as const)order=act(order,{type:'cancel_line',lineId,quantityMilli});
+ const before=JSON.stringify(order);
+ const partial=buildOrderDocument(order,business,'act',{mode:'partial',lineIds:['closed','full','partial']});
+ assert.match(partial.title,/Акт выполненных работ/);
+ assert.match(partial.text,/Установка — 1 услуга × 100,00 ₽ = 100,00 ₽/);
+ assert.match(partial.text,/Настройка — 1,25 ч × 123,45 ₽ = 154,31 ₽/);
+ assert.match(partial.text,/Доставка — 4 шт\. × 100,00 ₽ = 400,00 ₽/);
+ assert.match(partial.text,/Итого.*654,31 ₽/);
+ assert.doesNotMatch(partial.text,/Неисполненная работа|Отменённая работа|Цена неизвестна|Бесплатная работа|PRIVATE INTERNAL|731,23|Получено|Осталось получить/);
+ assert.equal(partial.payable,null);
+ assert.match(partial.text,/не подтверждение оплаты/i);
+ assert.match(partial.text,/не.*официальн/i);
+ assert.match(partial.text,/на дату|на момент|на текущую версию/i);
+ const full=buildOrderDocument(order,business,'act',{mode:'full',lineIds:['full','free']});
+ assert.match(full.text,/Установка/);assert.match(full.text,/Бесплатная работа.*0,00 ₽/);
+ assert.match(full.text,/Итого.*100,00 ₽/);assert.doesNotMatch(full.text,/Настройка|Доставка/);
+ for(const id of ['partial','closed','waiting','cancelled','unknown'])assert.throws(()=>buildOrderDocument(order,business,'act',{mode:'full',lineIds:[id]}),/выполн/i);
+ const unknown=buildOrderDocument(order,business,'act',{mode:'partial',lineIds:['full','unknown']});
+ assert.match(unknown.text,/Цена неизвестна.*Цена уточняется/);
+ assert.match(unknown.text,/Итого.*Цена уточняется/);assert.equal(unknown.payable,null);
+ assert.throws(()=>buildOrderDocument(order,business,'act',{mode:'partial',lineIds:[]}),/выберите|позици/i);
+ for(const ids of [['ghost'],['waiting'],['cancelled'],['full','full']])assert.throws(()=>buildOrderDocument(order,business,'act',{mode:'partial',lineIds:ids}),/позици|выполн/i);
+ assert.throws(()=>buildOrderDocument(base(),business,'act',{mode:'partial',lineIds:['one']}),/выполн|подтвержд/i);
+ assert.throws(()=>buildOrderDocument(order,business,'act'),/выберите|режим|позици/i);
+ assert.equal(JSON.stringify(order),before);
+ assert.equal(orderDocumentCurrent(partial,order,business),true);
+ assert.equal(orderDocumentCurrent(partial,act(order,{type:'fulfill_line',lineId:'partial',quantityMilli:750}),business),false);
+ // A valid restored history can reuse revision and ID. Exact content must still agree.
+ const substituted={...order,lines:order.lines.map(line=>line.id==='partial'?{...line,fulfilledMilli:1000}:line)};
+ assert.equal(orderDocumentCurrent(partial,substituted,business),false);
+});

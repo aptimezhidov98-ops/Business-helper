@@ -50,3 +50,22 @@ test('multipage order PDF includes all 1000 long positions and explicit unsuppor
  const unsupported=buildOrderDocument(createOrder({businessId:'biz',id:'emoji',title:'Работа 😀',lines:[{id:'l',label:'Работа',unit:'piece',quantityMilli:1000,unitPrice:1,unitCost:null}]}),context,'summary');
  assert.throws(()=>lib.exportOrderDocumentPdf(unsupported,font),/U\+1F600.*текст/i);
 });
+
+test('actual act PDF preserves fulfilled quantities, explicitly unknown price, 0-price completed work and a single revision marker',async()=>{
+ let order=act(createOrder({businessId:'biz',id:'act-unknown',title:'Монтаж',notes:'PRIVATE INTERNAL',lines:[
+  {id:'unknown',label:'Наладка',unit:'hour',quantityMilli:2000,unitPrice:null,unitCost:73123},
+  {id:'free',label:'Осмотр',unit:'service',quantityMilli:1000,unitPrice:0,unitCost:12345},
+  {id:'waiting',label:'Ожидание',unit:'service',quantityMilli:1000,unitPrice:50000,unitCost:null}
+ ]}),{type:'confirm'});
+ order=act(order,{type:'fulfill_line',lineId:'unknown',quantityMilli:1250});order=act(order,{type:'cancel_line',lineId:'unknown',quantityMilli:750});
+ order=act(order,{type:'fulfill_line',lineId:'free',quantityMilli:1000});
+ const before=JSON.stringify(order);
+ const doc=buildOrderDocument(order,context,'act',{mode:'partial',lineIds:['unknown','free']});
+ const result=await pdf(doc);
+ assert.match(result.text,/Наладка — 1,25 ч × Цена уточняется = Цена уточняется/);
+ assert.match(result.text,/Осмотр — 1 услуга × 0,00 ₽ = 0,00 ₽/);
+ assert.match(result.text,/Итого за включённые работы: Цена уточняется/);
+ assert.equal(result.text.split('Версия заказа: '+order.revision).length-1,1);
+ assert.doesNotMatch(result.text,/Ожидание|PRIVATE INTERNAL|731,23|123,45|Осталось получить/);
+ assert.equal(JSON.stringify(order),before);
+});

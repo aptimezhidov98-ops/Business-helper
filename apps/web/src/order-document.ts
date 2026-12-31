@@ -1,20 +1,55 @@
 import {printLocalDocument} from './print-document.ts';
 import {orderSummary,type Order} from '../../../packages/domain/src/orders.ts';
-import {formatMoney,lineAmount} from '../../../packages/domain/src/money.ts';
+import {formatMoney,lineAmount,sumIntegers} from '../../../packages/domain/src/money.ts';
 import {formatQuantity,STATUS_LABEL,UNITS} from './order-view.ts';
 import type {OrderDocumentSnapshot} from './order-store.ts';
 
-export type OrderDocumentKind='invoice'|'proposal'|'summary';
+export type OrderDocumentKind='invoice'|'proposal'|'summary'|'act';
+export type OrderActMode='partial'|'full';
+export type OrderActSelection={readonly mode:OrderActMode;readonly lineIds:readonly string[]};
 export type OrderDocumentContext={readonly businessId:string;readonly businessName:string;readonly demo:boolean};
 export type OrderDocument={
  readonly kind:OrderDocumentKind;readonly businessId:string;readonly businessName:string;readonly orderId:string;readonly revision:number;
- readonly title:string;readonly text:string;readonly payable:number|null;
+ readonly title:string;readonly text:string;readonly payable:number|null;readonly act?:OrderActSelection;
 };
-export const DOCUMENT_LABEL:Record<OrderDocumentKind,string>={invoice:'Счёт',proposal:'Предложение',summary:'Сводка'};
+export const DOCUMENT_LABEL:Record<OrderDocumentKind,string>={invoice:'Счёт',proposal:'Предложение',summary:'Сводка',act:'Акт'};
 const singleLine=(text:string)=>text.replace(/\s+/gu,' ').trim();
 const amount=(value:number|null)=>value===null?'Цена уточняется':formatMoney(value);
 
-export function buildOrderDocument(order:Order,context:OrderDocumentContext,kind:OrderDocumentKind):OrderDocument{
+/** A full position means the original requested quantity was completed,
+ * not simply that the remaining quantity was cancelled. No new fulfillment
+ * or payment is recorded by generating a document. */
+export function orderActLines(order:Order,mode:OrderActMode){
+ if(!order.confirmed||order.status==='cancelled')return [];
+ return order.lines.filter(item=>item.fulfilledMilli>0&&(mode==='partial'||item.fulfilledMilli===item.quantityMilli&&item.cancelledMilli===0));
+}
+function buildAct(order:Order,seller:string,recipient:string,selection:OrderActSelection|undefined):OrderDocument{
+ if(!selection||!['partial','full'].includes(selection.mode)||!Array.isArray(selection.lineIds)||!selection.lineIds.length)throw new Error('Выберите режим и выполненные позиции для акта.');
+ const requested=new Set(selection.lineIds);
+ if(requested.size!==selection.lineIds.length)throw new Error('Позиции акта не должны повторяться.');
+ const items=orderActLines(order,selection.mode).filter(item=>requested.has(item.id));
+ if(items.length!==requested.size)throw new Error('Выбранная позиция не подтверждена как выполненная в этом режиме.');
+ const heading='Акт выполненных работ';
+ const lines=[
+  heading,'Номер заказа: '+order.id,'Исполнитель: '+seller,'Получатель: '+recipient,'Заказ: '+singleLine(order.title),
+  'Версия заказа: '+order.revision,'Режим: '+(selection.mode==='full'?'Только полностью выполненные позиции':'Фактически выполненные количества'),
+  '', 'Включённые работы:',
+ ];
+ const amounts:number[]=[];
+ let incomplete=false;
+ for(const item of items){
+  const total=item.unitPrice===null?null:lineAmount(item.unitPrice,item.fulfilledMilli);
+  lines.push(singleLine(item.label)+' — '+formatQuantity(item.fulfilledMilli)+' '+UNITS[item.unit]+' × '+amount(item.unitPrice)+' = '+amount(total));
+  if(total===null)incomplete=true;else amounts.push(total);
+ }
+ lines.push('','Итого за включённые работы: '+amount(incomplete?null:sumIntegers(amounts)),
+  'Подтверждённое выполнение по локальным записям на момент указанной версии заказа. Неисполненные и отменённые количества не включены. Повторный акт может содержать те же работы.',
+  'Внутренний расчётный документ. Это не официально утверждённая форма, не подтверждение оплаты и не требование платежа.');
+ return {kind:'act',businessId:order.businessId,businessName:seller,orderId:order.id,revision:order.revision,title:heading,text:lines.join('\n'),payable:null,
+  act:{mode:selection.mode,lineIds:items.map(item=>item.id)}};
+}
+
+export function buildOrderDocument(order:Order,context:OrderDocumentContext,kind:OrderDocumentKind,act?:OrderActSelection):OrderDocument{
  if(context.demo)throw new Error('В демо документы для клиента не создаются.');
  if(order.businessId!==context.businessId)throw new Error('Заказ относится к другому бизнесу.');
  if(!Object.hasOwn(DOCUMENT_LABEL,kind))throw new Error('Неизвестный вид документа.');
@@ -23,6 +58,8 @@ export function buildOrderDocument(order:Order,context:OrderDocumentContext,kind
  const client=order.clientSnapshot;
  if(client&&(client.businessId!==order.businessId||client.clientId!==order.clientId))throw new Error('Снимок получателя относится к другому бизнесу или заказу.');
  const recipient=client?singleLine(client.name):order.clientId?'Имя не сохранено':'Не указан';
+ if(kind==='act')return buildAct(order,seller,recipient,act);
+ if(act!==undefined)throw new Error('Выбор работ относится только к акту.');
  const totals=orderSummary(order);
  const payable=order.confirmed&&order.status!=='cancelled'&&totals.total!==null&&totals.refundDue===0?totals.remainingDue:null;
  const heading=kind==='invoice'?(order.confirmed&&totals.total!==null?'Счёт по заказу':'Проект счёта'):kind==='proposal'?'Предложение по заказу':'Сводка заказа';
@@ -58,7 +95,7 @@ export function orderDocumentCurrent(document:OrderDocument,order:Order,context:
   ||document.orderId!==order.id||document.revision!==order.revision)return false;
  // Restore may replace valid history with the same ID and numeric revision.
  // Prove the exact customer-facing document, not only its version label.
- try{const actual=buildOrderDocument(order,context,document.kind);return actual.title===document.title&&actual.text===document.text&&actual.payable===document.payable;}
+ try{const actual=buildOrderDocument(order,context,document.kind,document.act);return actual.title===document.title&&actual.text===document.text&&actual.payable===document.payable;}
  catch{return false;}
 }
 

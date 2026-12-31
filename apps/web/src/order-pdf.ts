@@ -8,7 +8,7 @@ export function exportOrderDocumentPdf(document:OrderDocument,fontBytes:Uint8Arr
  if(!document.text||!document.title||!Number.isSafeInteger(document.revision)||document.revision<0)throw new Error('Документ заказа недоступен для PDF.');
  const [heading,...lines]=document.text.split('\n');
  if(heading!==document.title)throw new Error('Предпросмотр документа не подтверждён.');
- const groups:PdfGroup[]=[{kind:'block',parts:[{text:heading,size:19,accent:true},{text:'Версия заказа: '+document.revision}],gap:3}];
+ const groups:PdfGroup[]=[{kind:'block',parts:[{text:heading,size:19,accent:true},...(document.kind==='act'?[]:[{text:'Версия заказа: '+document.revision}])],gap:3}];
  for(const line of lines)groups.push({kind:'block',parts:[{text:line}],gap:0});
  return renderDocumentPdf(groups,document.title+' — версия '+document.revision,fontBytes,'Скопируйте текст или исправьте символ.');
 }
