@@ -1,3 +1,4 @@
+import {openingImportReceipt,projectStockOpening,stockOpeningPlanDigest,isStockOpeningOperationId,type StockOpeningPlan,type StockOpeningResult} from './stock-opening-import.ts';
 import {createPlanningRecord,planningIdentity,planningOriginal,openPlanningRecord,type PlanningDocument,type SavedPlanningRecord} from './saved-report-document.ts';
 import {financeReport} from './finance-view.ts';
 import {buildFinanceDocument} from './finance-document.ts';
@@ -19,7 +20,7 @@ import {nonNegativeInteger} from '../../../packages/domain/src/money.ts';
 import {createOrder,applyOrderCommand,orderSummary,orderActionFingerprint,type Order,type OrderInput,type OrderCommand,type OrderAction} from '../../../packages/domain/src/orders.ts';
 import {proposeMaterialPlan,checkMaterialPlan,materialEffects,materialEffectPins,type MaterialProposal} from './material-order.ts';
 import {draftComponentDemand} from './component-demand.ts';
-import {stockDirectoryRows,draftStockPreview,stockAvailability,type StockDirectorySnapshot,type OrderStockSnapshot,type OrderCostingSource} from './stock-view.ts';
+import {stockDirectoryRows,draftStockPreview,stockAvailability,type ObservedStockDirectory,type OrderStockSnapshot,type OrderCostingSource} from './stock-view.ts';
 import {DIRECTORY_STORES,validateDirectoryArchive,DirectoryIntegrityError,applicationHistory,applicationProjection,hasCostingReceipt} from './directory-store.ts';
 import {ORDER_STORE,OPERATION_STORE,validateOrderArchive,appendOrderEvent,prepareOrderCreation,OrderSourceConflictError,type OrderStockAccess,type OrderStockCoordination,type OrderStockCommit,type Receipt,type RecordEnvelope} from './order-store.ts';
 import {chooseConfirmStockScope,unknownConfirmStockScope,stockActionsFor,type OrderStockMetadata,type OrderStockView,type StockLineBinding,type StoredOrderEvent} from './order-stock.ts';
@@ -571,9 +572,9 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    if(!current.value.state.workspace)throw new Error('Сначала создайте бизнес.');
    finish(withStock(current.value).stockLedgers.find(ledger=>ledger.scope.catalogId===catalogId)??null);
   }),
-  readLocalStockDirectory:()=>run<StockDirectorySnapshot>(false,(_tx,current,finish)=>{
+  readLocalStockDirectory:()=>run<ObservedStockDirectory>(false,(_tx,current,finish)=>{
    const workspace=current.value.state.workspace;if(!workspace)throw new Error('Сначала создайте бизнес.');
-   finish({businessId:workspace.id,businessName:workspace.name,workspaceRevision:current.value.revision,...(workspace.documentTemplates?{documentTemplate:documentTemplate(workspace)}:{}),rows:stockDirectoryRows(workspace.id,[...catalogMap(current.value.directoryRecords).values()],withStock(current.value).stockLedgers)});
+   finish({businessId:workspace.id,businessName:workspace.name,workspaceRevision:current.value.revision,generation:current.generation,...(workspace.documentTemplates?{documentTemplate:documentTemplate(workspace)}:{}),rows:stockDirectoryRows(workspace.id,[...catalogMap(current.value.directoryRecords).values()],withStock(current.value).stockLedgers)});
   }),
   readLocalOrderStock:(orderId:string)=>run<OrderStockView|null>(false,(_tx,current,finish)=>{
    const record=stockOrderRecord(current.value,orderId);finish(record?stockView(current.value,record):null);
@@ -593,6 +594,21 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    const relevant=new Set([...view.lines.flatMap(row=>row.binding.mode==='tracked'?[row.binding.source.catalogId]:[]),...(view.materials??[]).map(row=>row.catalogId)]);
    finish({businessId:record.businessId,orderId:record.orderId,orderRevision:record.events.length,view,preview,costingSources,componentDemand,...(materialProposal?{materialProposal}:{}),ledgerRevisions:ledgers.filter(l=>relevant.has(l.scope.catalogId)).map(l=>({catalogId:l.scope.catalogId,revision:l.events.length}))});
   }),
+  reviewLocalStockOpeningImport:async(original:StockOpeningPlan)=>{
+   const plan=structuredClone(original),digest=await stockOpeningPlanDigest(plan);
+   return run<'committed'|'absent'|'conflict'>(false,(_tx,current,finish)=>finish(openingImportReceipt(plan,digest,current.value.state.workspace?.id??null,withStock(current.value).stockLedgers)));
+  },
+  applyLocalStockOpeningImport:async(original:StockOpeningPlan)=>{
+   const plan=structuredClone(original),digest=await stockOpeningPlanDigest(plan);
+   return run<StockOpeningResult>(true,(tx,current,finish)=>{
+    const old=current.value,archive=withStock(old),projection=projectStockOpening(plan,digest,old.state.workspace?.id??null,current.generation,catalogMap(old.directoryRecords),archive.stockLedgers);
+    if(projection.added.length){
+     fullWithStock({...archive,stockLedgers:[...archive.stockLedgers,...projection.added]});
+     for(const ledger of projection.added)tx.objectStore(STOCK_STORE).add(ledger);
+    }
+    finish(projection.result);
+   });
+  },
   applyLocalStock:async(original:StockCommand)=>{
    const command=structuredClone(original);
    return run<StockLedgerV2>(true,(tx,current,finish)=>{
@@ -605,6 +621,9 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
     const next=applyStockCommandV2(previous??createStockLedger(item),command);
     // Exact replay is a no-op, including no rewrite of the recovery slot.
     if(previous===next){finish(next);return;}
+    // New manual events may not create import receipts. Previously
+    // recorded exact manual/stock receipts remain replayable read-only.
+    if(isStockOpeningOperationId(command.opId))throw new Error('Идентификатор зарезервирован для импорта начальных остатков.');
     const stockLedgers=[...archive.stockLedgers.filter(ledger=>ledger!==previous),next];
     fullWithStock({...archive,stockLedgers});
     tx.objectStore(STOCK_STORE).put(next);finish(next);

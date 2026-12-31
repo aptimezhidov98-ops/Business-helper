@@ -18,7 +18,7 @@ import {snapshotCatalogItem} from '../packages/domain/src/catalog.ts';
 // Actual TSX handlers with the real fake-IDB store and a tiny React hook host;
 // this is not a native browser/layout claim.
 const panelURL=new URL('../apps/web/src/StockPanel.tsx',import.meta.url);
-const urls=[panelURL,new URL('../apps/web/src/PlanningSaveControl.tsx',import.meta.url)],codes=new Map(await Promise.all(urls.map(async url=>[url.href,(await transformWithOxc(await readFile(url,'utf8'),fileURLToPath(url),{jsx:{runtime:'automatic'}})).code] as const)));
+const urls=[panelURL,new URL('../apps/web/src/PlanningSaveControl.tsx',import.meta.url),new URL('../apps/web/src/StockOpeningImportPanel.tsx',import.meta.url)],codes=new Map(await Promise.all(urls.map(async url=>[url.href,(await transformWithOxc(await readFile(url,'utf8'),fileURLToPath(url),{jsx:{runtime:'automatic'}})).code] as const)));
 let Panel:typeof import('../apps/web/src/StockPanel.tsx').StockPanel;
 async function loadPanel(){
  const modules=registerHooks({resolve(specifier,context,next){if(codes.has(context.parentURL??'')&&specifier==='react')return {url:import.meta.url,shortCircuit:true};return next(specifier,context);},load(url,context,next){const code=codes.get(url);return code!==undefined?{format:'module',source:code,shortCircuit:true}:next(url,context);}});

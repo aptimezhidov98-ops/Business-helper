@@ -1,3 +1,4 @@
+import type {StockOpeningPlan,StockOpeningResult} from './stock-opening-import.ts';
 import type {PlanningDocument,SavedPlanningRecord} from './saved-report-document.ts';
 import {createSavedDocumentStore,type SavedOrderRecord,type SavedDocumentSummary,type SavedDocumentView} from './saved-document.ts';
 import type {OrderDocument} from './order-document.ts';
@@ -74,6 +75,8 @@ export interface LocalStore extends LocalOrderStore,LocalDirectoryStore,LocalSto
   saveLocalDocumentTemplate(expected:DocumentTemplate,draft:DocumentTemplateDraft):Promise<StateRecord>;
   saveLocalOrderDocument(document:OrderDocument,note:string,operationId:string):Promise<SavedOrderRecord>;
   saveLocalPlanningDocument(document:PlanningDocument,note:string,operationId:string):Promise<SavedPlanningRecord>;
+  applyLocalStockOpeningImport(plan:StockOpeningPlan):Promise<StockOpeningResult>;
+  reviewLocalStockOpeningImport(plan:StockOpeningPlan):Promise<'committed'|'absent'|'conflict'>;
   listLocalSavedDocuments():Promise<readonly SavedDocumentSummary[]>;
   readLocalSavedDocument(id:string):Promise<SavedDocumentView|null>;
   updateState(change: (state: WorkspaceState) => WorkspaceState): Promise<StateRecord>;
@@ -285,7 +288,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
     ...orderStore,...directoryStore,completeLocalQuickSale:fullBackup.completeLocalQuickSale,
     previewLocalCostingApplication:fullBackup.previewLocalCostingApplication,applyLocalCostingToCatalog:fullBackup.applyLocalCostingToCatalog,readLocalCatalogCosting:fullBackup.readLocalCatalogCosting,
     saveLocalCosting:fullBackup.saveLocalCosting,readLocalCosting:fullBackup.readLocalCosting,readLocalCostingVersions:fullBackup.readLocalCostingVersions,listLocalCostings:fullBackup.listLocalCostings,saveLocalEstimate:fullBackup.saveLocalEstimate,readLocalEstimateVersions:fullBackup.readLocalEstimateVersions,listLocalEstimates:fullBackup.listLocalEstimates,readLocalEstimateDocumentSnapshot:fullBackup.readLocalEstimateDocumentSnapshot,
-    readLocalStock:fullBackup.readLocalStock,readLocalStockDirectory:fullBackup.readLocalStockDirectory,readLocalOrderStock:fullBackup.readLocalOrderStock,readLocalOrderStockSnapshot:fullBackup.readLocalOrderStockSnapshot,applyLocalStock:fullBackup.applyLocalStock,applyLocalStockReturn:fullBackup.applyLocalStockReturn,
+    readLocalStock:fullBackup.readLocalStock,readLocalStockDirectory:fullBackup.readLocalStockDirectory,readLocalOrderStock:fullBackup.readLocalOrderStock,readLocalOrderStockSnapshot:fullBackup.readLocalOrderStockSnapshot,applyLocalStock:fullBackup.applyLocalStock,applyLocalStockOpeningImport:fullBackup.applyLocalStockOpeningImport,reviewLocalStockOpeningImport:fullBackup.reviewLocalStockOpeningImport,applyLocalStockReturn:fullBackup.applyLocalStockReturn,
     saveSetupDraft:saveDraft, readSetupDraft:readDraft, readJournal,
     createFromDraft:(id,expected)=>run(true,current=>createWorkspace(current.state,id,expected.name,expected.profile),validateDraft(expected)),
     readState: () => run(false),

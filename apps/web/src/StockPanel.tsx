@@ -1,3 +1,4 @@
+import {StockOpeningImportPanel} from './StockOpeningImportPanel.tsx';
 import {PlanningSaveControl} from './PlanningSaveControl.tsx';
 import {logoUrl,prepareDocumentLogo} from './document-branding.ts';
 import {useEffect,useLayoutEffect,useRef,useState,type FormEvent} from 'react';
@@ -22,11 +23,12 @@ export function StockPanel(props:Props){
  const [snapshot,setSnapshot]=useState<StockDirectorySnapshot|null>(null),[loading,setLoading]=useState(!demo),[loadError,setLoadError]=useState('');
  const [selectedId,setSelectedId]=useState<string|null>(null),[search,setSearch]=useState(''),[historyLimit,setHistoryLimit]=useState(20);
  const [form,setForm]=useState<{intent:StockMovementIntent;value:string}|null>(null),[pending,setPending]=useState<StockCommand|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState(''),[success,setSuccess]=useState('');
+ const [openingImport,setOpeningImport]=useState<{store:LocalStore;businessId:string}|null>(null),openingRef=useRef<{store:LocalStore;businessId:string}|null>(null),openingBusy=useRef(false);
  const [purchase,setPurchase]=useState<PurchaseSelection|null>(null),[exporting,setExporting]=useState(false),[purchaseNotice,setPurchaseNotice]=useState('');
  const snapshotRef=useRef<StockDirectorySnapshot|null>(null),pendingRef=useRef<StockCommand|null>(null),busyRef=useRef(false),seq=useRef(0),queued=useRef(false),channel=useRef<BroadcastChannel|null>(null),mounted=useRef(true);
  const selectedRef=useRef<string|null>(null),purchaseRef=useRef<PurchaseSelection|null>(null),exportRef=useRef(false),purchaseSeq=useRef(0),purchaseScope=useRef(props),snapshotOwner=useRef<LocalStore|null>(null);
  useLayoutEffect(()=>{purchaseScope.current=props;},[props]);
- useLayoutEffect(()=>{snapshotOwner.current=null;snapshotRef.current=null;seq.current++;},[store,businessId,businessName,demo]);
+ useLayoutEffect(()=>{snapshotOwner.current=null;snapshotRef.current=null;seq.current++;openingRef.current=null;openingBusy.current=false;setOpeningImport(null);onInteractionState(false,false);},[store,businessId,businessName,demo]);
  function purchaseCurrent(){const live=purchaseScope.current;return mounted.current&&live.store===store&&live.businessId===businessId&&live.businessName===businessName&&!live.demo&&!demo;}
  function purchaseReady(){const live=purchaseScope.current;return purchaseCurrent()&&!live.parentBusy&&!live.isParentBusy()&&!isParentBusy();}
  function clearPurchase(notice=''){purchaseSeq.current++;purchaseRef.current=null;exportRef.current=false;setPurchase(null);setExporting(false);setPurchaseNotice(notice);}
@@ -35,7 +37,7 @@ export function StockPanel(props:Props){
   return()=>{purchaseSeq.current++;purchaseRef.current=null;exportRef.current=false;};
  },[store,businessId,businessName,demo,parentBusy]);
  function openPurchase(chosen:StockDirectorySnapshot){
-  if(!purchaseReady()||!store||purchaseRef.current||snapshotRef.current!==chosen||snapshotOwner.current!==store||selectedRef.current!==null||busyRef.current||pendingRef.current||exportRef.current)return;
+  if(!purchaseReady()||!store||openingRef.current||purchaseRef.current||snapshotRef.current!==chosen||snapshotOwner.current!==store||selectedRef.current!==null||busyRef.current||pendingRef.current||exportRef.current)return;
   try{const next={snapshot:chosen,document:scopedPurchaseDocument(chosen,businessId,businessName)};purchaseRef.current=next;setPurchase(next);setPurchaseNotice('');setError('');setSuccess('');}
   catch(e){setPurchaseNotice(err(e));}
  }
@@ -94,7 +96,7 @@ export function StockPanel(props:Props){
  },[store,businessId,businessName,demo]);
  useLayoutEffect(()=>{onInteractionState(!!form||!!pending,busy||!!pending);return()=>onInteractionState(false,false);},[form,pending,busy]);
  useEffect(()=>{const warn=(e:BeforeUnloadEvent)=>{if(form||pendingRef.current||busyRef.current){e.preventDefault();e.returnValue='';}};window.addEventListener('beforeunload',warn);return()=>window.removeEventListener('beforeunload',warn);},[form]);
- function editable(){return !isParentBusy()&&!busyRef.current&&!pendingRef.current&&!purchaseRef.current&&!exportRef.current;}
+ function editable(){return !openingRef.current&&!isParentBusy()&&!busyRef.current&&!pendingRef.current&&!purchaseRef.current&&!exportRef.current;}
  function select(id:string,opening=false){
   if(!editable())return;const row=snapshotRef.current?.rows.find(r=>r.item.id===id);if(!row)return;
   try{const nextForm=opening?{intent:captureStockMovement(row,'opening',crypto.randomUUID()),value:''}:null;selectedRef.current=id;setSelectedId(id);setHistoryLimit(20);setError('');setSuccess('');setForm(nextForm);}
@@ -102,7 +104,7 @@ export function StockPanel(props:Props){
  }
  function openMovement(mode:ManualStockMode){if(!editable()||form)return;const row=snapshotRef.current?.rows.find(r=>r.item.id===selectedId);if(!row)return;try{setForm({intent:captureStockMovement(row,mode,crypto.randomUUID()),value:''});setError('');setSuccess('');}catch(e){setError(err(e));}}
  function back(){if(!editable())return;if(form&&!window.confirm('Отменить заполненное складское действие?'))return;selectedRef.current=null;setSelectedId(null);setForm(null);setError('');setSuccess('');}
- function begin(){if(isParentBusy()||busyRef.current||purchaseRef.current||exportRef.current)return false;busyRef.current=true;onInteractionState(true,true);setBusy(true);setError('');setSuccess('');seq.current++;setLoading(false);return true;}
+ function begin(){if(openingRef.current||isParentBusy()||busyRef.current||purchaseRef.current||exportRef.current)return false;busyRef.current=true;onInteractionState(true,true);setBusy(true);setError('');setSuccess('');seq.current++;setLoading(false);return true;}
  function clearResolved(){pendingRef.current=null;setPending(null);setForm(null);}
  async function execute(command:StockCommand){
   if(pendingRef.current&&pendingRef.current!==command||!begin())return;
@@ -133,6 +135,7 @@ export function StockPanel(props:Props){
  let preview:ReturnType<typeof prepareStockMovement>|null=null,previewError='';if(form&&form.value.trim()){try{preview=prepareStockMovement(form.intent,form.value);}catch(e){previewError=err(e);}}
  const stale=!!form&&(!row||!stockMovementCurrent(form.intent,row));
  if(demo)return <><div className="heading"><div><h1>Склад</h1><p className="muted">Демонстрационный режим</p></div></div><section className="card"><p>Реальные остатки доступны в локальном бизнесе. Демо не включает складской учёт и не изменяет данные.</p></section></>;
+ if(openingImport&&openingRef.current===openingImport&&openingImport.store===store&&openingImport.businessId===businessId)return <StockOpeningImportPanel store={openingImport.store} businessId={businessId} parentBusy={parentBusy} isParentBusy={isParentBusy} onBusy={value=>{if(openingRef.current===openingImport){openingBusy.current=value;onInteractionState(value,value);}}} onChanged={()=>{if(openingRef.current===openingImport){try{channel.current?.postMessage({businessId,stockChanged:true});}catch{}void refresh();}}} onClose={()=>{if(openingRef.current===openingImport&&!openingBusy.current&&!isParentBusy()){openingRef.current=null;setOpeningImport(null);void refresh();}}}/>;
  const alerts=<>{purchaseNotice&&<p role="status">{purchaseNotice}</p>}{error&&<div className="notice error" role="alert">{error}</div>}{success&&<div className="notice" role="status">{success}</div>}{loadError&&<div className="notice error" role="alert">Остатки не подтверждены. {loadError}<button type="button" className="btn secondary" disabled={locked} onClick={()=>void refresh()}>Повторить загрузку</button></div>}{busy&&<p role="status">Проверяем или сохраняем движение…</p>}{pending&&!busy&&<section className="card"><h2>Проверьте сохранение</h2><p>Результат не подтверждён. Не создавайте новое движение до проверки предыдущего.</p><div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void execute(pending)}>Повторить ту же операцию</button><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void review()}>Сверить с базой</button></div></section>}</>;
  if(purchase&&purchaseRef.current===purchase&&!parentBusy&&snapshotRef.current===purchase.snapshot&&purchase.document.businessId===businessId&&purchase.document.businessName===businessName)return <>
   <div className="heading"><div><h1>{purchase.document.title}</h1><p className="muted">Оценка подтверждённой остаточной потребности и закупки.</p></div><button type="button" className="btn secondary" disabled={exporting} onClick={()=>{if(purchaseRef.current===purchase&&!exportRef.current)clearPurchase();}}>К списку</button></div>{alerts}
@@ -149,7 +152,7 @@ export function StockPanel(props:Props){
  <div className="actions"><button className="btn" type="submit" disabled={locked||loading||stale||!preview}>Подтвердить движение</button><button className="btn secondary" type="button" disabled={locked} onClick={()=>{if(editable()){setForm(null);setError('');}}}>Отмена</button></div></form></section>}
  {!loading&&!loadError&&row?.ledger&&<section className="card"><h2>История движений</h2><p className="muted">В порядке записи, последние {Math.min(historyLimit,row.ledger.events.length)} из {row.ledger.events.length}.</p>{row.ledger.events.slice(-historyLimit).map(event=><p className="order-line-view" key={event.opId}>#{event.revision} · {stockMovementLabel(event,row.item.unit)}</p>)}{historyLimit<row.ledger.events.length&&<button className="btn secondary" disabled={locked} onClick={()=>setHistoryLimit(n=>n+20)}>Показать ещё</button>}</section>}</>;
  const rows=snapshot?.rows.filter(r=>r.item.name.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()))??[];
- return <><div className="heading"><div><h1>Склад</h1><p className="muted">Физические товары из каталога, один локальный склад.</p></div><div className="actions"><button className="btn secondary" disabled={locked||loading} onClick={()=>void refresh()}>Обновить</button><button type="button" className="btn" disabled={locked||loading||!snapshot||!!loadError||snapshotRef.current!==snapshot||snapshotOwner.current!==store} onClick={()=>{if(snapshot)openPurchase(snapshot);}}>Список к закупке</button></div></div>{alerts}{loading&&<p role="status">Загрузка склада…</p>}
+ return <><div className="heading"><div><h1>Склад</h1><p className="muted">Физические товары из каталога, один локальный склад.</p></div><div className="actions"><button className="btn secondary" disabled={locked||loading} onClick={()=>void refresh()}>Обновить</button><button type="button" className="btn" disabled={locked||loading||!snapshot||!!loadError||snapshotRef.current!==snapshot||snapshotOwner.current!==store} onClick={()=>{if(snapshot)openPurchase(snapshot);}}>Список к закупке</button><button className="btn secondary" disabled={locked||loading||!snapshot||!snapshot.rows.length} onClick={()=>{if(store&&purchaseReady()&&!openingRef.current&&!purchaseRef.current&&!busyRef.current&&!pendingRef.current&&selectedRef.current===null&&snapshotRef.current===snapshot&&snapshotOwner.current===store){const chosen={store,businessId};openingRef.current=chosen;setOpeningImport(chosen);}}}>Импорт начальных остатков</button></div></div>{alerts}{loading&&<p role="status">Загрузка склада…</p>}
  {!loading&&!loadError&&snapshot&&<><section className="card order-filter"><label>Поиск товара<input type="search" value={search} onChange={e=>setSearch(e.target.value)}/></label></section>{!snapshot.rows.length?<section className="card"><h2>Нет товаров для склада</h2><p>Добавьте физический товар в каталоге.</p></section>:!rows.length?<section className="card">Нет товаров по поиску.</section>:<div className="grid card-grid">{rows.map(r=><article key={r.item.id} className="card directory-card"><h2>{r.item.name}</h2><p className="muted">{UNITS[r.item.unit]} · {r.item.active?'Активная':'Неактивная'} позиция</p>{r.summary?metrics(r.summary,r.item.unit):<p>Учёт не включён · Остаток неизвестен</p>}<button className="btn secondary" disabled={locked} onClick={()=>select(r.item.id,!r.ledger)}>{r.ledger?'Открыть товар':'Включить учёт'}</button></article>)}</div>}</>}
  </>;
 }

@@ -12,6 +12,7 @@ import {formatQuantity,UNITS} from './order-view.ts';
 
 export type StockDirectoryRow={readonly item:CatalogItem;readonly ledger:StockLedgerV2|null;readonly summary:StockSummaryV2|null};
 export type StockDirectorySnapshot={readonly businessId:string;readonly businessName:string;readonly workspaceRevision:number;readonly documentTemplate?:DocumentTemplate;readonly rows:readonly StockDirectoryRow[]};
+export type ObservedStockDirectory=StockDirectorySnapshot&{readonly generation:number};
 export type DraftStockLine={readonly lineId:string;readonly mode:StockLineBinding['mode']|'unavailable';readonly reservedMilli:number|null;readonly shortMilli:number|null;readonly error?:string};
 export type OrderCostingSource={readonly lineId:string;readonly snapshot:CostingSnapshot};
 // The order detail view obtains these read-only sources in the same validated snapshot as stock.
