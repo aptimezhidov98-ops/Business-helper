@@ -1,14 +1,14 @@
 import {useLayoutEffect,useRef,useState} from 'react';
 import type {Order} from '../../../packages/domain/src/orders.ts';
 import type {LocalStore} from './local-store.ts';
-import {buildOrderDocument,DOCUMENT_LABEL,orderActLines,orderDocumentCurrent,orderDocumentObservationCurrent,printOrderDocument,type OrderActMode,type OrderDocument,type OrderDocumentContext,type OrderDocumentKind} from './order-document.ts';
+import {buildOrderDocument,exportOrderDocumentCsv,DOCUMENT_LABEL,orderActLines,orderDocumentCurrent,orderDocumentObservationCurrent,printOrderDocument,type OrderActMode,type OrderDocument,type OrderDocumentContext,type OrderDocumentKind} from './order-document.ts';
 
 import {formatQuantity,UNITS} from './order-view.ts';
 
 type Props={order:Order;context:OrderDocumentContext;store:LocalStore|null;disabled:boolean;isParentBusy:()=>boolean;onObserved:(order:Order)=>void;onWorkspaceChanged:()=>void};
 const kinds:OrderDocumentKind[]=['invoice','proposal','summary','act'];
-type Selection={document:OrderDocument;store:LocalStore;rejected:boolean};
-type ActDraft={order:Order;context:OrderDocumentContext;store:LocalStore;mode:OrderActMode|null;lineIds:readonly string[]};
+type Selection={document:OrderDocument;store:LocalStore;generation:number;rejected:boolean};
+type ActDraft={order:Order;context:OrderDocumentContext;store:LocalStore;generation:number;mode:OrderActMode|null;lineIds:readonly string[]};
 function scopeMatches(draft:Pick<ActDraft,'order'|'context'|'store'>,live:Props){
  return live.store===draft.store&&live.order===draft.order&&live.context.businessId===draft.context.businessId&&live.context.businessName===draft.context.businessName&&live.context.demo===draft.context.demo;
 }
@@ -21,12 +21,18 @@ export function OrderDocuments(props:Props){
  const [rejected,setRejected]=useState(false);
  const [working,setWorking]=useState(false);
  const mounted=useRef(false),workingRef=useRef(false),selection=useRef<Selection|null>(null),draftRef=useRef<ActDraft|null>(null);
- const latest=useRef(props);
+ const latest=useRef(props),generation=useRef(0);
  useLayoutEffect(()=>{mounted.current=true;return()=>{mounted.current=false;selection.current=null;draftRef.current=null;};},[]);
  useLayoutEffect(()=>{latest.current=props;},[props]);
- const current=!rejected&&preview!==null&&selection.current?.document===preview&&selection.current.store===store&&orderDocumentCurrent(preview,order,context);
+ // Retire already shown/pending output even if the scope later returns to A.
+ // The fresh readonly observation is still required for every delivery.
+ useLayoutEffect(()=>{
+  generation.current++;
+  if(selection.current||draftRef.current)setRejected(true);
+ },[store,order,context.businessId,context.businessName,context.demo,disabled]);
+ const current=!rejected&&preview!==null&&selection.current?.document===preview&&selection.current.store===store&&selection.current.generation===generation.current&&orderDocumentCurrent(preview,order,context);
  const available=!context.demo&&store!==null&&!disabled&&!working;
- const draftCurrent=actDraft!==null&&scopeMatches(actDraft,props);
+ const draftCurrent=actDraft!==null&&actDraft.generation===generation.current&&scopeMatches(actDraft,props);
  const partialLines=draftCurrent?orderActLines(order,'partial'):[];
  const actLines=actDraft?.mode==='full'&&draftCurrent?orderActLines(order,'full'):partialLines;
  const selectedIds=new Set(actDraft?.lineIds);
@@ -39,18 +45,18 @@ export function OrderDocuments(props:Props){
  }
  function editDraft(next:ActDraft|null){draftRef.current=next;setActDraft(next);}
  function show(doc:OrderDocument,origin:LocalStore){
-  editDraft(null);selection.current={document:doc,store:origin,rejected:false};setPreview(doc);setRejected(false);setMessage('');
+  editDraft(null);selection.current={document:doc,store:origin,generation:generation.current,rejected:false};setPreview(doc);setRejected(false);setMessage('');
  }
  function open(kind:OrderDocumentKind){
   if(!store||!canOpen())return;
   if(kind==='act'){
    selection.current=null;setPreview(null);setRejected(false);setMessage('');
-   editDraft({order,context,store,mode:null,lineIds:[]});return;
+   editDraft({order,context,store,generation:generation.current,mode:null,lineIds:[]});return;
   }
   try{show(buildOrderDocument(order,context,kind),store);}
   catch(e){setMessage(e instanceof Error?e.message:'Документ не подготовлен.');}
  }
- function draftEditable(draft:ActDraft){return canOpen()&&draftRef.current===draft&&sameScope(draft);}
+ function draftEditable(draft:ActDraft){return canOpen()&&draftRef.current===draft&&draft.generation===generation.current&&sameScope(draft);}
  function chooseMode(draft:ActDraft,mode:OrderActMode){
   if(!draftEditable(draft))return;
   editDraft({...draft,mode,lineIds:orderActLines(draft.order,mode).map(item=>item.id)});
@@ -70,21 +76,23 @@ export function OrderDocuments(props:Props){
  }
  function selected(doc:OrderDocument,origin:LocalStore){
   const active=selection.current,live=latest.current;
-  return mounted.current&&active?.document===doc&&active.store===origin&&!active.rejected&&live.store===origin&&!live.disabled&&!live.isParentBusy()&&orderDocumentCurrent(doc,live.order,live.context);
+  return mounted.current&&active?.document===doc&&active.store===origin&&active.generation===generation.current&&!active.rejected&&live.store===origin&&!live.disabled&&!live.isParentBusy()&&orderDocumentCurrent(doc,live.order,live.context);
  }
- function stillShown(doc:OrderDocument){return mounted.current&&selection.current?.document===doc&&selection.current.store===latest.current.store&&doc.businessId===latest.current.context.businessId;}
+ function stillShown(doc:OrderDocument){return mounted.current&&selection.current?.document===doc&&selection.current.generation===generation.current&&selection.current.store===latest.current.store&&doc.businessId===latest.current.context.businessId;}
  function reject(doc:OrderDocument){
   if(stillShown(doc)&&selection.current){selection.current={...selection.current,rejected:true};setRejected(true);}
  }
  function canceled(doc:OrderDocument){if(stillShown(doc))setMessage('Заказ или бизнес изменился. Откройте актуальный документ.');}
- async function deliver(mode:'copy'|'print'|'pdf'){
+ async function deliver(mode:'copy'|'print'|'pdf'|'xlsx'|'csv'){
   if(!preview||!current||!available||!store||workingRef.current||isParentBusy()||!selected(preview,store))return;
   const doc=preview;
   workingRef.current=true;setWorking(true);setMessage('');
   let phase:'prepare'|'verify'|'deliver'='prepare';
   try{
-   let encode:((document:OrderDocument)=>Uint8Array)|null=null;
+   let encode:((document:OrderDocument)=>Uint8Array|string)|null=null;
    if(mode==='pdf'){const {exportOrderDocumentPdf,loadOrderPdfFont}=await import('./order-pdf.ts');const font=await loadOrderPdfFont();encode=document=>exportOrderDocumentPdf(document,font);}
+   else if(mode==='xlsx'){const {exportOrderDocumentXlsx}=await import('./directory-xlsx.ts');encode=exportOrderDocumentXlsx;}
+   else if(mode==='csv')encode=exportOrderDocumentCsv;
    if(!selected(doc,store)){canceled(doc);return;}
    // Observe the exact order again after loading the writer, immediately
    // before exposing customer-facing material outside the preview.
@@ -107,14 +115,15 @@ export function OrderDocuments(props:Props){
     printOrderDocument(doc);
     if(stillShown(doc))setMessage('Печать запрошена. Если диалог не открылся, скачайте PDF. Документ не отправлен.');
    }else{
-    if(!encode)throw new Error('Формат PDF недоступен.');
+    if(!encode)throw new Error('Формат документа недоступен.');
     const bytes=encode(doc),name=(doc.title+' '+doc.orderId).replace(/[\\/:*?"<>|\u0000-\u001f]/g,'_').trim()||'Документ заказа';
-    const url=URL.createObjectURL(new Blob([new Uint8Array(bytes).buffer],{type:'application/pdf'}));
-    try{const link=document.createElement('a');link.href=url;link.download=name+' — версия '+doc.revision+'.pdf';document.body.append(link);try{link.click();}finally{link.remove();}}
+    const type=mode==='pdf'?'application/pdf':mode==='xlsx'?'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':'text/csv;charset=utf-8';
+    const url=URL.createObjectURL(new Blob([typeof bytes==='string'?bytes:new Uint8Array(bytes).buffer],{type}));
+    try{const link=document.createElement('a');link.href=url;link.download=name+' — версия '+doc.revision+'.'+mode;document.body.append(link);try{link.click();}finally{link.remove();}}
     finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}
-    if(stillShown(doc))setMessage('PDF сформирован: версия '+doc.revision+'. Проверьте загрузки браузера. Документ не отправлен.');
+    if(stillShown(doc))setMessage(mode.toUpperCase()+' сформирован: версия '+doc.revision+'. Проверьте загрузки браузера. Документ не отправлен.');
    }
-  }catch(e){if(stillShown(doc)){if(mode!=='pdf'||phase==='verify')reject(doc);setMessage(e instanceof Error?e.message:'Не удалось подтвердить актуальность документа.');}}
+  }catch(e){if(stillShown(doc)){if(mode==='copy'||mode==='print'||phase==='verify')reject(doc);setMessage(e instanceof Error?e.message:'Не удалось подтвердить актуальность документа.');}}
   finally{workingRef.current=false;if(mounted.current)setWorking(false);}
  }
  if(context.demo)return <section className="card"><h2>Документы</h2><p className="muted">Счета, предложения, акты и копирование сводки доступны в реальном бизнесе. Демо-данные не экспортируются.</p></section>;
@@ -143,6 +152,8 @@ export function OrderDocuments(props:Props){
    <div className="actions">
     {current?<><button type="button" className="btn" disabled={!available} onClick={()=>void deliver('copy')}>{preview.kind==='summary'?'Копировать сводку':'Копировать текст'}</button>
     <button type="button" className="btn secondary" disabled={!available} onClick={()=>void deliver('pdf')}>Скачать PDF</button>
+    <button type="button" className="btn secondary" disabled={!available} onClick={()=>void deliver('xlsx')}>Скачать XLSX</button>
+    <button type="button" className="btn secondary" disabled={!available} onClick={()=>void deliver('csv')}>Скачать CSV</button>
     <button type="button" className="btn secondary" disabled={!available} onClick={()=>void deliver('print')}>Печать</button></>:<button type="button" className="btn secondary" disabled={!available} onClick={()=>open(preview.kind)}>Обновить предпросмотр</button>}
     <button type="button" className="btn secondary" disabled={working} onClick={()=>close(preview)}>Закрыть</button>
    </div>

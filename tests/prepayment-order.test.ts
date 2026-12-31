@@ -5,7 +5,9 @@ import {createOrder,applyOrderCommand,orderSummary,orderActionFingerprint,type O
 import * as advance from '../packages/domain/src/prepayment.ts';
 import {createClient,snapshotClient} from '../packages/domain/src/clients.ts';
 import {createCatalogItem,snapshotCatalogItem,type CatalogItem} from '../packages/domain/src/catalog.ts';
-import {buildOrderDocument} from '../apps/web/src/order-document.ts';
+import {buildOrderDocument,exportOrderDocumentCsv} from '../apps/web/src/order-document.ts';
+import {exportOrderDocumentXlsx,openDirectoryXlsx} from '../apps/web/src/directory-xlsx.ts';
+import {parseDirectoryTable} from '../apps/web/src/directory-csv.ts';
 import {createWorkspace} from '../packages/domain/src/workspace.ts';
 import {openLocalStore,validateBackup} from '../apps/web/src/local-store.ts';
 import {createOrderStores} from '../apps/web/src/order-store.ts';
@@ -42,7 +44,7 @@ test('client overrides item terms, exact per-line rounded amounts and total cap;
  assert.equal(quote(empty),null);
  assert.equal(orderActionFingerprint({type:'confirm'}),'["confirm"]');
 });
-test('confirmation attests the displayed amount and valid optional date, freezes derived historical sources and does not receive money',()=>{
+test('confirmation attests the displayed amount and valid optional date, freezes derived historical sources and does not receive money',async()=>{
  const draft=order();
  assert.throws(()=>applyOrderCommand(draft,command(draft,'missing',{type:'confirm'})),/предоплат/i);
  assert.throws(()=>applyOrderCommand(draft,command(draft,'forged',agree(draft,918))),/предоплат/i);
@@ -59,11 +61,18 @@ test('confirmation attests the displayed amount and valid optional date, freezes
  const doc=buildOrderDocument(confirmed,{businessId,businessName:'QA',demo:false},'invoice');
  assert.match(doc.text,/Согласованная предоплата: 9,19 ₽ · Срок: 2030-01-02/);
  assert.match(doc.text,/Фактически записано получено: 0,00 ₽/);assert.equal(doc.payable,2000);
+ const sheet=(await openDirectoryXlsx(exportOrderDocumentXlsx(doc))).readSheet('Итоги'),csv=parseDirectoryTable(new TextEncoder().encode(exportOrderDocumentCsv(doc)),';');
+ assert.deepEqual(sheet.rows.find(row=>row[0]==='Согласованная предоплата, ₽'),['Согласованная предоплата, ₽','9.19','· Срок: 2030-01-02']);
+ assert.deepEqual(csv.find(row=>row[0]==='Согласованная предоплата, ₽'),['Согласованная предоплата, ₽','9,19','· Срок: 2030-01-02']);
+ assert.deepEqual(sheet.rows.find(row=>row[0]==='Фактически записано получено, ₽'),['Фактически записано получено, ₽','0','(записей нет)']);
  const changed=applyOrderCommand(confirmed,command(confirmed,'price',{type:'set_price',lineId:a.id,unitPrice:2000}));
  assert.deepEqual(changed.prepayment,confirmed.prepayment);assert.equal(applyOrderCommand(changed,op),changed);
  assert.throws(()=>applyOrderCommand(changed,{...op,action:agree(draft,919,'2030-01-03')}),/идентификатор/i);
  const unknown=order(undefined,true);
- assert.equal(applyOrderCommand(unknown,command(unknown,'unknown',agree(unknown,null))).prepayment?.amount,null);
+ const unknownConfirmed=applyOrderCommand(unknown,command(unknown,'unknown',agree(unknown,null)));assert.equal(unknownConfirmed.prepayment?.amount,null);
+ const unknownDoc=buildOrderDocument(unknownConfirmed,{businessId,businessName:'QA',demo:false},'invoice');
+ const unknownSheet=(await openDirectoryXlsx(exportOrderDocumentXlsx(unknownDoc))).readSheet('Итоги');
+ assert.equal(unknownSheet.rows.find(row=>row[0]==='Согласованная предоплата, ₽')?.[1],'Сумма уточняется');
 });
 test('actual store confirmation/replay, old snapshot versions, ordinary quick-sale marker rejected, completed sale and backup preserve real finance',async()=>{
  const s=await openLocalStore(new IDBFactory(),'prepayment-orders');try{

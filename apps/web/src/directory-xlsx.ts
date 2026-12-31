@@ -12,6 +12,7 @@ import {inspectOoxml,XLSX_MAX_ROWS,type OoxmlSheet,type RawXlsxCell} from './xls
 import {FINANCE_ROW_HEADERS,financeRowAmounts} from './finance-view.ts';
 import {financeDocumentMetrics,FINANCE_DOCUMENT_SCOPE,FINANCE_DOCUMENT_LIMITS,type FinanceDocument} from './finance-document.ts';
 import {STATUS_LABEL,UNITS} from './order-view.ts';
+import {ORDER_POSITION_HEADERS,ORDER_DOCUMENT_MAX_POSITIONS,orderDocumentFields,orderDocumentFieldLabel,type OrderDocument} from './order-document.ts';
 import {PURCHASE_SCOPE,PURCHASE_LIMITS,type PurchaseDocument,type PurchaseAmount} from './purchase-document.ts';
 
 export type XlsxCellKind='blank'|'text'|'number'|'zero-padded'|'boolean'|'issue';
@@ -226,6 +227,22 @@ export function exportPurchaseXlsx(document:PurchaseDocument):Uint8Array{
  for(const r of document.rows)rows.push([stringCell(r.catalogId),stringCell(r.name),stringCell(r.active?'Активная':'Неактивная'),stringCell(UNITS[r.unit]),quantityCell(r.outstandingMilli),quantityCell(r.reservedMilli),quantityCell(r.shortMilli),money(r.unitCost),money(r.needCost),money(r.purchaseCost)]);
  const book=XLSX.utils.book_new(),totals=XLSX.utils.aoa_to_sheet(summary),positions=XLSX.utils.aoa_to_sheet(rows);
  totals['!cols']=[44,36,26,22].map(wch=>({wch}));positions['!cols']=[20,36,16,12,22,18,18,24,24,24].map(wch=>({wch}));
+ XLSX.utils.book_append_sheet(book,totals,'Итоги');XLSX.utils.book_append_sheet(book,positions,'Позиции');
+ const bytes=new Uint8Array(XLSX.write(book,{type:'array',bookType:'xlsx',compression:true,bookSST:false}));checkGeneratedXlsxZip(bytes);return bytes;
+}
+
+/** Export the already verified order-document projection, retaining exact
+ * numeric values where Excel supports them and literal text otherwise. */
+export function exportOrderDocumentXlsx(document:OrderDocument):Uint8Array{
+ if(document.positions.length>ORDER_DOCUMENT_MAX_POSITIONS||document.positions.length>=XLSX_MAX_ROWS)throw tooLarge();
+ const money=(value:number|null,unknown='Цена уточняется')=>value===null?stringCell(unknown):amountCell(value);
+ const summary:ExportCell[][]=orderDocumentFields(document).map(f=>[stringCell(orderDocumentFieldLabel(f)),
+  f.format==='money'?money(f.value,f.unknown):f.format==='integer'?decimalCell(String(nonNegativeInteger(f.value)),'0'):stringCell(f.value),
+  f.format==='money'&&f.suffix?stringCell(f.suffix.trim()):null]);
+ const rows:ExportCell[][]=[ORDER_POSITION_HEADERS.map(stringCell)];
+ for(const p of document.positions)rows.push([stringCell(p.label),quantityCell(p.quantityMilli),stringCell(p.unit),money(p.unitPrice),money(p.total)]);
+ const book=XLSX.utils.book_new(),totals=XLSX.utils.aoa_to_sheet(summary),positions=XLSX.utils.aoa_to_sheet(rows);
+ totals['!cols']=[48,56,30].map(wch=>({wch}));positions['!cols']=[36,16,12,24,24].map(wch=>({wch}));
  XLSX.utils.book_append_sheet(book,totals,'Итоги');XLSX.utils.book_append_sheet(book,positions,'Позиции');
  const bytes=new Uint8Array(XLSX.write(book,{type:'array',bookType:'xlsx',compression:true,bookSST:false}));checkGeneratedXlsxZip(bytes);return bytes;
 }
