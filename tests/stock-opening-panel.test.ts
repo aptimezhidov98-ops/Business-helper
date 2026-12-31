@@ -12,7 +12,7 @@ import {createWorkspace} from '../packages/domain/src/workspace.ts';
 import {stockSummaryV2} from '../packages/domain/src/stock.ts';
 import type {StockOpeningPlan} from '../apps/web/src/stock-opening-import.ts';
 
-const urls=['StockPanel','SupplierPanel','StockOpeningImportPanel','PlanningSaveControl'].map(name=>new URL('../apps/web/src/'+name+'.tsx',import.meta.url)),codes=new Map(await Promise.all(urls.map(async url=>[url.href,(await transformWithOxc(await readFile(url,'utf8'),fileURLToPath(url),{jsx:{runtime:'automatic'}})).code] as const)));
+const urls=['StockPanel','PurchaseDraftPanel','SupplierPanel','StockOpeningImportPanel','PlanningSaveControl'].map(name=>new URL('../apps/web/src/'+name+'.tsx',import.meta.url)),codes=new Map(await Promise.all(urls.map(async url=>[url.href,(await transformWithOxc(await readFile(url,'utf8'),fileURLToPath(url),{jsx:{runtime:'automatic'}})).code] as const)));
 async function loadPanel(){
  const hooks=registerHooks({resolve(specifier,context,next){return codes.has(context.parentURL??'')&&specifier==='react'?{url:import.meta.url,shortCircuit:true}:next(specifier,context);},load(u,context,next){const code=codes.get(u);return code!==undefined?{format:'module',source:code,shortCircuit:true}:next(u,context);}});
  try{return (await import('../apps/web/src/StockPanel.tsx')).StockPanel;}finally{hooks.deregister();}

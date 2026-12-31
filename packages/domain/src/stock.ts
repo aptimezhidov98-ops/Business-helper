@@ -257,7 +257,7 @@ function reduce(state:Projection,action:StockActionV2,sequence:number):void{
   }
  }
 }
-function replay(ledger:StockLedgerV2,allowV2=false):Projection{
+function replay(ledger:StockLedgerV2,allowV2=false,observe?:(revision:number,state:Projection)=>void):Projection{
  if(!exact(ledger,['scope','events'])||!Array.isArray(ledger.events)||Object.keys(ledger.events).length!==ledger.events.length)throw new Error('Некорректная история склада.');
  const scope=scopeOf(ledger.scope);
  const state:Projection={opened:false,physical:0,outstanding:0,lines:new Map(),orders:new Set(),operations:new Map()};
@@ -265,7 +265,7 @@ function replay(ledger:StockLedgerV2,allowV2=false):Projection{
   if(!exact(event,['opId','revision','fingerprint','action'])||event.revision!==index+1)throw new Error('Нарушена последовательность операций склада.');
   const opId=id(event.opId),action=normalize(scope,event.action,allowV2),key=fingerprint(scope,opId,action);
   if(state.operations.has(opId)||event.fingerprint!==key)throw new Error('История операций склада не согласована.');
-  reduce(state,action,event.revision);state.operations.set(opId,key);
+  reduce(state,action,event.revision);state.operations.set(opId,key);observe?.(event.revision,state);
  }
  return state;
 }
@@ -307,6 +307,15 @@ function summary(ledger:StockLedgerV2,allowV2:boolean):StockSummaryV2{
 
 export function stockSummary(ledger:StockLedger):StockSummary{return summary(ledger,false);}
 export function stockSummaryV2(ledger:StockLedgerV2):StockSummaryV2{return summary(ledger,true);}
+/** Historical aggregate balances from one validated replay, without storing
+ * repeated arrays of reservations or reparsing every event prefix. */
+export function stockPurchaseBalancesAt(ledger:StockLedgerV2,revisions:ReadonlySet<number>):ReadonlyMap<number,Pick<StockSummaryV2,'availableMilli'|'shortMilli'>>{
+ const result=new Map<number,Pick<StockSummaryV2,'availableMilli'|'shortMilli'>>();
+ for(const revision of revisions)if(!Number.isSafeInteger(revision)||revision<1||revision>ledger.events.length)throw Error('Некорректная версия склада.');
+ replay(ledger,true,(revision,state)=>{if(revisions.has(revision)){if(!state.opened)throw Error('Начальный остаток ещё не задан.');result.set(revision,{availableMilli:Math.max(0,state.physical-state.outstanding),shortMilli:Math.max(0,state.outstanding-state.physical)});}});
+ if(result.size!==revisions.size)throw Error('Версия склада не подтверждена.');return result;
+}
+
 
 /** The total is the explicitly agreed, already representable material plan.
  * The caller supplies cumulative output closed by production/unmade

@@ -37,7 +37,7 @@ test('failed estimate write is atomic, retry succeeds; V15 old-writer barrier',a
  const f=new IDBFactory(),s=await openLocalStore(f,'estimate-abort');try{
   await s.updateState(w=>createWorkspace(w,businessId,'QA','universal'));const before=await s.exportBackup(3);
   const raw=await new Promise<IDBDatabase>((ok,no)=>{const r=f.open('estimate-abort');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});
-  assert.equal(raw.version,17);const proto=Object.getPrototypeOf(raw.transaction('costing_versions').objectStore('costing_versions')) as IDBObjectStore,add=proto.add;
+  assert.equal(raw.version,18);const proto=Object.getPrototypeOf(raw.transaction('costing_versions').objectStore('costing_versions')) as IDBObjectStore,add=proto.add;
   proto.add=function(...args:Parameters<IDBObjectStore['add']>){if(this.name==='costing_versions'){this.transaction.abort();throw Error('QA abort');}return add.apply(this,args);};
   try{await assert.rejects(s.saveLocalEstimate(base,null,'abort'));}finally{proto.add=add;raw.close();}
   assert.deepEqual(await s.exportBackup(3),before);assert.deepEqual(await s.saveLocalEstimate(base,null,'abort'),calculateEstimate(base));

@@ -1,3 +1,4 @@
+import {createPurchasePlanStore,type PurchasePlanSnapshot,type PurchaseDraftObservation,type SavePurchaseDraft} from './purchase-plan-store.ts';
 import {preserveStockMinimums,withoutStockMinimums,type StockMinimumCommand} from '../../../packages/domain/src/stock-minimum.ts';
 import type {FinanceCashObservation} from './finance-document.ts';
 import type {CashPeriod} from './finance-cash.ts';
@@ -44,7 +45,7 @@ const KEY = 'current';
 const DRAFT_KEY = 'setup_draft';
 const journalKey = (revision: number) => 'journal:' + String(revision).padStart(16,'0');
 // Material confirmations retire v7 writers. No rows or stores are rewritten.
-const DB_VERSION = 17; // Recorded cash report history retires v16 writers; no rows are rewritten.
+const DB_VERSION = 18; // Purchase plan versions; additive store, retire old writers.
 const initialRecord = (): StateRecord => ({ revision: 0, state: initialState() });
 function validateRecord(value: unknown): StateRecord {
   if (typeof value !== 'object' || value === null || !('revision' in value) || !('state' in value) ||
@@ -80,6 +81,9 @@ export interface LocalStore extends LocalOrderStore,LocalDirectoryStore,LocalSto
   readState(): Promise<StateRecord>;
   setLocalCatalogPin(command:CatalogPinCommand):Promise<StateRecord>;
   setLocalStockMinimum(command:StockMinimumCommand):Promise<StateRecord>;
+  readLocalPurchaseDraft():Promise<PurchaseDraftObservation>;
+  saveLocalPurchaseDraft(command:SavePurchaseDraft):Promise<PurchasePlanSnapshot>;
+  reviewLocalPurchaseDraft(command:SavePurchaseDraft):Promise<'committed'|'absent'|'conflict'>;
   saveLocalDocumentTemplate(expected:DocumentTemplate,draft:DocumentTemplateDraft):Promise<StateRecord>;
   saveLocalOrderDocument(document:OrderDocument,note:string,operationId:string):Promise<SavedOrderRecord>;
   saveLocalPlanningDocument(document:PlanningDocument,note:string,operationId:string):Promise<SavedPlanningRecord>;
@@ -115,6 +119,7 @@ export function openLocalStore(factory: IDBFactory = indexedDB, name = 'business
       createCostingStore(request.result);
       createSavedDocumentStore(request.result);
       createCashStore(request.result);
+      createPurchasePlanStore(request.result);
       if (!request.result.objectStoreNames.contains(STORE)) {
         request.result.createObjectStore(STORE);
       } else if (event.oldVersion === 1) {
@@ -305,7 +310,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
     saveSetupDraft:saveDraft, readSetupDraft:readDraft, readJournal,
     createFromDraft:(id,expected)=>run(true,current=>createWorkspace(current.state,id,expected.name,expected.profile),validateDraft(expected)),
     readState: () => run(false),
-    setLocalCatalogPin:fullBackup.setLocalCatalogPin,setLocalStockMinimum:fullBackup.setLocalStockMinimum,
+    setLocalCatalogPin:fullBackup.setLocalCatalogPin,setLocalStockMinimum:fullBackup.setLocalStockMinimum,readLocalPurchaseDraft:fullBackup.readLocalPurchaseDraft,saveLocalPurchaseDraft:fullBackup.saveLocalPurchaseDraft,reviewLocalPurchaseDraft:fullBackup.reviewLocalPurchaseDraft,
     saveLocalOrderDocument:fullBackup.saveLocalOrderDocument,saveLocalPlanningDocument:fullBackup.saveLocalPlanningDocument,listLocalSavedDocuments:fullBackup.listLocalSavedDocuments,readLocalSavedDocument:fullBackup.readLocalSavedDocument,
     saveLocalDocumentTemplate:async (expected,draft)=>{
       const pinnedTemplate=structuredClone(expected),pinnedDraft=structuredClone(draft),beforeGeneration=generation;
