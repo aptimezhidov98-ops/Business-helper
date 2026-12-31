@@ -23,7 +23,7 @@ const known=(value:number):KnownAmount=>({value,known:value,unknownOrders:0});
 export function financeDocumentMetrics(report:FinanceReport):readonly {label:string;amount:KnownAmount}[]{
  return [
   {label:'Получено',amount:known(report.received)},{label:'Возвращено деньгами',amount:known(report.refunded)},{label:'Получено за вычетом возвратов',amount:known(report.netReceived)},
-  {label:'Осталось получить',amount:report.remainingDue},{label:'Нужно вернуть',amount:report.refundDue},...(report.grossRevenue&&report.discounts?[{label:'Выполнено до скидки',amount:report.grossRevenue},{label:'Скидки выполненного',amount:report.discounts}]:[]),{label:'Стоимость выполненного',amount:report.revenue},
+  {label:'Осталось получить',amount:report.remainingDue},{label:'Нужно вернуть',amount:report.refundDue},...(report.grossRevenue&&report.discounts?[{label:'Выполнено до скидки',amount:report.grossRevenue},{label:'Скидки выполненного',amount:report.discounts}]:[]),...(report.bonusUsed?[{label:'Бонусами выполненного',amount:report.bonusUsed}]:[]),{label:'Стоимость выполненного',amount:report.revenue},
   {label:'Расчётная себестоимость',amount:report.cost},{label:'Расчётная маржа',amount:report.margin},
  ];
 }
@@ -45,7 +45,7 @@ export function buildFinanceDocument(report:FinanceReport,businessName:string,wo
  if(!report.rows.length)lines.push('Нет подтверждённых заказов.');
  for(const row of report.rows){
   lines.push('','Заказ: '+row.id+' — '+oneLine(row.title)+' · '+STATUS_LABEL[row.status]);
-  financeRowAmounts(row.summary,report.grossRevenue!==undefined).forEach((value,i)=>lines.push([...ROW_LABELS,'Стоимость заказа до скидки','Скидка заказа','Выполнено до скидки','Скидка выполненного'][i]+': '+money(value)));
+  financeRowAmounts(row.summary,report.grossRevenue!==undefined,report.bonusUsed!==undefined).forEach((value,i)=>lines.push([...ROW_LABELS,'Стоимость заказа до скидки','Скидка заказа','Выполнено до скидки','Скидка выполненного','Бонусами по заказу','Бонусами выполненного'][i]+': '+money(value)));
  }
  const base={report,businessName,workspaceRevision,title,text:lines.join('\n'),...(branding?{branding}:{}),...(history?{history}:{})};return cash?{...base,reportFlavor:CASH_REPORT_FLAVOR,cash}:base;
 }
@@ -89,6 +89,6 @@ export function exportFinanceDocumentCsv(document:FinanceDocument):string{
   [safeCell('Подтверждённых заказов'),String(report.rows.length)],[safeCell('Черновиков исключено'),String(report.draftCount)],[],text('Показатель','Сумма, ₽','Известный итог, ₽','Неизвестных заказов')];
  for(const row of financeDocumentMetrics(report))rows.push([safeCell(row.label),amount(row.amount.value),row.amount.unknownOrders>0&&row.amount.unknownOrders===report.rows.length?safeCell('Нет известных значений'):amount(row.amount.known),String(row.amount.unknownOrders)]);
  rows.push([],text(...financeRowHeaders(report)));
- for(const row of report.rows)rows.push([safeCell(row.id,true),safeCell(row.title),safeCell(STATUS_LABEL[row.status]),...financeRowAmounts(row.summary,report.grossRevenue!==undefined).map(amount)]);
+ for(const row of report.rows)rows.push([safeCell(row.id,true),safeCell(row.title),safeCell(STATUS_LABEL[row.status]),...financeRowAmounts(row.summary,report.grossRevenue!==undefined,report.bonusUsed!==undefined).map(amount)]);
  const result='\ufeff'+rows.map(row=>row.join(';')).join('\r\n')+'\r\n';if(new TextEncoder().encode(result).byteLength>CSV_MAX_BYTES)throw new Error('CSV превышает допустимый размер 2 МиБ.');return result;
 }

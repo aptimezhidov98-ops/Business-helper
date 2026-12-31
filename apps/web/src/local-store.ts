@@ -1,3 +1,5 @@
+import type {BonusRule,SaveBonusRule,BonusAcceptance,BonusCommand,BonusAccountSummary} from '../../../packages/domain/src/loyalty-bonus.ts';
+import {createBonusStore,type BonusRecord} from './bonus-store.ts';
 import type {DiscountRule,DiscountSelection,DiscountAcceptance,SaveDiscountRule} from '../../../packages/domain/src/loyalty-discount.ts';
 import type {SaveStockLocation,StockLocation} from '../../../packages/domain/src/stock-locations.ts';
 import {createPurchasePlanStore,type PurchasePlanSnapshot,type PurchaseDraftObservation,type SavePurchaseDraft} from './purchase-plan-store.ts';
@@ -13,14 +15,14 @@ import {createSavedDocumentStore,type SavedOrderRecord,type SavedDocumentSummary
 import type {OrderDocument} from './order-document.ts';
 import {assertVerifiedDocumentLogos,verifyNewDocumentLogos} from './document-logo-verification.ts';
 import {appendDocumentTemplate,assertDocumentTemplateHistory,documentTemplate,type DocumentTemplate,type DocumentTemplateDraft} from '../../../packages/domain/src/document-template.ts';
-import { retainCatalogPins,preserveAlertPreferences,withoutAlertPreferences,preserveStockLocations,withoutStockLocations,preserveDiscountRules,withoutDiscountRules,type CatalogPinCommand,orderWorkflow,createWorkspace, initialState, PROFILES, validateSnapshot, type ProfileId, type WorkspaceState } from '../../../packages/domain/src/workspace.ts';
+import { retainCatalogPins,preserveAlertPreferences,withoutAlertPreferences,preserveStockLocations,withoutStockLocations,preserveDiscountRules,withoutDiscountRules,preserveBonusRules,withoutBonusRules,type CatalogPinCommand,orderWorkflow,createWorkspace, initialState, PROFILES, validateSnapshot, type ProfileId, type WorkspaceState } from '../../../packages/domain/src/workspace.ts';
 
 import { createOrderStores,makeOrderStore,type LocalOrderStore } from './order-store.ts';
 import { createDirectoryStores,makeDirectoryStore,type LocalDirectoryStore } from './directory-store.ts';
 import {createStockStore,type LocalStockStore} from './stock-store.ts';
 import {createCostingStore,type LocalCostingStore} from './costing-store.ts';
-import {makeFullBackupStore,localStockCivilDay,validateBackup,hasStockOrderMetadata,readRestoreGeneration,RESTORE_GENERATION_KEY,RestoreGenerationError,type TransactionGuard,type TransactionRead,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type FullBackupV4,type FullBackupV5,type FullBackupV6,type FullBackupV7,type FullBackupV8,type FullBackupV9,type FullBackupV10,type AlertObservation,type AlertPreferenceCommand,type SettingsBackup,type BackupPreview} from './local-backup.ts';
-export {validateBackup,RestoreGenerationError,QuickSaleRejectedError,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type FullBackupV4,type FullBackupV5,type FullBackupV6,type FullBackupV7,type FullBackupV8,type FullBackupV9,type FullBackupV10,type AlertObservation,type AlertPreferenceCommand,type SettingsBackup,type BackupPreview} from './local-backup.ts';
+import {makeFullBackupStore,localStockCivilDay,validateBackup,hasStockOrderMetadata,readRestoreGeneration,RESTORE_GENERATION_KEY,RestoreGenerationError,type TransactionGuard,type TransactionRead,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type FullBackupV4,type FullBackupV5,type FullBackupV6,type FullBackupV7,type FullBackupV8,type FullBackupV9,type FullBackupV10,type FullBackupV11,type BonusSelection,type AlertObservation,type AlertPreferenceCommand,type SettingsBackup,type BackupPreview} from './local-backup.ts';
+export {validateBackup,RestoreGenerationError,QuickSaleRejectedError,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type FullBackupV4,type FullBackupV5,type FullBackupV6,type FullBackupV7,type FullBackupV8,type FullBackupV9,type FullBackupV10,type FullBackupV11,type BonusSelection,type AlertObservation,type AlertPreferenceCommand,type SettingsBackup,type BackupPreview} from './local-backup.ts';
 
 export type StateRecord = { readonly revision: number; readonly state: WorkspaceState };
 export type SetupDraft = { readonly name: string; readonly profile: ProfileId };
@@ -47,7 +49,7 @@ const KEY = 'current';
 const DRAFT_KEY = 'setup_draft';
 const journalKey = (revision: number) => 'journal:' + String(revision).padStart(16,'0');
 // Priority and notification metadata retire old writers. No rows or stores are rewritten.
-const DB_VERSION = 25;
+const DB_VERSION = 26;
 const initialRecord = (): StateRecord => ({ revision: 0, state: initialState() });
 function validateRecord(value: unknown): StateRecord {
   if (typeof value !== 'object' || value === null || !('revision' in value) || !('state' in value) ||
@@ -85,6 +87,12 @@ export interface LocalStore extends LocalOrderStore,LocalDirectoryStore,LocalSto
   createFromDraft(id:string,expected:SetupDraft):Promise<StateRecord>;
   readState(): Promise<StateRecord>;
   readLocalAlerts():Promise<AlertObservation>;
+  readLocalBonusRules():Promise<{businessId:string;generation:number;ruleRevision:number;rules:readonly BonusRule[]}>;
+  saveLocalBonusRule(command:SaveBonusRule):Promise<BonusRule>;
+  reviewLocalBonusRule(command:SaveBonusRule):Promise<'committed'|'absent'|'conflict'>;
+  readLocalBonusAccount(clientId:string):Promise<{summary:BonusAccountSummary;generation:number;movements:readonly BonusRecord[]}>;
+  previewLocalOrderBonus(orderId:string,selection:BonusSelection):Promise<{bonus:BonusAcceptance;expectedGeneration:number}>;
+  applyLocalBonusCorrection(command:BonusCommand):Promise<BonusRecord>;
   readLocalDiscountRules():Promise<{businessId:string;generation:number;ruleRevision:number;rules:readonly DiscountRule[]}>;
   saveLocalDiscountRule(command:SaveDiscountRule):Promise<DiscountRule>;
   previewLocalQuickSaleDiscount(input:import('../../../packages/domain/src/orders.ts').OrderInput,selection:DiscountSelection):Promise<import('./local-backup.ts').QuickDiscountApproval>;
@@ -124,6 +132,7 @@ export interface LocalStore extends LocalOrderStore,LocalDirectoryStore,LocalSto
   exportBackup(version:8): Promise<FullBackupV8>;
   exportBackup(version:9): Promise<FullBackupV9>;
   exportBackup(version:10): Promise<FullBackupV10>;
+  exportBackup(version:11): Promise<FullBackupV11>;
   exportBackup(version:'full'): Promise<FullBackup>;
   previewBackup(input:unknown):Promise<BackupPreview>;
   restoreBackup(input: unknown, expectedRevision: number|BackupPreview): Promise<StateRecord>;
@@ -143,6 +152,7 @@ export function openLocalStore(factory: IDBFactory = indexedDB, name = 'business
       createSavedDocumentStore(request.result);
       createCashStore(request.result);
       createPurchasePlanStore(request.result);
+      createBonusStore(request.result);
       if (!request.result.objectStoreNames.contains(STORE)) {
         request.result.createObjectStore(STORE);
       } else if (event.oldVersion === 1) {
@@ -203,7 +213,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number,today:()=>string): L
       }
       function apply(current:StateRecord) {
         if (!write || !change) { result = current; return; }
-        const state = preserveDiscountRules(current.state,preserveStockLocations(current.state,preserveAlertPreferences(current.state,preserveStockMinimums(current.state,retainCatalogPins(current.state,validateSnapshot(change(current)))))));
+        const state = preserveBonusRules(current.state,preserveDiscountRules(current.state,preserveStockLocations(current.state,preserveAlertPreferences(current.state,preserveStockMinimums(current.state,retainCatalogPins(current.state,validateSnapshot(change(current))))))));
         if(current.state.workspace&&state.workspace?.id!==current.state.workspace.id)throw new Error('Нельзя заменить идентификатор действующего бизнеса.');
         assertDocumentTemplateHistory(current.state.workspace?.documentTemplates,state.workspace?.documentTemplates,templateRestore);
         if (current.revision === Number.MAX_SAFE_INTEGER) throw new Error('Достигнут предел версий.');
@@ -287,7 +297,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number,today:()=>string): L
   };
   const readWorkspaceId=(raw:unknown)=>readWorkspace(raw).id;
   const fullBackup=makeFullBackupStore(db,()=>closed,()=>generation,value=>{generation=value;},today);
-  const orderStore=makeOrderStore(db,raw=>{const record=raw===undefined?initialRecord():validateRecord(raw),workspace=record.state.workspace;if(!workspace)throw new Error('Сначала создайте бизнес.');return {businessId:workspace.id,businessName:workspace.name,workspaceRevision:record.revision,workflow:orderWorkflow(workspace),...(workspace.discountRules?{discountRules:workspace.discountRules}:{}),...(workspace.documentTemplates?{documentTemplate:documentTemplate(workspace)}:{})};},()=>closed,guard,fullBackup.stockOrderAccess);
+  const orderStore=makeOrderStore(db,raw=>{const record=raw===undefined?initialRecord():validateRecord(raw),workspace=record.state.workspace;if(!workspace)throw new Error('Сначала создайте бизнес.');return {businessId:workspace.id,businessName:workspace.name,workspaceRevision:record.revision,workflow:orderWorkflow(workspace),...(workspace.discountRules?{discountRules:workspace.discountRules}:{}),...(workspace.bonusRules?{bonusRules:workspace.bonusRules}:{}),...(workspace.documentTemplates?{documentTemplate:documentTemplate(workspace)}:{})};},()=>closed,guard,fullBackup.stockOrderAccess);
   const directoryStore=makeDirectoryStore(db,readWorkspaceId,()=>closed,guard,()=>generation,fullBackup.replacementAccess);
   function exportBackup():Promise<SettingsBackup>;
   function exportBackup(version:2):Promise<FullBackupV2>;
@@ -299,9 +309,11 @@ function makeStore(db: IDBDatabase,initialGeneration:number,today:()=>string): L
   function exportBackup(version:8):Promise<FullBackupV8>;
   function exportBackup(version:9):Promise<FullBackupV9>;
   function exportBackup(version:10):Promise<FullBackupV10>;
+  function exportBackup(version:11):Promise<FullBackupV11>;
   function exportBackup(version:'full'):Promise<FullBackup>;
-  async function exportBackup(version?:2|3|4|5|6|7|8|9|10|'full'):Promise<LocalBackup>{
+  async function exportBackup(version?:2|3|4|5|6|7|8|9|10|11|'full'):Promise<LocalBackup>{
     if(version==='full')return fullBackup.exportFullBackup();
+    if(version===11){const value=await fullBackup.exportFullBackup();if(value.formatVersion!==11)throw Error('Доступна полная копия формата '+value.formatVersion+'.');return value;}
     if(version===10){const value=await fullBackup.exportFullBackup();if(value.formatVersion!==10)throw Error('Доступна полная копия формата '+value.formatVersion+'.');return value;}
     if(version===9){const value=await fullBackup.exportFullBackup();if(value.formatVersion!==9)throw Error('Доступна полная копия формата '+value.formatVersion+'.');return value;}
     if(version===8){const value=await fullBackup.exportFullBackup();if(value.formatVersion!==8)throw Error('Доступна полная копия формата '+value.formatVersion+'.');return value;}
@@ -315,19 +327,19 @@ function makeStore(db: IDBDatabase,initialGeneration:number,today:()=>string): L
     }
     if(version===3){
       const value=await fullBackup.exportFullBackup();
-      if(value.formatVersion===4||value.formatVersion===5||value.formatVersion===6||value.formatVersion===7||value.formatVersion===8||value.formatVersion===9||value.formatVersion===10)throw new Error('Сохранённые расчёты, закупку или складскую историю можно сохранить только в полной копии формата '+value.formatVersion+'.');
+      if(value.formatVersion===4||value.formatVersion===5||value.formatVersion===6||value.formatVersion===7||value.formatVersion===8||value.formatVersion===9||value.formatVersion===10||value.formatVersion===11)throw new Error('Сохранённые расчёты, закупку или складскую историю можно сохранить только в полной копии формата '+value.formatVersion+'.');
       if(value.formatVersion!==3)throw new Error('Копия формата 3 превышает локальный предел размера. Доступна полная копия формата 2 без склада.');
       return value;
     }
     if(version===2){
       const value=await fullBackup.exportFullBackup();
       if(value.formatVersion===2)return value;
-      if(value.formatVersion===4||value.formatVersion===5||value.formatVersion===6||value.formatVersion===7||value.formatVersion===8||value.formatVersion===9||value.formatVersion===10)throw new Error('Сохранённые расчёты, закупку или складскую историю можно сохранить только в полной копии формата '+value.formatVersion+'.');
+      if(value.formatVersion===4||value.formatVersion===5||value.formatVersion===6||value.formatVersion===7||value.formatVersion===8||value.formatVersion===9||value.formatVersion===10||value.formatVersion===11)throw new Error('Сохранённые расчёты, закупку или складскую историю можно сохранить только в полной копии формата '+value.formatVersion+'.');
       const {stockLedgers,...legacy}=value;
       if(stockLedgers.length||hasStockOrderMetadata(value.orders))throw new Error('Склад и подтверждённые складские связи можно сохранить только в полной копии формата 3.');
       return {...legacy,formatVersion:2};
     }
-    return {formatVersion:1,state:withoutDiscountRules(withoutStockLocations(withoutAlertPreferences(withoutStockMinimums((await run(false)).state))))};
+    return {formatVersion:1,state:withoutBonusRules(withoutDiscountRules(withoutStockLocations(withoutAlertPreferences(withoutStockMinimums((await run(false)).state)))))};
   }
   async function verifiedImport(value:LocalBackup){
     const beforeGeneration=generation,current=await run(false),previous=current.state.workspace?.documentTemplates,next=value.state.workspace?.documentTemplates;
@@ -345,7 +357,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number,today:()=>string): L
     saveSetupDraft:saveDraft, readSetupDraft:readDraft, readJournal,
     createFromDraft:(id,expected)=>run(true,current=>createWorkspace(current.state,id,expected.name,expected.profile),validateDraft(expected)),
     readState: () => run(false),
-    readLocalDiscountRules:fullBackup.readLocalDiscountRules,saveLocalDiscountRule:fullBackup.saveLocalDiscountRule,previewLocalOrderDiscount:fullBackup.previewLocalOrderDiscount,previewLocalQuickSaleDiscount:fullBackup.previewLocalQuickSaleDiscount,readLocalLocations:fullBackup.readLocalLocations,saveLocalLocation:fullBackup.saveLocalLocation,readLocalAlerts:fullBackup.readLocalAlerts,setLocalAlertPreference:fullBackup.setLocalAlertPreference,
+    readLocalBonusRules:fullBackup.readLocalBonusRules,saveLocalBonusRule:fullBackup.saveLocalBonusRule,reviewLocalBonusRule:fullBackup.reviewLocalBonusRule,readLocalBonusAccount:fullBackup.readLocalBonusAccount,previewLocalOrderBonus:fullBackup.previewLocalOrderBonus,applyLocalBonusCorrection:fullBackup.applyLocalBonusCorrection,readLocalDiscountRules:fullBackup.readLocalDiscountRules,saveLocalDiscountRule:fullBackup.saveLocalDiscountRule,previewLocalOrderDiscount:fullBackup.previewLocalOrderDiscount,previewLocalQuickSaleDiscount:fullBackup.previewLocalQuickSaleDiscount,readLocalLocations:fullBackup.readLocalLocations,saveLocalLocation:fullBackup.saveLocalLocation,readLocalAlerts:fullBackup.readLocalAlerts,setLocalAlertPreference:fullBackup.setLocalAlertPreference,
     setLocalCatalogPin:fullBackup.setLocalCatalogPin,setLocalStockMinimum:fullBackup.setLocalStockMinimum,readLocalPurchaseDraft:fullBackup.readLocalPurchaseDraft,saveLocalPurchaseDraft:fullBackup.saveLocalPurchaseDraft,reviewLocalPurchaseDraft:fullBackup.reviewLocalPurchaseDraft,confirmLocalPurchaseOrder:fullBackup.confirmLocalPurchaseOrder,reviewLocalPurchaseOrder:fullBackup.reviewLocalPurchaseOrder,applyLocalPurchaseMovement:fullBackup.applyLocalPurchaseMovement,reviewLocalPurchaseMovement:fullBackup.reviewLocalPurchaseMovement,
     saveLocalOrderDocument:fullBackup.saveLocalOrderDocument,saveLocalPlanningDocument:fullBackup.saveLocalPlanningDocument,listLocalSavedDocuments:fullBackup.listLocalSavedDocuments,readLocalSavedDocument:fullBackup.readLocalSavedDocument,
     saveLocalDocumentTemplate:async (expected,draft)=>{
@@ -363,7 +375,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number,today:()=>string): L
       const verified=value.state.workspace?.documentTemplates?await verifiedImport(value):null;
       if(value.formatVersion!==1)return fullBackup.previewFullBackup(value,verified??[]);
       const current=await run(false);
-      preserveDiscountRules(current.state,preserveStockLocations(current.state,preserveAlertPreferences(current.state,preserveStockMinimums(current.state,value.state))));
+      preserveBonusRules(current.state,preserveDiscountRules(current.state,preserveStockLocations(current.state,preserveAlertPreferences(current.state,preserveStockMinimums(current.state,value.state)))));
       if(current.state.workspace&&current.state.workspace.id!==value.state.workspace?.id)throw new Error('Это копия другого бизнеса. Текущие данные сохранены.');
       assertDocumentTemplateHistory(current.state.workspace?.documentTemplates,value.state.workspace?.documentTemplates,true);
       assertVerifiedDocumentLogos(current.state.workspace?.documentTemplates,value.state.workspace?.documentTemplates,verified??[]);

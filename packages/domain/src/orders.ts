@@ -1,3 +1,4 @@
+import {assertBonusBasis,normalizeBonusAcceptance,orderNetRevenueFor,type BonusAcceptance} from './loyalty-bonus.ts';
 import {normalizeDiscountAcceptance,assertDiscountBasis,orderRevenueFor,type DiscountAcceptance} from './loyalty-discount.ts';
 import {normalizePaymentMetadata,type PaymentMetadata} from './payment-reference.ts';
 import {normalizeOrderStage,type OrderStage} from './workspace.ts';
@@ -27,7 +28,7 @@ export type OrderDetails={readonly title:string;readonly dueDate:string|null;rea
 type StoredDetails=Omit<OrderDetails,'clientSnapshot'>&{readonly clientSnapshot?:ClientSnapshot};
 export type ArchiveObligations={readonly remainingDue:number|null;readonly refundDue:number|null};
 export type OrderAction=
- | {readonly type:'confirm';readonly materialPlan?:MaterialPlan;readonly prepayment?:PrepaymentConfirmation;readonly discount?:DiscountAcceptance}
+ | {readonly type:'confirm';readonly materialPlan?:MaterialPlan;readonly prepayment?:PrepaymentConfirmation;readonly discount?:DiscountAcceptance;readonly bonus?:BonusAcceptance}
  | {readonly type:'receive'|'refund';readonly amount:number;readonly payment?:PaymentMetadata}
  | {readonly type:'fulfill_line'|'cancel_line'|'manufacture_line';readonly lineId:string;readonly quantityMilli:number;readonly material?:MaterialMovement}
  | {readonly type:'cancel_all';readonly material?:MaterialMovement}
@@ -41,11 +42,12 @@ export type OrderCommand={readonly businessId:string;readonly orderId:string;rea
 export type OperationEntry={readonly id:string;readonly fingerprint:string;readonly revision:number};
 export type Order = {
  readonly businessId:string;readonly id:string;readonly clientId:string|null;readonly clientSnapshot?:ClientSnapshot;readonly title:string;readonly dueDate:string|null;readonly notes:string;readonly createdAt:string|null;readonly lines:readonly OrderLine[];
- readonly priority?:Exclude<OrderPriority,'normal'>;readonly workStage?:OrderStage;readonly prepayment?:PrepaymentAgreement;readonly discount?:DiscountAcceptance;readonly archived?:true;readonly materialPlan?:MaterialPlan;readonly materialClosed?:readonly {readonly catalogId:string;readonly quantityMilli:number}[];readonly status:OrderStatus;readonly confirmed:boolean;readonly revision:number;readonly payments:readonly PaymentEntry[];readonly operations:readonly OperationEntry[];
+ readonly priority?:Exclude<OrderPriority,'normal'>;readonly workStage?:OrderStage;readonly prepayment?:PrepaymentAgreement;readonly discount?:DiscountAcceptance;readonly bonus?:BonusAcceptance;readonly archived?:true;readonly materialPlan?:MaterialPlan;readonly materialClosed?:readonly {readonly catalogId:string;readonly quantityMilli:number}[];readonly status:OrderStatus;readonly confirmed:boolean;readonly revision:number;readonly payments:readonly PaymentEntry[];readonly operations:readonly OperationEntry[];
 };
 export type OrderSummary={
  readonly total:number|null;readonly received:number;readonly refunded:number;readonly netReceived:number;
  readonly remainingDue:number|null;readonly refundDue:number|null;
+ readonly bonusDiscount?:number|null;readonly recognizedBonusDiscount?:number|null;
  readonly grossTotal?:number|null;readonly totalDiscount?:number|null;readonly grossRecognized?:number|null;readonly recognizedDiscount?:number|null;
  readonly recognizedRevenue:number|null;readonly recognizedCost:number|null;readonly recognizedProfit:number|null;
 };
@@ -161,15 +163,15 @@ function totalFor(lines:readonly OrderLine[],quantityFor:(l:OrderLine)=>number,a
  return incomplete?null:known;
 }
 export function orderSummary(order:Order):OrderSummary{
- const revenue=orderRevenueFor(order),total=totalFor(order.lines,activeQuantity,revenue);
+ const ordinaryRevenue=orderRevenueFor(order),revenue=orderNetRevenueFor(order),total=totalFor(order.lines,activeQuantity,revenue);
  const received=sumIntegers(order.payments.filter(p=>p.kind==='received').map(p=>p.amount));
  const refunded=sumIntegers(order.payments.filter(p=>p.kind==='refunded').map(p=>p.amount));
  const netReceived=received-refunded;
  if(netReceived<0)throw new Error('Возвращено больше, чем получено.');
  const recognizedRevenue=totalFor(order.lines,l=>l.fulfilledMilli,revenue);
  const recognizedCost=totalFor(order.lines,l=>l.fulfilledMilli,(l,qty)=>l.unitCost===null?null:lineAmount(l.unitCost,qty));
- const gross=(l:OrderLine,q:number)=>l.unitPrice===null?null:lineAmount(l.unitPrice,q);const grossTotal=order.discount?totalFor(order.lines,activeQuantity,gross):null,grossRecognized=order.discount?totalFor(order.lines,l=>l.fulfilledMilli,gross):null;
- return {total,...(order.discount?{grossTotal,totalDiscount:grossTotal===null||total===null?null:grossTotal-total,grossRecognized,recognizedDiscount:grossRecognized===null||recognizedRevenue===null?null:grossRecognized-recognizedRevenue}:{}),received,refunded,netReceived,remainingDue:total===null?null:Math.max(total-netReceived,0),refundDue:total===null?null:Math.max(netReceived-total,0),recognizedRevenue,recognizedCost,recognizedProfit:recognizedRevenue===null||recognizedCost===null?null:recognizedRevenue-recognizedCost};
+ const gross=(l:OrderLine,q:number)=>l.unitPrice===null?null:lineAmount(l.unitPrice,q),ordinaryTotal=order.bonus?totalFor(order.lines,activeQuantity,ordinaryRevenue):total,ordinaryRecognized=order.bonus?totalFor(order.lines,l=>l.fulfilledMilli,ordinaryRevenue):recognizedRevenue;const grossTotal=order.discount||order.bonus?totalFor(order.lines,activeQuantity,gross):null,grossRecognized=order.discount||order.bonus?totalFor(order.lines,l=>l.fulfilledMilli,gross):null;
+ return {total,...(order.discount||order.bonus?{grossTotal,totalDiscount:grossTotal===null||ordinaryTotal===null?null:grossTotal-ordinaryTotal,grossRecognized,recognizedDiscount:grossRecognized===null||ordinaryRecognized===null?null:grossRecognized-ordinaryRecognized}:{}),...(order.bonus?{bonusDiscount:ordinaryTotal===null||total===null?null:ordinaryTotal-total,recognizedBonusDiscount:ordinaryRecognized===null||recognizedRevenue===null?null:ordinaryRecognized-recognizedRevenue}:{}),received,refunded,netReceived,remainingDue:total===null?null:Math.max(total-netReceived,0),refundDue:total===null?null:Math.max(netReceived-total,0),recognizedRevenue,recognizedCost,recognizedProfit:recognizedRevenue===null||recognizedCost===null?null:recognizedRevenue-recognizedCost};
 }
 function statusFor(lines:readonly OrderLine[],confirmed:boolean):OrderStatus{
  if(!confirmed)return 'draft';
@@ -188,9 +190,9 @@ export function archiveObligations(order:Order):ArchiveObligations|null{
 }
 export function normalizeOrderAction(action:OrderAction):OrderAction{
  if(action.type!=='receive'&&action.type!=='refund'&&Object.hasOwn(action,'payment'))throw new Error('Реквизиты допустимы только для фактической оплаты или возврата.');
- if(action.type!=='confirm'&&Object.hasOwn(action,'discount'))throw Error('Скидка фиксируется только при подтверждении заказа.');
+ if(action.type!=='confirm'&&(Object.hasOwn(action,'discount')||Object.hasOwn(action,'bonus')))throw Error('Скидка фиксируется только при подтверждении заказа.');
  switch(action.type){
-  case 'confirm':return {type:action.type,...(action.materialPlan!==undefined?{materialPlan:normalizeMaterialPlan(action.materialPlan)}:{}),...(action.prepayment!==undefined?{prepayment:normalizePrepaymentConfirmation(action.prepayment)}:{}),...(Object.hasOwn(action,'discount')?{discount:normalizeDiscountAcceptance(action.discount)}:{})};
+  case 'confirm':return {type:action.type,...(action.materialPlan!==undefined?{materialPlan:normalizeMaterialPlan(action.materialPlan)}:{}),...(action.prepayment!==undefined?{prepayment:normalizePrepaymentConfirmation(action.prepayment)}:{}),...(Object.hasOwn(action,'discount')?{discount:normalizeDiscountAcceptance(action.discount)}:{}),...(Object.hasOwn(action,'bonus')?{bonus:normalizeBonusAcceptance(action.bonus)}:{})};
   case 'cancel_all':return {type:action.type,...(action.material!==undefined?{material:normalizeMaterialMovement(action.material)}:{})};
   case 'receive':case 'refund':return {type:action.type,amount:positiveInteger(action.amount,'Сумма'),...(Object.hasOwn(action,'payment')?{payment:normalizePaymentMetadata(action.payment)}:{})};
   case 'fulfill_line':case 'cancel_line':case 'manufacture_line':return {type:action.type,lineId:checkedId(action.lineId,'позиция'),quantityMilli:positiveInteger(action.quantityMilli,'Количество'),...(action.material!==undefined?{material:normalizeMaterialMovement(action.material)}:{})};
@@ -211,7 +213,7 @@ export function normalizeOrderAction(action:OrderAction):OrderAction{
 export function orderActionFingerprint(action:OrderAction):string{return fingerprintNormalized(normalizeOrderAction(action));}
 function fingerprintNormalized(normalized:OrderAction):string{
  switch(normalized.type){
-  case 'confirm':return JSON.stringify([normalized.type,...(normalized.materialPlan===undefined?[]:[normalized.materialPlan]),...(normalized.prepayment===undefined?[]:[['prepayment_v1',normalized.prepayment]]),...(normalized.discount===undefined?[]:[['discount_v1',normalized.discount]])]);
+  case 'confirm':return JSON.stringify([normalized.type,...(normalized.materialPlan===undefined?[]:[normalized.materialPlan]),...(normalized.prepayment===undefined?[]:[['prepayment_v1',normalized.prepayment]]),...(normalized.discount===undefined?[]:[['discount_v1',normalized.discount]]),...(normalized.bonus===undefined?[]:[['bonus_v1',normalized.bonus]])]);
   case 'cancel_all':return JSON.stringify(normalized.material===undefined?[normalized.type]:[normalized.type,normalized.material]);
   case 'receive':case 'refund':return JSON.stringify([normalized.type,normalized.amount,...(normalized.payment?[['payment_v1',normalized.payment]]:[])]);
   case 'fulfill_line':case 'cancel_line':case 'manufacture_line':return JSON.stringify(normalized.material===undefined?[normalized.type,normalized.lineId,normalized.quantityMilli]:[normalized.type,normalized.lineId,normalized.quantityMilli,normalized.material]);
@@ -255,14 +257,14 @@ export function applyOrderCommand(order:Order,command:OrderCommand):Order{
  }
  if(command.expectedRevision!==order.revision)throw new Error('Версия заказа изменилась. Проверьте текущие данные.');
  const revision=positiveInteger(order.revision+1,'Версия');
- let materialPlan=order.materialPlan,prepayment=order.prepayment,discount=order.discount;
+ let materialPlan=order.materialPlan,prepayment=order.prepayment,discount=order.discount,bonus=order.bonus;
  let confirmed=order.confirmed,lines=order.lines,payments=order.payments,archived=order.archived===true,workStage=order.workStage,priority=order.priority;
  let currentDetails:StoredDetails={title:order.title,dueDate:order.dueDate,notes:order.notes,clientId:order.clientId,...(order.clientSnapshot?{clientSnapshot:order.clientSnapshot}:{})};
  switch(action.type){
   case 'confirm':
    if(confirmed)throw new Error('Заказ уже подтверждён.');
    {
-    if(action.discount){assertDiscountBasis(action.discount.quote,order);discount=action.discount;}const quote=quotePrepayment(discount?{...order,discount}:order),terms=action.prepayment;
+    if(action.discount){assertDiscountBasis(action.discount.quote,order);discount=action.discount;}const priced=discount?{...order,discount}:order;if(action.bonus){assertBonusBasis(action.bonus.quote,priced,action.bonus.quote.rule,action.bonus.quote.asOfDay);bonus=action.bonus;}const quote=quotePrepayment(bonus?{...priced,bonus}:priced),terms=action.prepayment;
     if(terms?.kind==='quick_sale'){
      if(!quote||quote.total===null||order.revision!==0||order.clientId!==null||order.workStage||action.materialPlan)throw new Error('Некорректная отметка быстрой продажи.');
     }else if(quote){
@@ -322,7 +324,7 @@ export function applyOrderCommand(order:Order,command:OrderCommand):Order{
    if(!['draft','confirmed','in_progress'].includes(order.status)||order.archived)throw Error('Приоритет закрытого заказа не меняется.');
    if(action.priority===(priority??'normal'))throw Error('Приоритет уже выбран.');
    priority=action.priority==='normal'?undefined:action.priority;break;
-  case 'set_details':currentDetails=resolveDetails(order,action);if(discount?.quote.applied.some(r=>r.rule.kind==='personal')&&currentDetails.clientId!==discount.quote.basis.clientId)throw Error('Персональная скидка подтверждена для другого клиента. Нужна отдельная корректировка.');break;
+  case 'set_details':currentDetails=resolveDetails(order,action);if(bonus&&currentDetails.clientId!==bonus.quote.basis.clientId||discount?.quote.applied.some(r=>r.rule.kind==='personal')&&currentDetails.clientId!==discount.quote.basis.clientId)throw Error('Персональная скидка подтверждена для другого клиента. Нужна отдельная корректировка.');break;
   case 'replace_draft':
    if(confirmed)throw new Error('Подтверждённый заказ нельзя заменить как черновик.');
    currentDetails=resolveDetails(order,action);
@@ -330,7 +332,7 @@ export function applyOrderCommand(order:Order,command:OrderCommand):Order{
    break;
   case 'set_price':
    lines=changeLine(lines,action.lineId,l=>{
-    if(discount&&l.unitPrice!==null)throw Error('Подтверждённая цена со скидкой сохраняется. Нужна отдельная корректировка.');
+    if((discount||bonus)&&l.unitPrice!==null)throw Error('Подтверждённая цена со скидкой сохраняется. Нужна отдельная корректировка.');
     if(l.fulfilledMilli>0&&l.unitPrice!==null)throw new Error('Выполненная позиция сохраняет историческую цену. Нужна отдельная корректировка.');
     if(activeQuantity(l)===0)throw new Error('Позиция отменена.');
     const unitPrice=optionalMoney(action.unitPrice,'Цена');
@@ -341,7 +343,7 @@ export function applyOrderCommand(order:Order,command:OrderCommand):Order{
  }
  const status=statusFor(lines,confirmed);
  const {clientSnapshot:_oldClientSnapshot,archived:_oldArchived,workStage:_oldStage,priority:_oldPriority,...withoutClientSnapshot}=order;
- let next:Order={...withoutClientSnapshot,...currentDetails,confirmed,lines,payments,status,revision,...(workStage?{workStage}:{}),...(priority?{priority}:{}),...(archived?{archived:true as const}:{}),...(materialPlan!==undefined?{materialPlan}:{}),...(prepayment!==undefined?{prepayment}:{}),...(discount!==undefined?{discount}:{}),operations:[...order.operations,{id:opId,fingerprint:key,revision}]};
+ let next:Order={...withoutClientSnapshot,...currentDetails,confirmed,lines,payments,status,revision,...(workStage?{workStage}:{}),...(priority?{priority}:{}),...(archived?{archived:true as const}:{}),...(materialPlan!==undefined?{materialPlan}:{}),...(prepayment!==undefined?{prepayment}:{}),...(discount!==undefined?{discount}:{}),...(bonus!==undefined?{bonus}:{}),operations:[...order.operations,{id:opId,fingerprint:key,revision}]};
  if(materialPlan&&action.type==='confirm')next={...next,materialClosed:materialPlan.groups.map(g=>({catalogId:g.catalogId,quantityMilli:0}))};
  else if(materialPlan&&'material'in action&&action.material){
   const actual=new Map(action.material.actual.map(row=>[row.catalogId,row.quantityMilli]));

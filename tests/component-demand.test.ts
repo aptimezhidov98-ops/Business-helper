@@ -29,7 +29,7 @@ test('one draft snapshot aggregates exact recipe/kit and direct product demand, 
  const proto=Object.getPrototypeOf(raw) as IDBDatabase,original=proto.transaction;let calls:{mode:IDBTransactionMode|undefined;stores:string[]}[]=[];
  proto.transaction=function(names,mode?,options?){calls.push({mode,stores:typeof names==='string'?[names]:Array.from(names)});return original.call(this,names,mode,options);};
  let snapshot;try{snapshot=await s.readLocalOrderStockSnapshot(o.id);}finally{proto.transaction=original;raw.close();}
- assert.equal(calls.length,1);assert.equal(calls[0].mode,'readonly');assert.deepEqual([...calls[0].stores].sort(),['cash_movements','costing_versions','directory_operations','directory_records','order_operations','orders','purchase_plan_versions','saved_documents','stock_ledgers','workspace_state']);assert.equal(snapshot?.orderRevision,0);
+ assert.equal(calls.length,1);assert.equal(calls[0].mode,'readonly');assert.deepEqual([...calls[0].stores].sort(),['bonus_movements','cash_movements','costing_versions','directory_operations','directory_records','order_operations','orders','purchase_plan_versions','saved_documents','stock_ledgers','workspace_state']);assert.equal(snapshot?.orderRevision,0);
  const demand=snapshot?.componentDemand;assert.ok(demand);assert.equal(demand.hasRecipes,true);
  const flourDemand=demand.groups.find(row=>row.catalogId==='flour')!,unknown=demand.groups.find(row=>row.catalogId==='untracked')!;
  assert.deepEqual([flourDemand.unit,flourDemand.required.quantityMilli,flourDemand.availableMilli,flourDemand.shortage?.quantityMilli],['kg',6000,5000,1000]);

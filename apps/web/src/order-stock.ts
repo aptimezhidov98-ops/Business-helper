@@ -1,3 +1,4 @@
+import {nonNegativeInteger} from '../../../packages/domain/src/money.ts';
 import {normalizeLocationEvidence,type LocationEvidence} from '../../../packages/domain/src/stock-locations.ts';
 import {stockCivilDay} from '../../../packages/domain/src/stock-lots.ts';
 import {orderActionFingerprint,type Order,type OrderAction,type OrderCommand,type OrderLine,type Unit} from '../../../packages/domain/src/orders.ts';
@@ -14,7 +15,7 @@ export type StockEffectRef={readonly catalogId:string;readonly revision:number;r
 export type OrderStockMetadata={readonly version:1|2;readonly scope?:readonly StockLineBinding[];readonly effects:readonly StockEffectRef[]};
 export const executionAction=(action:OrderAction)=>['fulfill_line','manufacture_line','cancel_line','cancel_all'].includes(action.type);
 export type OrderLocationSource={readonly catalogId:string;readonly unit:StockUnit;readonly expectedRevision:number;readonly directoryRevision:number;readonly generation:number;readonly asOfDay:string;readonly location:LocationEvidence};
-export type LocationOrderCommand=OrderCommand&{readonly locationSources?:readonly OrderLocationSource[];readonly discountGeneration?:number};
+export type LocationOrderCommand=OrderCommand&{readonly locationSources?:readonly OrderLocationSource[];readonly discountGeneration?:number;readonly bonusGeneration?:number};
 export function normalizeOrderLocationSources(raw:unknown):OrderLocationSource[]{
  if(!Array.isArray(raw)||!raw.length||raw.length>20000||Object.keys(raw).length!==raw.length)throw invalid();
  const seen=new Set<string>();return raw.map(r=>{if(!exact(r,['catalogId','unit','expectedRevision','directoryRevision','generation','asOfDay','location'])||typeof r.catalogId!=='string'||! /^[a-zA-Z0-9_-]{1,128}$/.test(r.catalogId)||seen.has(r.catalogId)||!physical(r.unit as Unit)||typeof r.expectedRevision!=='number'||!Number.isSafeInteger(r.expectedRevision)||r.expectedRevision<1||typeof r.directoryRevision!=='number'||!Number.isSafeInteger(r.directoryRevision)||r.directoryRevision<0||typeof r.generation!=='number'||!Number.isSafeInteger(r.generation)||r.generation<0)throw invalid();seen.add(r.catalogId);const location=normalizeLocationEvidence(r.location,r.unit as StockUnit);if(location.kind!=='take')throw invalid();return {catalogId:r.catalogId,unit:r.unit as StockUnit,expectedRevision:r.expectedRevision,directoryRevision:r.directoryRevision,generation:r.generation,asOfDay:stockCivilDay(r.asOfDay),location};}).sort((a,b)=>compare(a.catalogId,b.catalogId));
@@ -23,7 +24,7 @@ export function matchesOrderLocations(event:StoredOrderEvent|undefined,command:L
  const refs=event?.stock?.effects.filter(r=>r.location)??[],sources=command.locationSources??[];
  return refs.length===sources.length&&refs.every((r,i)=>r.catalogId===sources[i].catalogId&&r.unit===sources[i].unit&&event?.executionDay===sources[i].asOfDay&&r.revision-1===sources[i].expectedRevision&&r.directoryRevision===sources[i].directoryRevision&&r.generation===sources[i].generation&&JSON.stringify(r.location)===JSON.stringify(sources[i].location));
 }
-export type StoredOrderEvent=OrderCommand&{readonly stock?:OrderStockMetadata;readonly executionDay?:string};
+export type StoredOrderEvent=OrderCommand&{readonly stock?:OrderStockMetadata;readonly executionDay?:string;readonly bonusGeneration?:number};
 export function orderExecutionDay(event:StoredOrderEvent):string|null{return executionAction(event.action)?event.executionDay??event.stock?.effects.find(r=>r.day!==undefined)?.day??null:null;}
 export type PlannedStockEffect={readonly scope:StockScope;readonly action:StockActionV2};
 export type ExpectedStockEffect=PlannedStockEffect&{readonly opId:string;readonly revision:number;readonly orderRevision:number;readonly day?:string;readonly location?:LocationEvidence;readonly directoryRevision?:number};
@@ -149,5 +150,5 @@ export function inspectStockEvent(order:Order,event:StoredOrderEvent,previousSco
 }
 export function storedOrderFingerprint(event:StoredOrderEvent,metadata=event.stock):string{
  const action=orderActionFingerprint(event.action);
- const base=metadata===undefined?action:JSON.stringify([metadata.version===2?'stock-v2':'stock-v1',action,metadata]);return event.executionDay===undefined?base:JSON.stringify(['execution-v1',base,stockCivilDay(event.executionDay)]);
+ const base=metadata===undefined?action:JSON.stringify([metadata.version===2?'stock-v2':'stock-v1',action,metadata]),dated=event.executionDay===undefined?base:JSON.stringify(['execution-v1',base,stockCivilDay(event.executionDay)]);return event.bonusGeneration===undefined?dated:JSON.stringify(['bonus-generation-v1',dated,nonNegativeInteger(event.bonusGeneration)]);
 }

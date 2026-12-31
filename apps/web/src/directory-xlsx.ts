@@ -213,9 +213,9 @@ export function exportFinanceXlsx(document:FinanceDocument):Uint8Array{
  summary.push([stringCell('Маржа рассчитана только по заказам, в которых известны и стоимость выполненного, и расчётная себестоимость.')]);
  if(summary.length>XLSX_MAX_ROWS)throw tooLarge();
  const rows:ExportCell[][]=[financeRowHeaders(report).map(stringCell)];
- for(const row of report.rows)rows.push([stringCell(row.id),stringCell(row.title),stringCell(STATUS_LABEL[row.status]),...financeRowAmounts(row.summary,report.grossRevenue!==undefined).map(financeMoneyCell)]);
+ for(const row of report.rows)rows.push([stringCell(row.id),stringCell(row.title),stringCell(STATUS_LABEL[row.status]),...financeRowAmounts(row.summary,report.grossRevenue!==undefined,report.bonusUsed!==undefined).map(financeMoneyCell)]);
  const book=XLSX.utils.book_new(),totals=XLSX.utils.aoa_to_sheet(summary),orders=XLSX.utils.aoa_to_sheet(rows);
- totals['!cols']=[44,36,26,22].map(wch=>({wch}));orders['!cols']=[20,36,22,...Array(report.grossRevenue!==undefined?13:9).fill(22)].map(wch=>({wch}));
+ totals['!cols']=[44,36,26,22].map(wch=>({wch}));orders['!cols']=[20,36,22,...Array((report.grossRevenue!==undefined?13:9)+(report.bonusUsed!==undefined?2:0)).fill(22)].map(wch=>({wch}));
  XLSX.utils.book_append_sheet(book,totals,'Итоги');XLSX.utils.book_append_sheet(book,orders,'Заказы');
  if(cash){const movements=XLSX.utils.aoa_to_sheet([CASH_FLOW_HEADERS.map(stringCell),...cash.rows.map(row=>cashDetailCells(row).map(cashCell))]);movements['!cols']=[18,34,24,20,24,24,24,24,18,22,22].map(wch=>({wch}));XLSX.utils.book_append_sheet(book,movements,'Движения');}
  const bytes=new Uint8Array(XLSX.write(book,{type:'array',bookType:'xlsx',compression:true,bookSST:false}));checkGeneratedXlsxZip(bytes);return bytes;
@@ -248,9 +248,9 @@ export function exportOrderDocumentXlsx(document:OrderDocument):Uint8Array{
   f.format==='money'?money(f.value,f.unknown):f.format==='integer'?decimalCell(String(nonNegativeInteger(f.value)),'0'):stringCell(f.value),
   f.format==='money'&&f.suffix?stringCell(f.suffix.trim()):null]);
  const rows:ExportCell[][]=[orderPositionHeaders(document).map(stringCell)];
- for(const p of document.positions)rows.push([stringCell(p.label),quantityCell(p.quantityMilli),stringCell(p.unit),money(p.unitPrice),...(p.gross!==undefined?[money(p.gross),money(p.discount??null)]:[]),money(p.total)]);
+ for(const p of document.positions)rows.push([stringCell(p.label),quantityCell(p.quantityMilli),stringCell(p.unit),money(p.unitPrice),...(p.gross!==undefined?[money(p.gross),money(p.discount??null)]:[]),...(p.bonus!==undefined?[money(p.bonus)]:[]),money(p.total)]);
  const book=XLSX.utils.book_new(),totals=XLSX.utils.aoa_to_sheet(summary),positions=XLSX.utils.aoa_to_sheet(rows);
- totals['!cols']=[48,56,30].map(wch=>({wch}));positions['!cols']=[36,16,12,24,...(document.positions.some(p=>p.gross!==undefined)?[24,24]:[]),24].map(wch=>({wch}));
+ totals['!cols']=[48,56,30].map(wch=>({wch}));positions['!cols']=[36,16,12,24,...(document.positions.some(p=>p.gross!==undefined)?[24,24]:[]),...(document.positions.some(p=>p.bonus!==undefined)?[24]:[]),24].map(wch=>({wch}));
  XLSX.utils.book_append_sheet(book,totals,'Итоги');XLSX.utils.book_append_sheet(book,positions,'Позиции');
  const bytes=new Uint8Array(XLSX.write(book,{type:'array',bookType:'xlsx',compression:true,bookSST:false}));checkGeneratedXlsxZip(bytes);return bytes;
 }

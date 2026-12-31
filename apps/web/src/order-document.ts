@@ -1,3 +1,4 @@
+import {orderNetRevenueFor} from '../../../packages/domain/src/loyalty-bonus.ts';
 import type {DocumentTemplate} from '../../../packages/domain/src/document-template.ts';
 import {documentBranding,brandingFields,attachPrintBranding,type DocumentBranding} from './document-branding.ts';
 import {printLocalDocument} from './print-document.ts';
@@ -18,7 +19,7 @@ export type OrderDocumentField=
  | {readonly label:string;readonly format:'text'|'id';readonly value:string}
  | {readonly label:string;readonly format:'integer';readonly value:number}
  | {readonly label:string;readonly format:'money';readonly value:number|null;readonly unknown?:string;readonly suffix?:string};
-export type OrderDocumentPosition={readonly label:string;readonly quantityMilli:number;readonly unit:string;readonly unitPrice:number|null;readonly total:number|null;readonly gross?:number|null;readonly discount?:number|null};
+export type OrderDocumentPosition={readonly label:string;readonly quantityMilli:number;readonly unit:string;readonly unitPrice:number|null;readonly total:number|null;readonly gross?:number|null;readonly discount?:number|null;readonly bonus?:number|null};
 export type OrderDocument={
  readonly kind:OrderDocumentKind;readonly businessId:string;readonly businessName:string;readonly orderId:string;readonly revision:number;
  readonly title:string;readonly text:string;readonly payable:number|null;readonly act?:OrderActSelection;readonly branding?:DocumentBranding;
@@ -30,8 +31,8 @@ const singleLine=(text:string)=>text.replace(/\s+/gu,' ').trim();
 const amount=(value:number|null,unknown='Цена уточняется')=>value===null?unknown:formatMoney(value);
 const field=(label:string,value:string,format:'text'|'id'='text'):OrderDocumentField=>({label,format,value});
 const money=(label:string,value:number|null,extra:{unknown?:string;suffix?:string}={}):OrderDocumentField=>({label,format:'money',value,...extra});
-function documentPositions(order:Order){const revenue=orderRevenueFor(order);return (item:Order['lines'][number],qty:number):OrderDocumentPosition=>{const gross=item.unitPrice===null?null:lineAmount(item.unitPrice,qty),total=revenue(item,qty);return {label:singleLine(item.label),quantityMilli:qty,unit:UNITS[item.unit],unitPrice:item.unitPrice,total,...(order.discount?{gross,discount:gross===null||total===null?null:gross-total}:{})};};}
-function discountFields(order:Order,positions:readonly OrderDocumentPosition[]):OrderDocumentField[]{if(!order.discount)return [];return [money('Стоимость до скидки',positions.some(p=>p.gross===null)?null:sumIntegers(positions.map(p=>p.gross!))),money('Скидка',sumIntegers(positions.map(p=>p.discount??0)))];}
+function documentPositions(order:Order){const ordinary=orderRevenueFor(order),revenue=orderNetRevenueFor(order);return (item:Order['lines'][number],qty:number):OrderDocumentPosition=>{const gross=item.unitPrice===null?null:lineAmount(item.unitPrice,qty),total=revenue(item,qty),discounted=ordinary(item,qty);return {label:singleLine(item.label),quantityMilli:qty,unit:UNITS[item.unit],unitPrice:item.unitPrice,total,...(order.discount||order.bonus?{gross,discount:gross===null||discounted===null?null:gross-discounted}:{}),...(order.bonus?{bonus:discounted===null||total===null?null:discounted-total}:{})};};}
+function discountFields(order:Order,positions:readonly OrderDocumentPosition[]):OrderDocumentField[]{if(!order.discount&&!order.bonus)return [];return [money('Стоимость до скидки',positions.some(p=>p.gross===null)?null:sumIntegers(positions.map(p=>p.gross!))),money('Скидка',sumIntegers(positions.map(p=>p.discount??0))),...(order.bonus?[money('Бонусами',positions.some(p=>p.bonus===null)?null:sumIntegers(positions.map(p=>p.bonus??0)))]:[])];}
 export function orderDocumentBrandingFields(branding?:DocumentBranding):OrderDocumentField[]{return brandingFields(branding).map(f=>typeof f.value==='number'?{label:f.label,format:'integer' as const,value:f.value}:field(f.label,f.value));}
 function documentHeader(order:Order,seller:string,recipient:string,branding?:DocumentBranding):OrderDocumentField[]{
  return [field('Номер заказа',order.id,'id'),field('Исполнитель',seller),field('Получатель',recipient),field('Заказ',singleLine(order.title)),{label:'Версия заказа',format:'integer',value:order.revision},...orderDocumentBrandingFields(branding)];
@@ -42,7 +43,7 @@ function fieldText(f:OrderDocumentField):string{
 export function finishDocument(document:Omit<OrderDocument,'text'>):OrderDocument{
  const {title,header,positions,notices,totals,kind,act}=document;
  const lines=[title,...header.map(fieldText),'',kind==='act'?'Включённые работы:':'Позиции:',
-  ...positions.map(item=>item.label+' — '+formatQuantity(item.quantityMilli)+' '+item.unit+' × '+amount(item.unitPrice)+(item.gross!==undefined?' = '+amount(item.gross)+'; скидка: '+amount(item.discount??null)+'; итого: ':' = ')+amount(item.total)),
+  ...positions.map(item=>item.label+' — '+formatQuantity(item.quantityMilli)+' '+item.unit+' × '+amount(item.unitPrice)+(item.gross!==undefined?' = '+amount(item.gross)+'; скидка: '+amount(item.discount??null)+(item.bonus!==undefined?'; бонусами: '+amount(item.bonus):'')+'; итого: ':' = ')+amount(item.total)),
   ...notices,'',...totals.map(fieldText)];
  for(const row of [...header,...positions,...totals])Object.freeze(row);
  if(act){Object.freeze(act.lineIds);Object.freeze(act);}
@@ -127,7 +128,7 @@ export function orderDocumentObservationCurrent(document:OrderDocument,observed:
 /** Both tabular formats consume the same customer-facing fields, not source
  * orders or parsed text. Non-value notes keep their explanatory wording. */
 export const ORDER_POSITION_HEADERS=['Позиция','Количество','Единица','Цена за единицу, ₽','Сумма, ₽'] as const;
-export function orderPositionHeaders(doc:OrderDocument):readonly string[]{return doc.positions.some(p=>p.gross!==undefined)?[...ORDER_POSITION_HEADERS.slice(0,4),'До скидки, ₽','Скидка, ₽',ORDER_POSITION_HEADERS[4]]:ORDER_POSITION_HEADERS;}
+export function orderPositionHeaders(doc:OrderDocument):readonly string[]{return doc.positions.some(p=>p.gross!==undefined)?[...ORDER_POSITION_HEADERS.slice(0,4),'До скидки, ₽','Скидка, ₽',...(doc.positions.some(p=>p.bonus!==undefined)?['Бонусами, ₽']:[]),ORDER_POSITION_HEADERS[4]]:ORDER_POSITION_HEADERS;}
 export const ORDER_DOCUMENT_MAX_POSITIONS=1000;
 export function orderDocumentFields(doc:OrderDocument):readonly OrderDocumentField[]{
  return [field('Документ',doc.title),...doc.header,...doc.notices.map(note=>field('',note)),...doc.totals];
@@ -143,7 +144,7 @@ export function exportOrderDocumentCsv(doc:OrderDocument):string{
   safeCell(orderDocumentFieldLabel(f)),f.format==='money'?csvMoney(f.value,f.unknown):f.format==='integer'?String(nonNegativeInteger(f.value)):safeCell(f.value,f.format==='id'),
   safeCell(f.format==='money'?(f.suffix??'').trim():'')].join(';'));
  rows.push('',orderPositionHeaders(doc).map(value=>safeCell(value)).join(';'));
- for(const item of doc.positions)rows.push([safeCell(item.label),formatQuantity(nonNegativeInteger(item.quantityMilli)),safeCell(item.unit),csvMoney(item.unitPrice),...(item.gross!==undefined?[csvMoney(item.gross),csvMoney(item.discount??null)]:[]),csvMoney(item.total)].join(';'));
+ for(const item of doc.positions)rows.push([safeCell(item.label),formatQuantity(nonNegativeInteger(item.quantityMilli)),safeCell(item.unit),csvMoney(item.unitPrice),...(item.gross!==undefined?[csvMoney(item.gross),csvMoney(item.discount??null)]:[]),...(item.bonus!==undefined?[csvMoney(item.bonus)]:[]),csvMoney(item.total)].join(';'));
  const result='\ufeff'+rows.join('\r\n')+'\r\n';
  if(new TextEncoder().encode(result).byteLength>CSV_MAX_BYTES)throw new Error('CSV превышает допустимый размер 2 МиБ.');
  return result;

@@ -1,4 +1,4 @@
-import {orderRevenueFor} from './loyalty-discount.ts';
+import {orderNetRevenueFor} from './loyalty-bonus.ts';
 import {lineAmount,nonNegativeInteger,positiveInteger,roundRatioHalfUp,sumIntegers} from './money.ts';
 
 /** Explicit none is important for a client override; absence means inherit. */
@@ -38,11 +38,11 @@ export function normalizePrepaymentConfirmation(value:unknown):PrepaymentConfirm
 }
 /** Only saved directory snapshots determine terms. Actual payments and later
  * directory edits have no role in this quote. Call before confirmation. */
-export function quotePrepayment(order:Pick<Order,'clientSnapshot'|'lines'|'discount'>):PrepaymentQuote|null{
+export function quotePrepayment(order:Pick<Order,'businessId'|'id'|'clientId'|'clientSnapshot'|'lines'|'discount'|'bonus'>):PrepaymentQuote|null{
  const client=order.clientSnapshot,clientRule=client?.prepaymentRule;
  const sources:PrepaymentSource[]=clientRule?[{kind:'client',id:client!.clientId,revision:client!.clientRevision,label:client!.name,rule:clientRule}]:order.lines.flatMap(l=>l.catalogSnapshot?.prepaymentRule?[{kind:'catalog' as const,id:l.catalogSnapshot.catalogId,revision:l.catalogSnapshot.catalogVersion,label:l.catalogSnapshot.name,rule:l.catalogSnapshot.prepaymentRule,lineId:l.id}]:[]);
  if(!sources.length)return null;
- const revenue=orderRevenueFor(order),amounts=order.lines.map(l=>revenue(l,l.quantityMilli)),total=amounts.some(n=>n===null)?null:sumIntegers(amounts as number[]);
+ const revenue=orderNetRevenueFor(order),amounts=order.lines.map(l=>revenue(l,l.quantityMilli)),total=amounts.some(n=>n===null)?null:sumIntegers(amounts as number[]);
  if(sources.every(s=>s.rule.kind==='none'))return {amount:0,total,sources};
  if(total===null)return {amount:null,total,sources};
  const cap=BigInt(total);
@@ -52,7 +52,7 @@ export function quotePrepayment(order:Pick<Order,'clientSnapshot'|'lines'|'disco
  if(clientRule){const amount=clientRule.kind==='fixed'?Math.min(clientRule.amount,total):clientRule.kind==='percent'?Number(rounded(cap*BigInt(clientRule.basisPoints),10000n)):0;return {amount,total,sources};}
  let sum=0n;
  for(const l of order.lines){const rule=l.catalogSnapshot?.prepaymentRule;if(!rule||rule.kind==='none')continue;
-  const contribution=rule.kind==='fixed'?rounded(BigInt(rule.amount)*BigInt(l.quantityMilli),1000n):rounded(BigInt(revenue(l,l.quantityMilli)!)*BigInt(rule.basisPoints),10000n);sum+=order.discount&&contribution>BigInt(revenue(l,l.quantityMilli)!)?BigInt(revenue(l,l.quantityMilli)!):contribution;
+  const contribution=rule.kind==='fixed'?rounded(BigInt(rule.amount)*BigInt(l.quantityMilli),1000n):rounded(BigInt(revenue(l,l.quantityMilli)!)*BigInt(rule.basisPoints),10000n);sum+=(order.discount||order.bonus)&&contribution>BigInt(revenue(l,l.quantityMilli)!)?BigInt(revenue(l,l.quantityMilli)!):contribution;
  }
  return {amount:Number(sum>cap?cap:sum),total,sources};
 }
