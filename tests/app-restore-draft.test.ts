@@ -164,3 +164,13 @@ test('actual App settings route delegates explicit template save to the exact lo
   await until(()=>visible.some(n=>n.type===DocumentTemplateSettings&&(n.props.workspace as import('../packages/domain/src/workspace.ts').Workspace).documentTemplates?.versions.length===1));assert.equal(documentTemplate((await real.readState()).state.workspace!).requisites,'QA реквизиты');
  }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');Reflect.deleteProperty(globalThis,'document');real.close();}
 });
+
+test('App finance route cannot lose an unresolved cash operation through active-tab or global navigation',async()=>{
+ await loadApp();const real=await openStore(new IDBFactory(),'app-cash-navigation');await real.updateState(s=>selectPage(createWorkspace(s,'biz','QA','universal'),'finance'));let writes=0,confirmations=0,allow=false;store={...real,updateState:async change=>{writes++;return real.updateState(change);}};slots=[];Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){confirmations++;return allow;}},document:{documentElement:{dataset:{}}}});
+ try{
+  await until(()=>visible.some(node=>node.type===FinancePanel));const route=visible.find(node=>node.type===FinancePanel)!;assert.equal(route.props.store,store);const interaction=route.props.onInteractionState as (dirty:boolean,busy:boolean)=>void;const finance=find('button',props=>text(props.children).endsWith('Финансы')),calendar=find('button',props=>text(props.children).endsWith('Календарь'));
+  interaction(true,true);click(finance);await tick();render();const activeWrites=writes;click(calendar);await tick();render();assert.equal(activeWrites,0,'clicking the active finance tab must not perform a workspace write or busy pulse');assert.equal(writes,0,'unresolved cash save must block navigation');assert.equal(confirmations,0);assert.ok(has('Сначала завершите или проверьте сохранение финансового движения.'));assert.equal((await real.readState()).state.workspace?.page,'finance');
+  interaction(true,false);click(calendar);await tick();render();assert.equal(writes,0);assert.equal(confirmations,1,'dirty, not saving, allows only explicit discard');
+  allow=true;click(calendar);await until(()=>visible.some(node=>node.type===CalendarPanel));assert.equal(writes,1);assert.equal((await real.readState()).state.workspace?.page,'calendar');assert.equal((await real.readLocalCashJournal()).revision,0);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');Reflect.deleteProperty(globalThis,'document');real.close();}
+});

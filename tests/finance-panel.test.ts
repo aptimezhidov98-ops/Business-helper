@@ -14,7 +14,7 @@ import {ORDER_CHANNEL} from '../apps/web/src/order-view.ts';
 import type {OrderAction} from '../packages/domain/src/orders.ts';
 
 // Real TSX handlers, lightweight hook host; fake-IDB, not native browser.
-async function loadPanel(){const urls=[new URL('../apps/web/src/FinancePanel.tsx',import.meta.url),new URL('../apps/web/src/PlanningSaveControl.tsx',import.meta.url)],codes=new Map(await Promise.all(urls.map(async url=>[url.href,(await transformWithOxc(await readFile(url,'utf8'),fileURLToPath(url),{jsx:{runtime:'automatic'}})).code] as const)));
+async function loadPanel(){const urls=[new URL('../apps/web/src/FinancePanel.tsx',import.meta.url),new URL('../apps/web/src/PlanningSaveControl.tsx',import.meta.url),new URL('../apps/web/src/CashJournalPanel.tsx',import.meta.url)],codes=new Map(await Promise.all(urls.map(async url=>[url.href,(await transformWithOxc(await readFile(url,'utf8'),fileURLToPath(url),{jsx:{runtime:'automatic'}})).code] as const)));
  const hooks=registerHooks({resolve(specifier,context,next){return codes.has(context.parentURL??'')&&specifier==='react'?{url:import.meta.url,shortCircuit:true}:next(specifier,context);},load(u,context,next){const code=codes.get(u);return code!==undefined?{format:'module',source:code,shortCircuit:true}:next(u,context);}});try{return (await import('../apps/web/src/FinancePanel.tsx')).FinancePanel;}finally{hooks.deregister();}}
 type Slot={value?:unknown;deps?:readonly unknown[];cleanup?:()=>void};let slots:Slot[]=[],index=0,effects:(()=>void)[]=[];
 function slot():Slot{return slots[index++]??(slots[index-1]={});}

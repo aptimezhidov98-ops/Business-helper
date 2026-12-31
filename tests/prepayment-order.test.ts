@@ -115,7 +115,7 @@ test('actual store confirmation/replay, old snapshot versions, ordinary quick-sa
 
 const openRaw=(f:IDBFactory,name:string,version?:number)=>new Promise<IDBDatabase>((ok,no)=>{const r=version===undefined?f.open(name):f.open(name,version);r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});
 const snapshot=(db:IDBDatabase)=>new Promise<unknown[]>((ok,no)=>{const names=Array.from(db.objectStoreNames),tx=db.transaction(names),gets=names.map(n=>tx.objectStore(n).getAll());tx.oncomplete=()=>ok(gets.map(g=>g.result));tx.onabort=()=>no(tx.error);});
-test('V10 prior order/stock/archive data upgrades byte-identical to V14, obsolete writer blocked, separate V10 rollback copy is unchanged',async()=>{
+test('V10 prior order/stock/archive data upgrades byte-identical to V15, obsolete writer blocked, separate V10 rollback copy is unchanged',async()=>{
  const source=await openLocalStore(new IDBFactory(),'old-fixture');
  await source.updateState(w=>createWorkspace(w,businessId,'QA','universal'));
  const item=await source.createLocalCatalogItem({...itemInput,kind:'product',unit:'piece'},'item');
@@ -134,7 +134,7 @@ test('V10 prior order/stock/archive data upgrades byte-identical to V14, obsolet
  }
  const f=new IDBFactory(),raw=await rawV10(f,'upgrade'),names=Array.from(raw.objectStoreNames),rows=await snapshot(raw);raw.close();
  const app=await openLocalStore(f,'upgrade');try{
-  const upgraded=await openRaw(f,'upgrade');try{assert.equal(upgraded.version,14);const currentNames=Array.from(upgraded.objectStoreNames),currentRows=await snapshot(upgraded);assert.deepEqual(currentNames.filter(n=>n!=='saved_documents'),names);assert.deepEqual(currentRows.filter((_,i)=>currentNames[i]!=='saved_documents'),rows);assert.deepEqual(currentRows[currentNames.indexOf('saved_documents')],[]);}finally{upgraded.close();}
+  const upgraded=await openRaw(f,'upgrade');try{assert.equal(upgraded.version,15);const currentNames=Array.from(upgraded.objectStoreNames),currentRows=await snapshot(upgraded);assert.deepEqual(currentNames.filter(n=>n!=='saved_documents'&&n!=='cash_movements'),names);assert.deepEqual(currentRows.filter((_,i)=>currentNames[i]!=='saved_documents'&&currentNames[i]!=='cash_movements'),rows);assert.deepEqual(currentRows[currentNames.indexOf('saved_documents')],[]);assert.deepEqual(currentRows[currentNames.indexOf('cash_movements')],[]);}finally{upgraded.close();}
   await assert.rejects(openRaw(f,'upgrade',10),/version/i);assert.equal(JSON.stringify(await app.exportBackup(3)),JSON.stringify(old));
   assert.equal((await app.readLocalOrder('sale'))?.archived,true);
   const rollback=await rawV10(new IDBFactory(),'rollback');try{assert.equal(rollback.version,10);assert.deepEqual(await snapshot(rollback),rows);}finally{rollback.close();}

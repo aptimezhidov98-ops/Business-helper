@@ -1,3 +1,4 @@
+import {CashJournalPanel} from './CashJournalPanel.tsx';
 import {PlanningSaveControl} from './PlanningSaveControl.tsx';
 import {logoUrl,prepareDocumentLogo} from './document-branding.ts';
 import {useLayoutEffect,useRef,useState} from 'react';
@@ -7,7 +8,7 @@ import {ORDER_CHANNEL,STATUS_LABEL} from './order-view.ts';
 import {exportFinanceCsv,type FinanceReport,type KnownAmount} from './finance-view.ts';
 import {readFinanceObservation,documentFromObservation,financeDocumentCurrent,printFinanceDocument,exportFinanceDocumentCsv,type FinanceDocument,type FinanceObservation} from './finance-document.ts';
 
-type Props={store:LocalStore|null;businessId:string;businessName:string;demo:boolean;parentBusy:boolean;isParentBusy:()=>boolean};
+type Props={store:LocalStore|null;businessId:string;businessName:string;demo:boolean;parentBusy:boolean;isParentBusy:()=>boolean;onInteractionState?:(dirty:boolean,busy:boolean)=>void};
 function metric(label:string,value:number|null){return <div><span>{label}</span><strong>{value===null?'Неизвестно':formatMoney(value)}</strong></div>;}
 function knownMetric(label:string,a:KnownAmount,count:number){return <div><span>{label}</span><strong>{a.value===null?'Неизвестно':formatMoney(a.value)}</strong>{a.unknownOrders>0&&<p className="muted">{a.unknownOrders<count?`Известный итог по ${count-a.unknownOrders} из ${count} заказов: ${formatMoney(a.known)}.`:'Нет заказов с известным значением.'} Неизвестно: {a.unknownOrders}.</p>}</div>;}
 function downloadCsv(report:FinanceReport){const url=URL.createObjectURL(new Blob([exportFinanceCsv(report)],{type:'text/csv;charset=utf-8'}));try{const anchor=document.createElement('a');anchor.href=url;anchor.download='business-helper-order-finance.csv';anchor.click();}finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}}
@@ -19,6 +20,7 @@ function downloadDocument(bytes:Uint8Array|string,mime:string,name:string){
 }
 export function FinancePanel(props:Props){
  const {store,businessId,businessName,demo,parentBusy,isParentBusy}=props;
+ const [cashOpen,setCashOpen]=useState(false),cashRef=useRef(false);
  const [snapshot,setSnapshot]=useState<Snapshot|null>(null),[preview,setPreview]=useState<Preview|null>(null),[loading,setLoading]=useState(!demo),[delivering,setDelivering]=useState(false),[error,setError]=useState(''),[notice,setNotice]=useState('');
  const context=useRef(props),sequence=useRef(0),active=useRef(false),reading=useRef(false),snapshotRef=useRef<Snapshot|null>(null),selection=useRef<Preview|null>(null);
  useLayoutEffect(()=>{context.current=props;},[props]);
@@ -27,7 +29,7 @@ export function FinancePanel(props:Props){
  function showSnapshot(observation:FinanceObservation|null){const next=observation&&store?{store,observation}:null;snapshotRef.current=next;setSnapshot(next);}
  function clearPreview(){selection.current=null;setPreview(null);}
  async function refresh(download=false){
-  if(!ready()||download&&reading.current)return;
+  if(cashRef.current||!ready()||download&&reading.current)return;
   const request=++sequence.current;reading.current=true;setLoading(true);setDelivering(false);showSnapshot(null);clearPreview();setError('');setNotice('');
   const valid=()=>current()&&request===sequence.current;
   try{
@@ -49,6 +51,8 @@ export function FinancePanel(props:Props){
   const valid=()=>current()&&request===sequence.current&&selection.current===chosen;
   return {valid,end:()=>{if(valid()){reading.current=false;setDelivering(false);}}};
  }
+ function openCash(){if(!ready()||reading.current||cashRef.current||!store)return;cashRef.current=true;sequence.current++;clearPreview();setCashOpen(true);}
+ function closeCash(){if(!cashRef.current||!current())return;cashRef.current=false;setCashOpen(false);void refresh();}
  function closePreview(chosen:Preview){
   if(reading.current||selection.current!==chosen)return;
   clearPreview();setNotice('');
@@ -84,6 +88,7 @@ export function FinancePanel(props:Props){
   }}
   finally{if(valid()){reading.current=false;setDelivering(false);}}
  }
+ useLayoutEffect(()=>{cashRef.current=false;setCashOpen(false);},[store,businessId,demo]);
  useLayoutEffect(()=>{
   active.current=true;reading.current=false;setDelivering(false);showSnapshot(null);clearPreview();setError('');setNotice('');
   if(demo||parentBusy){setLoading(!demo);return()=>{active.current=false;sequence.current++;};}
@@ -93,10 +98,11 @@ export function FinancePanel(props:Props){
   return()=>{active.current=false;sequence.current++;selection.current=null;snapshotRef.current=null;orders?.close();workspace?.close();window.removeEventListener('focus',focus);};
  },[store,businessId,businessName,demo,parentBusy]);
  if(demo)return <><div className="heading"><div><h1>Финансы</h1><p className="muted">Демонстрационный режим</p></div></div><section className="card">Реальный отчёт по сохранённым заказам доступен только в локальном бизнесе. Демо не читает и не выгружает его данные.</section></>;
+ if(cashOpen&&cashRef.current)return <CashJournalPanel store={store} businessId={businessId} parentBusy={parentBusy} isParentBusy={isParentBusy} onInteractionState={props.onInteractionState} onBack={closeCash}/>;
  const shown=!parentBusy&&!loading&&snapshot?.store===store&&snapshotRef.current===snapshot&&snapshot.observation.report.businessId===businessId&&snapshot.observation.businessName===businessName?snapshot:null;
  const report=shown?.observation.report??null,document=preview?.snapshot===shown&&selection.current===preview?preview.document:null,disabled=parentBusy||loading||delivering;
- return <><div className="heading"><div><h1>Финансы</h1><p className="muted">По сохранённым заказам · за всё время</p></div><div className="actions"><button className="btn secondary" disabled={disabled} onClick={()=>void refresh()}>Обновить</button><button className="btn" disabled={disabled||!report} onClick={()=>{if(shown&&snapshotRef.current===shown)void refresh(true);}}>Скачать CSV</button><button className="btn secondary" disabled={disabled||!shown} onClick={()=>{if(shown)openPreview(shown);}}>Предпросмотр отчёта</button></div></div>
- <section className="card"><p>Управленческий отчёт только по подтверждённым заказам и записанным оплатам. Даты денежных операций не сохраняются, поэтому разбивки по месяцам нет. Это не остаток счёта, налоговый отчёт или чистая прибыль бизнеса.</p><p className="muted">Не включает самостоятельные расходы, списания склада и физические возвраты товара. CSV содержит строки подтверждённых заказов без контактов и заметок; пустая сумма означает неизвестное значение.</p></section>{(loading||parentBusy)&&<p role="status">Читаем актуальные данные отчёта…</p>}{error&&<div className="notice error" role="alert">Данные отчёта не подтверждены. {error}</div>}{notice&&<p role="status">{notice}</p>}
+ return <><div className="heading"><div><h1>Финансы</h1><p className="muted">По сохранённым заказам · за всё время</p></div><div className="actions"><button className="btn secondary" disabled={disabled} onClick={()=>void refresh()}>Обновить</button><button className="btn" disabled={disabled||!report} onClick={()=>{if(shown&&snapshotRef.current===shown)void refresh(true);}}>Скачать CSV</button><button className="btn secondary" disabled={disabled||!shown} onClick={()=>{if(shown)openPreview(shown);}}>Предпросмотр отчёта</button><button className="btn secondary" disabled={disabled} onClick={openCash}>Движения вне заказов</button></div></div>
+ <section className="card"><p>Управленческий отчёт только по подтверждённым заказам и записанным оплатам. Даты оплат и возвратов по заказам не сохраняются, поэтому разбивки по месяцам нет. Это не остаток счёта, налоговый отчёт или чистая прибыль бизнеса.</p><p className="muted">Не включает самостоятельные расходы, списания склада и физические возвраты товара. CSV содержит строки подтверждённых заказов без контактов и заметок; пустая сумма означает неизвестное значение.</p></section>{(loading||parentBusy)&&<p role="status">Читаем актуальные данные отчёта…</p>}{error&&<div className="notice error" role="alert">Данные отчёта не подтверждены. {error}</div>}{notice&&<p role="status">{notice}</p>}
  {document&&preview&&<section className="card"><h2>{document.title}</h2>{document.branding?.accent&&<div aria-hidden="true" style={{height:4,background:document.branding.accent,marginBottom:8}}/>}{document.branding?.logo&&<img alt="Логотип документа" src={logoUrl(document.branding.logo)} style={{maxWidth:160,maxHeight:100,objectFit:'contain'}}/>}<pre className="order-document-text" tabIndex={0} aria-label="Текст финансового отчёта">{document.text}</pre><div className="actions">
   <button type="button" className="btn" disabled={disabled} onClick={()=>void deliver('pdf',preview)}>Скачать PDF</button>
   <button type="button" className="btn secondary" disabled={disabled} onClick={()=>void deliver('xlsx',preview)}>Скачать XLSX</button>
