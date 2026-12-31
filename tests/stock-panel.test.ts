@@ -11,6 +11,8 @@ import {IDBFactory} from 'fake-indexeddb';
 import {openLocalStore,type LocalStore} from '../apps/web/src/local-store.ts';
 import {createWorkspace,orderWorkflow,setOrderWorkflow,type OrderWorkflow} from '../packages/domain/src/workspace.ts';
 import {stockSummary} from '../packages/domain/src/stock.ts';
+import {purchaseFixture} from './purchase-fixture.ts';
+import {readPdfText} from './pdf-text.ts';
 import {snapshotCatalogItem} from '../packages/domain/src/catalog.ts';
 
 // Actual TSX handlers with the real fake-IDB store and a tiny React hook host;
@@ -45,7 +47,7 @@ async function until(check:()=>boolean){const deadline=Date.now()+2000;do{render
 test('actual StockPanel handler blocks stale parent busy/double submit, reconciles lost acknowledgment without duplicating intake',async()=>{
  await loadPanel();const real=await openLocalStore(new IDBFactory(),'stock-panel-qa');await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));await real.createLocalCatalogItem({businessId:'biz',id:'sku',name:'QA товар',kind:'product',unit:'piece',unitCost:null,priceRule:{kind:'manual',unitPrice:null}},'create');
  let calls=0,release:()=>void=()=>{},mode:'wait'|'lost'='wait';const gate=new Promise<void>(ok=>{release=ok;});
- component=()=>Panel({store,businessId:'biz',demo:false,parentBusy:false,isParentBusy:()=>parentBusy,onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ component=()=>Panel({store,businessId:'biz',businessName:'QA',demo:false,parentBusy:false,isParentBusy:()=>parentBusy,onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
  store={...real,applyLocalStock:async command=>{calls++;if(mode==='wait'){await gate;return real.applyLocalStock(command);}await real.applyLocalStock(command);throw Error('QA lost acknowledgment');}};
  Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}}});slots=[];
  try{
@@ -63,7 +65,7 @@ test('stale opening button after peer enabled stock does not throw or change the
  await loadPanel();const real=await openLocalStore(new IDBFactory(),'stock-panel-stale-opening');await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));await real.createLocalCatalogItem({businessId:'biz',id:'sku',name:'QA товар',kind:'product',unit:'piece',unitCost:null,priceRule:{kind:'manual',unitPrice:null}},'create');
  let focus:()=>void=()=>{},readDone:()=>void=()=>{},calls=0;
  store={...real,readLocalStockDirectory:async()=>{const value=await real.readLocalStockDirectory();readDone();return value;},applyLocalStock:async command=>{calls++;return real.applyLocalStock(command);}};
- component=()=>Panel({store,businessId:'biz',demo:false,parentBusy:false,isParentBusy:()=>parentBusy,onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ component=()=>Panel({store,businessId:'biz',businessName:'QA',demo:false,parentBusy:false,isParentBusy:()=>parentBusy,onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
  Object.assign(globalThis,{window:{addEventListener(type:string,handler:()=>void){if(type==='focus')focus=handler;},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
  try{
   await until(()=>has('Учёт не включён'));const stale=button('Включить учёт');
@@ -718,4 +720,47 @@ test('recent catalog selection retires stale callbacks immediately on workspace 
   change(select(),'sku-b');render();assert.ok(has('Итого: 22,00 ₽'));assert.deepEqual(await real.exportBackup(3),restored);
   click(button('Назад'));render();assert.deepEqual(await real.exportBackup(3),restored);
  }finally{release();workspaceChannel.close();for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();replacement.close();}
+});
+
+test('actual StockPanel purchase preview and PDF/XLSX/print recheck current stock, price and business, without procurement or stock writes',async()=>{
+ await loadPanel();const f=await purchaseFixture();let name='QA Закупка',businessId='biz',demo=false,downloads:Blob[]=[],lastBlob:Blob|null=null,printed='',printedCount=0,holdFont=false,fontReads=0,fontGate=Promise.resolve(),releaseFont=()=>{},fontDone=()=>{};
+ const originalCreate=URL.createObjectURL,originalRevoke=URL.revokeObjectURL,originalFetch=globalThis.fetch;
+ const fakeDocument={body:{append(){}},createElement(tag:string){
+  if(tag==='a')return {href:'',download:'',click(){assert.ok(lastBlob);downloads.push(lastBlob);},remove(){}};
+  assert.equal(tag,'iframe');const target={title:'',head:{append(){}},body:{replaceChildren(pre:{textContent:string}){printed=pre.textContent;}},createElement(){return {textContent:''};}};
+  return {title:'',style:{cssText:''},setAttribute(){},contentDocument:target,contentWindow:{addEventListener(){},focus(){},print(){printedCount++;}},remove(){}};
+ }};
+ URL.createObjectURL=value=>{lastBlob=value as Blob;return 'blob:purchase';};URL.revokeObjectURL=()=>{};
+ globalThis.fetch=async input=>{assert.match(String(input),/NotoSans-Regular\.ttf$/);fontReads++;if(holdFont)await fontGate;const response=new Response(await readFile(new URL('../apps/web/src/assets/NotoSans-Regular.ttf',import.meta.url))),buffer=response.arrayBuffer.bind(response);response.arrayBuffer=async()=>{const bytes=await buffer();fontDone();return bytes;};return response;};
+ Object.assign(globalThis,{window:{document:fakeDocument,atob:globalThis.atob,btoa:globalThis.btoa,setTimeout:()=>0,addEventListener(){},removeEventListener(){},confirm(){return true;}},document:fakeDocument});
+ slots=[];parentBusy=false;store=f.s;component=()=>Panel({store,businessId,businessName:name,demo,parentBusy,isParentBusy:()=>parentBusy,onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ const preview=()=>visible.find(n=>n.type==='pre'&&n.props['aria-label']==='Текст списка к закупке');
+ try{
+  await until(()=>has('Крепёж')&&has('Не хватает'));
+  click(button('Список к закупке'));render();assert.ok(preview());assert.match(text(preview()!.props.children),/К закупке: 3 шт\./);
+  const before=await f.s.exportBackup(4),old=button('Скачать PDF');click(old);click(old);
+  await until(()=>downloads.length===1&&has('PDF сформирован'));const pdf=readPdfText(new Uint8Array(await downloads[0].arrayBuffer())).text;assert.match(pdf,/К закупке: 3 шт\./);assert.deepEqual(await f.s.exportBackup(4),before);
+  click(button('Печать'));await until(()=>printedCount===1&&has('Печать запрошена'));assert.equal(printed,text(preview()!.props.children));
+  click(button('Скачать XLSX'));await until(()=>downloads.length===2&&has('XLSX сформирован'));
+  const {openDirectoryXlsx}=await import('../apps/web/src/directory-xlsx.ts');assert.deepEqual((await openDirectoryXlsx(new Uint8Array(await downloads[1].arrayBuffer()))).visibleSheets,['Итоги','Позиции']);assert.deepEqual(await f.s.exportBackup(4),before);
+  await f.intake();click(button('Скачать PDF'));await until(()=>!preview()&&has('Откройте актуальный список'));assert.equal(downloads.length,2);
+  click(button('Список к закупке'));render();assert.match(text(preview()!.props.children),/К закупке: 1 шт\./);click(old);await tick();assert.equal(downloads.length,2);
+  const {revision,unitPrice,...input}=f.shared;await f.peer.updateLocalCatalogItem({...input,unitCost:15000},revision,'price-change');click(button('Скачать XLSX'));await until(()=>!preview()&&has('Откройте актуальный список'));assert.equal(downloads.length,2);
+  click(button('Список к закупке'));render();assert.match(text(preview()!.props.children),/Известный подытог: 150,00 ₽/);
+  holdFont=true;fontGate=new Promise<void>(ok=>{releaseFont=ok;});const busyRead=fontReads,finished=new Promise<void>(ok=>{fontDone=ok;});click(button('Скачать PDF'));await until(()=>fontReads>busyRead);
+  // A synchronous parent busy guard can change before props render.
+  parentBusy=true;releaseFont();holdFont=false;await finished;await tick();parentBusy=false;render();assert.equal(button('Скачать PDF').props.disabled,false);assert.equal(downloads.length,2);
+  holdFont=true;fontGate=new Promise<void>(ok=>{releaseFont=ok;});const readCount=fontReads;click(button('Скачать PDF'));await until(()=>fontReads>readCount);
+  const otherStore=await openLocalStore(new IDBFactory(),'purchase-other-store');await otherStore.updateState(w=>createWorkspace(w,'biz','QA Закупка','universal'));
+  try{
+   store=otherStore;render();await until(()=>has('Нет товаров для склада')&&button('Список к закупке').props.disabled===false);
+   click(button('Список к закупке'));render();assert.match(text(preview()!.props.children),/Нет подтверждённой остаточной потребности/);assert.doesNotMatch(text(preview()!.props.children),/Крепёж/);
+   store=f.s;render();releaseFont();holdFont=false;await until(()=>has('Крепёж')&&!preview());assert.equal(downloads.length,2);
+  }finally{otherStore.close();}
+  click(button('Список к закупке'));render();await f.peer.updateState(w=>({...w,workspace:{...w.workspace!,name:'Новое имя'}}));click(button('Печать'));
+  await until(()=>!preview()&&has('Остатки не подтверждены'));assert.equal(printedCount,1);
+  name='Новое имя';await until(()=>has('Крепёж')&&has('Список к закупке'));click(button('Список к закупке'));render();assert.match(text(preview()!.props.children),/Бизнес: Новое имя/);
+  const backup=await f.peer.exportBackup(4);await f.peer.restoreBackup(backup,await f.peer.previewBackup(backup));click(button('Скачать PDF'));await until(()=>!preview()&&has('Остатки не подтверждены'));assert.equal(downloads.length,2);
+  demo=true;render();assert.ok(has('Демонстрационный режим'));assert.ok(!has('Скачать PDF'));
+ }finally{for(const item of slots)item.cleanup?.();URL.createObjectURL=originalCreate;URL.revokeObjectURL=originalRevoke;globalThis.fetch=originalFetch;Reflect.deleteProperty(globalThis,'window');Reflect.deleteProperty(globalThis,'document');f.s.close();f.peer.close();}
 });

@@ -11,7 +11,8 @@ import {verifyXlsxZip,checkGeneratedXlsxZip,XLSX_MAX_BYTES} from './xlsx-zip.ts'
 import {inspectOoxml,XLSX_MAX_ROWS,type OoxmlSheet,type RawXlsxCell} from './xlsx-ooxml.ts';
 import {FINANCE_ROW_HEADERS,financeRowAmounts} from './finance-view.ts';
 import {financeDocumentMetrics,FINANCE_DOCUMENT_SCOPE,FINANCE_DOCUMENT_LIMITS,type FinanceDocument} from './finance-document.ts';
-import {STATUS_LABEL} from './order-view.ts';
+import {STATUS_LABEL,UNITS} from './order-view.ts';
+import {PURCHASE_SCOPE,PURCHASE_LIMITS,type PurchaseDocument,type PurchaseAmount} from './purchase-document.ts';
 
 export type XlsxCellKind='blank'|'text'|'number'|'zero-padded'|'boolean'|'issue';
 export type XlsxIssueReason='formula'|'error'|'number_format'|'ambiguous_number'|'unsupported_cell';
@@ -208,5 +209,23 @@ export function exportFinanceXlsx(document:FinanceDocument):Uint8Array{
  const book=XLSX.utils.book_new(),totals=XLSX.utils.aoa_to_sheet(summary),orders=XLSX.utils.aoa_to_sheet(rows);
  totals['!cols']=[44,36,26,22].map(wch=>({wch}));orders['!cols']=[20,36,22,...Array(9).fill(22)].map(wch=>({wch}));
  XLSX.utils.book_append_sheet(book,totals,'Итоги');XLSX.utils.book_append_sheet(book,orders,'Заказы');
+ const bytes=new Uint8Array(XLSX.write(book,{type:'array',bookType:'xlsx',compression:true,bookSST:false}));checkGeneratedXlsxZip(bytes);return bytes;
+}
+
+/** Project the same attested procurement report as the preview, not a supplier
+ * order. A zero shortage is a real zero amount even if current cost is unknown. */
+export function exportPurchaseXlsx(document:PurchaseDocument):Uint8Array{
+ if(document.rows.length>=XLSX_MAX_ROWS)throw tooLarge();
+ const money=(n:number|null)=>n===null?stringCell('Неизвестно'):amountCell(n);
+ const total=(label:string,a:PurchaseAmount):ExportCell[]=>[stringCell(label),money(a.value),a.unknownRows>0&&a.unknownRows===document.rows.length?stringCell('Нет известных значений'):amountCell(a.known),decimalCell(String(a.unknownRows),'0')];
+ const summary:ExportCell[][]=[[stringCell(document.title)],[stringCell('Бизнес'),stringCell(document.businessName)],[stringCell(PURCHASE_SCOPE)],[stringCell(PURCHASE_LIMITS)],
+  [stringCell('Товаров со складским учётом'),decimalCell(String(document.trackedCount),'0')],[stringCell('Товаров без складского учёта'),decimalCell(String(document.untrackedCount),'0')],[stringCell('Потребность вне складского учёта неизвестна.')],
+  [stringCell('Позиций с остаточной потребностью'),decimalCell(String(document.rows.length),'0')],[stringCell('Позиций с нехваткой'),decimalCell(String(document.rows.filter(r=>r.shortMilli>0).length),'0')],[],
+  ['Показатель','Оценка, ₽','Известный подытог, ₽','Неизвестных позиций'].map(stringCell),total('Оценка всей оставшейся потребности',document.needTotal),total('Оценка к закупке',document.purchaseTotal)];
+ const rows:ExportCell[][]=[['ID товара','Товар','Активность','Единица','Остаточная потребность','В резерве','К закупке','Себестоимость за единицу, ₽','Оценка потребности, ₽','Оценка к закупке, ₽'].map(stringCell)];
+ for(const r of document.rows)rows.push([stringCell(r.catalogId),stringCell(r.name),stringCell(r.active?'Активная':'Неактивная'),stringCell(UNITS[r.unit]),quantityCell(r.outstandingMilli),quantityCell(r.reservedMilli),quantityCell(r.shortMilli),money(r.unitCost),money(r.needCost),money(r.purchaseCost)]);
+ const book=XLSX.utils.book_new(),totals=XLSX.utils.aoa_to_sheet(summary),positions=XLSX.utils.aoa_to_sheet(rows);
+ totals['!cols']=[44,36,26,22].map(wch=>({wch}));positions['!cols']=[20,36,16,12,22,18,18,24,24,24].map(wch=>({wch}));
+ XLSX.utils.book_append_sheet(book,totals,'Итоги');XLSX.utils.book_append_sheet(book,positions,'Позиции');
  const bytes=new Uint8Array(XLSX.write(book,{type:'array',bookType:'xlsx',compression:true,bookSST:false}));checkGeneratedXlsxZip(bytes);return bytes;
 }

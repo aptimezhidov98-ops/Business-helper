@@ -532,7 +532,7 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
   }),
   readLocalStockDirectory:()=>run<StockDirectorySnapshot>(false,(_tx,current,finish)=>{
    const workspace=current.value.state.workspace;if(!workspace)throw new Error('Сначала создайте бизнес.');
-   finish({businessId:workspace.id,rows:stockDirectoryRows(workspace.id,[...catalogMap(current.value.directoryRecords).values()],withStock(current.value).stockLedgers)});
+   finish({businessId:workspace.id,businessName:workspace.name,workspaceRevision:current.value.revision,rows:stockDirectoryRows(workspace.id,[...catalogMap(current.value.directoryRecords).values()],withStock(current.value).stockLedgers)});
   }),
   readLocalOrderStock:(orderId:string)=>run<OrderStockView|null>(false,(_tx,current,finish)=>{
    const record=stockOrderRecord(current.value,orderId);finish(record?stockView(current.value,record):null);
