@@ -1,6 +1,6 @@
 import {minimumQuantity,type StockMinimum,type StockMinimumCommand} from '../../../packages/domain/src/stock-minimum.ts';
 import type {DocumentTemplate} from '../../../packages/domain/src/document-template.ts';
-import {applyStockCommandV2,createStockLedger,stockActionFingerprint,stockSummaryV2,type StockAction,type StockCommand,type StockEventV2,type StockLedgerV2,type StockSummaryV2,type StockUnit} from '../../../packages/domain/src/stock.ts';
+import {applyStockCommandV2,createStockLedger,stockActionFingerprint,stockSummaryV2,type StockAction,type StockCommand,type StockEventV2,type StockLedgerV2,type StockSummaryV2,type StockUnit,type StockWriteoffReason} from '../../../packages/domain/src/stock.ts';
 import type {MaterialProposal} from './material-order.ts';
 import type {DraftComponentDemand} from './component-demand.ts';
 import type {CostingSnapshot} from '../../../packages/domain/src/costing.ts';
@@ -50,7 +50,7 @@ export function draftStockPreview(order:Order,catalog:ReadonlyMap<string,Catalog
  });
 }
 export type ManualStockMode='opening'|'intake'|'writeoff'|'adjust';
-export const stockMovementNames:Record<ManualStockMode,string>={opening:'Включить учёт',intake:'Приход товара',writeoff:'Списание',adjust:'Пересчёт остатка'};
+export const stockMovementNames:Record<ManualStockMode,string>={opening:'Включить учёт',intake:'Приход товара',writeoff:'Списание',adjust:'Инвентаризация / пересчёт остатка'};
 export type StockMovementIntent={readonly row:StockDirectoryRow;readonly mode:ManualStockMode;readonly opId:string};
 export function captureStockMovement(row:StockDirectoryRow,mode:ManualStockMode,opId:string):StockMovementIntent{
  if((row.ledger===null)!==(mode==='opening'))throw new Error('Состояние учёта изменилось. Откройте актуальную карточку.');
@@ -64,11 +64,12 @@ function quantity(value:string,allowZero:boolean):number{
  if(allowZero&&/^0+(?:[.,]0{1,3})?$/.test(value.trim()))return 0;
  return parseQuantity(value);
 }
-export function prepareStockMovement(intent:StockMovementIntent,value:string):{command:StockCommand;before:StockSummaryV2|null;after:StockSummaryV2}{
+export function prepareStockMovement(intent:StockMovementIntent,value:string,reason?:StockWriteoffReason):{command:StockCommand;before:StockSummaryV2|null;after:StockSummaryV2;physicalDeltaMilli:number|null}{
  const {row,mode,opId}=intent,ledger=row.ledger??createStockLedger(row.item),qty=quantity(value,mode==='opening'||mode==='adjust');
- const action:StockAction=mode==='adjust'?{type:mode,physicalMilli:qty}:{type:mode,quantityMilli:qty};
+ if(reason!==undefined&&(mode!=='writeoff'||reason!=='spoilage'&&reason!=='other'))throw Error('Причина указывается только для списания.');
+ const action:StockAction=mode==='adjust'?{type:mode,physicalMilli:qty}:mode==='writeoff'?{type:mode,quantityMilli:qty,...(reason===undefined?{}:{reason})}:{type:mode,quantityMilli:qty};
  const command={...ledger.scope,opId,expectedRevision:ledger.events.length,action};
- return {command,before:row.summary,after:stockSummaryV2(applyStockCommandV2(ledger,command))};
+ const after=stockSummaryV2(applyStockCommandV2(ledger,command));return {command,before:row.summary,after,physicalDeltaMilli:row.summary?after.physicalMilli-row.summary.physicalMilli:null};
 }
 export function stockReceiptStatus(ledger:StockLedgerV2|null,command:StockCommand):'committed'|'absent'|'conflict'{
  if(!ledger)return 'absent';
@@ -100,9 +101,9 @@ export function preparePhysicalReturn(intent:PhysicalReturnIntent,snapshot:Order
 }
 export function stockMovementLabel(event:StockEventV2,unit:Unit):string{
  const action=event.action;if(action.type==='material_settle')return 'Фактический расход: '+stockQty(action.actualMilli,unit)+' · Закрыто нормы: '+stockQty(action.plannedMilli,unit);
- const labels={reserve_v2:'Резерв товаров и материалов',release_v2:'Освобождение резерва',opening:'Начальный остаток',intake:'Приход',purchase_intake:'Приёмка закупки',writeoff:'Списание',adjust:'Пересчёт остатка',reserve:'Резерв заказа',fulfill:'Выдача по заказу',cancel:'Отмена резерва',cancel_all:'Отмена резерва заказа',return:'Физический возврат'};
+ const labels={reserve_v2:'Резерв товаров и материалов',release_v2:'Освобождение резерва',opening:'Начальный остаток',intake:'Приход',purchase_intake:'Приёмка закупки',writeoff:'Списание',adjust:'Инвентаризация / пересчёт остатка',reserve:'Резерв заказа',fulfill:'Выдача по заказу',cancel:'Отмена резерва',cancel_all:'Отмена резерва заказа',return:'Физический возврат'};
  const quantity=action.type==='adjust'?action.physicalMilli:'lines'in action?sumIntegers(action.lines.map(line=>line.quantityMilli)):action.quantityMilli;
- return `${labels[action.type]}: ${stockQty(quantity,unit)}`;
+ const reason=action.type==='writeoff'&&action.reason?` (${action.reason==='spoilage'?'порча':'прочее'})`:'';return `${labels[action.type]}${reason}: ${stockQty(quantity,unit)}`;
 }
 
 export function belowStockMinimum(row:StockDirectoryRow):boolean{return row.summary!==null&&row.minimumMilli!==undefined&&row.summary.availableMilli<row.minimumMilli;}

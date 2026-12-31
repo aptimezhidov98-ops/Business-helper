@@ -8,8 +8,10 @@ export type StockUnit=Exclude<Unit,'hour'|'service'>;
 export type StockScope={readonly businessId:string;readonly catalogId:string;readonly unit:StockUnit};
 export type StockSource=Pick<CatalogLineSnapshot,'businessId'|'catalogId'|'catalogVersion'|'unit'>;
 export type StockReservationInput={readonly lineId:string;readonly quantityMilli:number;readonly source:StockSource};
+export type StockWriteoffReason='spoilage'|'other';
 export type StockAction=
- | {readonly type:'opening'|'intake'|'writeoff';readonly quantityMilli:number}
+ | {readonly type:'opening'|'intake';readonly quantityMilli:number}
+ | {readonly type:'writeoff';readonly quantityMilli:number;readonly reason?:StockWriteoffReason}
  | {readonly type:'adjust';readonly physicalMilli:number}
  | {readonly type:'reserve';readonly orderId:string;readonly lines:readonly StockReservationInput[]}
  | {readonly type:'cancel_all';readonly orderId:string;readonly lines:readonly {readonly lineId:string;readonly quantityMilli:number}[]}
@@ -83,9 +85,13 @@ function normalize(scope:StockScope,value:unknown,allowV2=false):StockActionV2{
  if(typeof value!=='object'||value===null||!('type'in value))throw new Error('Неизвестная операция склада.');
  const row=value as Record<string,unknown>,type=row.type;
  switch(type){
-  case 'opening':case 'intake':case 'writeoff':
+  case 'opening':case 'intake':
    if(!exact(row,['type','quantityMilli']))throw new Error('Некорректная операция склада.');
    return {type,quantityMilli:quantity(row.quantityMilli,scope,type==='opening')};
+  case 'writeoff':{
+   const tagged=Object.hasOwn(row,'reason');if(!exact(row,tagged?['type','quantityMilli','reason']:['type','quantityMilli'])||tagged&&row.reason!=='spoilage'&&row.reason!=='other')throw new Error('Некорректная причина списания.');
+   const quantityMilli=quantity(row.quantityMilli,scope);return {type,quantityMilli,...(tagged?{reason:row.reason as StockWriteoffReason}:{})};
+  }
   case 'purchase_intake':
    if(!allowV2||!exact(row,['type','purchaseId','quantityMilli']))throw new Error('Некорректная приёмка закупки.');
    return {type,purchaseId:id(row.purchaseId),quantityMilli:quantity(row.quantityMilli,scope)};
