@@ -18,10 +18,10 @@ import {snapshotCatalogItem} from '../packages/domain/src/catalog.ts';
 // Actual TSX handlers with the real fake-IDB store and a tiny React hook host;
 // this is not a native browser/layout claim.
 const panelURL=new URL('../apps/web/src/StockPanel.tsx',import.meta.url);
-const {code}=await transformWithOxc(await readFile(panelURL,'utf8'),fileURLToPath(panelURL),{jsx:{runtime:'automatic'}});
+const urls=[panelURL,new URL('../apps/web/src/PlanningSaveControl.tsx',import.meta.url)],codes=new Map(await Promise.all(urls.map(async url=>[url.href,(await transformWithOxc(await readFile(url,'utf8'),fileURLToPath(url),{jsx:{runtime:'automatic'}})).code] as const)));
 let Panel:typeof import('../apps/web/src/StockPanel.tsx').StockPanel;
 async function loadPanel(){
- const modules=registerHooks({resolve(specifier,context,next){if(context.parentURL===panelURL.href&&specifier==='react')return {url:import.meta.url,shortCircuit:true};return next(specifier,context);},load(url,context,next){return url===panelURL.href?{format:'module',source:code,shortCircuit:true}:next(url,context);}});
+ const modules=registerHooks({resolve(specifier,context,next){if(codes.has(context.parentURL??'')&&specifier==='react')return {url:import.meta.url,shortCircuit:true};return next(specifier,context);},load(url,context,next){const code=codes.get(url);return code!==undefined?{format:'module',source:code,shortCircuit:true}:next(url,context);}});
  try{({StockPanel:Panel}=await import('../apps/web/src/StockPanel.tsx'));}finally{modules.deregister();}
 }
 type Slot={value?:unknown;deps?:readonly unknown[];cleanup?:()=>void};
@@ -788,6 +788,7 @@ test('actual StockPanel branded purchase preview and CSV/print pin current brand
  Object.assign(globalThis,{window:host.window,document:{body:{append(){}},createElement(tag:string){assert.equal(tag,'a');return {href:'',download:'',click(){downloads++;},remove(){}};}}});slots=[];parentBusy=false;store=f.s;component=()=>Panel({store,businessId:'biz',businessName:'QA Закупка',demo:false,parentBusy,isParentBusy:()=>parentBusy,onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
  const preview=()=>visible.find(n=>n.type==='pre'&&n.props['aria-label']==='Текст списка к закупке');try{
   await until(()=>has('Крепёж')&&has('Не хватает'));click(button('Список к закупке'));render();assert.match(text(preview()!.props.children),/Версия оформления: 1/);assert.ok(visible.some(n=>n.type==='img'&&(n.props.src as string).startsWith('data:image/png')));
+  const save=visible.find(n=>typeof n.type==='function'&&n.type.name==='PlanningSaveControl');assert.ok(save);const args=save.props.input as import('../apps/web/src/saved-report-document.ts').PlanningDocument;assert.equal(args.kind,'purchase');if(args.kind==='purchase')assert.equal(args.document.text,text(preview()!.props.children));const lease=(save.props.begin as ()=>{valid():boolean;end():void}|null)();assert.ok(lease);assert.ok(lease.valid());render();assert.ok(button('Печать').props.disabled);lease.end();render();
   host.holdLogo();click(button('Печать'));await until(()=>host.logoDecodes()===1);await f.peer.saveLocalDocumentTemplate(v1,{...draft,requisites:'ИНН новый'});const changed=await f.s.exportBackup(4);host.releaseLogo();await until(()=>!preview()&&has('Откройте актуальный список'));assert.equal(host.frames.length,0);
   click(button('Список к закупке'));render();assert.match(text(preview()!.props.children),/Версия оформления: 2/);click(button('Печать'));await until(()=>host.frames[0]?.printCalls===1&&has('Печать запрошена'));assert.ok(host.frames[0].target.body.children.some(e=>e.tag==='img'&&e.complete));assert.match(host.text(host.frames[0].target.body),/К закупке: 3 шт\./);
   click(button('Скачать CSV'));await until(()=>downloads===1&&has('CSV сформирован'));const csv=await (blob as unknown as Blob).text();assert.match(csv,/"Версия оформления";2/);assert.match(csv,/"'=QA Закупка"/);assert.match(csv,/"'shared";"Крепёж";"Активная";"шт\.";8;5;3;100,00;800,00;300,00/);assert.deepEqual(await f.s.exportBackup(4),changed);

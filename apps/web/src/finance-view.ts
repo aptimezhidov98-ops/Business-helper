@@ -11,13 +11,19 @@ function amount(known:number,unknownOrders:number):KnownAmount{return {value:unk
 function subtotal(values:readonly (number|null)[]):KnownAmount{return amount(sumIntegers(values.filter((v):v is number=>v!==null)),values.filter(v=>v===null).length);}
 export function financeReport(businessId:string,orders:readonly Order[]):FinanceReport{
  if(!businessId||orders.some(order=>order.businessId!==businessId))throw new Error('Отчёт относится к другому бизнесу.');
- const cash=businessSummary(orders); // validates duplicate IDs and checked cash/debt sums; drafts excluded
+ // The same scope/duplicate validation applies before any live projection.
+ businessSummary(orders);
  const rows=orders.filter(order=>order.confirmed).map(order=>({id:order.id,title:order.title,status:order.status,summary:orderSummary(order)})).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
+ return financeReportRows(businessId,rows,orders.length-rows.length);
+}
+/** The frozen rows contain exactly the visible amounts. Reuse this same
+ * aggregation for historical reports without pretending to replay history. */
+export function financeReportRows(businessId:string,rows:readonly FinanceRow[],draftCount:number):FinanceReport{
+ const received=sumIntegers(rows.map(({summary:s})=>s.received)),refunded=sumIntegers(rows.map(({summary:s})=>s.refunded));
  const comparable=rows.filter(({summary:s})=>s.recognizedRevenue!==null&&s.recognizedCost!==null);
- // Compare only orders with both amounts known. Sum nonnegative amounts before subtracting, not signed profits.
  const margin=sumIntegers(comparable.map(({summary:s})=>s.recognizedRevenue!))-sumIntegers(comparable.map(({summary:s})=>s.recognizedCost!));
- return {businessId,draftCount:orders.length-rows.length,rows,received:cash.received,refunded:cash.refunded,netReceived:cash.received-cash.refunded,
-  remainingDue:amount(cash.knownRemainingDue,cash.unknownPriceOrders),refundDue:amount(cash.knownRefundDue,cash.unknownPriceOrders),
+ return {businessId,draftCount,rows,received,refunded,netReceived:received-refunded,
+  remainingDue:subtotal(rows.map(({summary:s})=>s.remainingDue)),refundDue:subtotal(rows.map(({summary:s})=>s.refundDue)),
   revenue:subtotal(rows.map(({summary:s})=>s.recognizedRevenue)),cost:subtotal(rows.map(({summary:s})=>s.recognizedCost)),margin:amount(margin,rows.length-comparable.length)};
 }
 export async function readFinanceReport(store:Pick<LocalStore,'listLocalOrders'|'readState'>,businessId:string):Promise<FinanceReport>{

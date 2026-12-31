@@ -1,3 +1,9 @@
+import {createPlanningRecord,planningIdentity,planningOriginal,openPlanningRecord,type PlanningDocument,type SavedPlanningRecord} from './saved-report-document.ts';
+import {financeReport} from './finance-view.ts';
+import {buildFinanceDocument} from './finance-document.ts';
+import {buildPurchaseDocument} from './purchase-document.ts';
+import {SAVED_DOCUMENT_STORE,isSavedPlanningRecord,equalSavedValue,savedDocumentArchive,assertSavedDocumentHistory,createSavedOrderRecord,assertCurrentDocument,openSavedDocument,savedDocumentMatches,nextSavedDocumentVersion,normalizeSavedNote,savedDocumentId,savedDocumentSummary,sortedSavedDocuments,type SavedDocument,type SavedOrderRecord,type SavedDocumentSummary,type SavedDocumentView} from './saved-document.ts';
+import {buildOrderDocument,type OrderDocument} from './order-document.ts';
 import {assertVerifiedDocumentLogos} from './document-logo-verification.ts';
 import {appendDocumentTemplate,assertDocumentTemplateHistory,documentTemplate,type DocumentTemplate,type DocumentTemplateDraft,type DocumentLogo} from '../../../packages/domain/src/document-template.ts';
 import {quotePrepayment} from '../../../packages/domain/src/prepayment.ts';
@@ -22,12 +28,12 @@ import type {StateRecord,SetupDraft,JournalEntry} from './local-store.ts';
 export type SettingsBackup={readonly formatVersion:1;readonly state:WorkspaceState};
 export type FullBackupV2={readonly formatVersion:2;readonly state:WorkspaceState;readonly revision:number;readonly draft:SetupDraft|null;
  readonly journal:JournalEntry[];readonly orders:unknown[];readonly orderOperations:unknown[];
- readonly directoryRecords:unknown[];readonly directoryOperations:unknown[]};
+ readonly directoryRecords:unknown[];readonly directoryOperations:unknown[];readonly savedDocuments?:readonly SavedDocument[]};
 export type FullBackupV3=Omit<FullBackupV2,'formatVersion'>&{readonly formatVersion:3;readonly stockLedgers:readonly StockLedger[]};
 export type FullBackupV4=Omit<FullBackupV3,'formatVersion'|'stockLedgers'>&{readonly formatVersion:4;readonly stockLedgers:readonly StockLedgerV2[];readonly costingVersions:readonly CalculationVersion[]};
 export type FullBackup=FullBackupV2|FullBackupV3|FullBackupV4;
 export type LocalBackup=SettingsBackup|FullBackup;
-export type BackupCounts={readonly orders:number;readonly clients:number;readonly catalog:number;readonly orderOperations:number;readonly directoryOperations:number;readonly stockLedgers:number;readonly stockEvents:number;readonly costingCalculations:number;readonly costingVersions:number};
+export type BackupCounts={readonly orders:number;readonly clients:number;readonly catalog:number;readonly orderOperations:number;readonly directoryOperations:number;readonly stockLedgers:number;readonly stockEvents:number;readonly costingCalculations:number;readonly costingVersions:number;readonly savedDocuments:number};
 export type BackupPreview={readonly value:LocalBackup;readonly revision:number;readonly counts:BackupCounts|null;readonly currentCounts:BackupCounts|null;
  readonly currentToken:string|null;readonly sourceToken:string};
 export const FULL_BACKUP_MAX_BYTES=16*1024*1024;
@@ -55,8 +61,8 @@ export type DirectoryReplacementBackupAccess={
  verify(tx:IDBTransaction,read:TransactionRead,expectedGeneration:number,pin:DirectoryReplacementPin,projection:DirectoryReplacementProjection,done:(matched:boolean)=>void):void;
 };
 
-const STORES=[WORKSPACE,ORDER_STORE,OPERATION_STORE,...DIRECTORY_STORES,STOCK_STORE,COSTING_STORE];
-const DATA_STORES=[ORDER_STORE,OPERATION_STORE,...DIRECTORY_STORES,STOCK_STORE,COSTING_STORE];
+const STORES=[WORKSPACE,ORDER_STORE,OPERATION_STORE,...DIRECTORY_STORES,STOCK_STORE,COSTING_STORE,SAVED_DOCUMENT_STORE];
+const DATA_STORES=[ORDER_STORE,OPERATION_STORE,...DIRECTORY_STORES,STOCK_STORE,COSTING_STORE,SAVED_DOCUMENT_STORE];
 const fields=['formatVersion','state','revision','draft','journal','orders','orderOperations','directoryRecords','directoryOperations'];
 const fail=()=>new Error('Полная копия повреждена или не согласована. Данные не изменены.');
 const tooLarge=()=>new Error('Копия превышает локальный предел размера. Данные не изменены.');
@@ -107,7 +113,7 @@ function catalogMap(records:readonly unknown[]):Map<string,CatalogItem>{
 }
 export function validateBackup(input:unknown):LocalBackup{
  if(exact(input,['formatVersion','state'])&&input.formatVersion===1)return {formatVersion:1,state:validateSnapshot(input.state)};
- if(!obj(input)||(input.formatVersion!==2&&input.formatVersion!==3&&input.formatVersion!==4)||!exact(input,input.formatVersion===4?[...fields,'stockLedgers','costingVersions']:input.formatVersion===3?[...fields,'stockLedgers']:fields))throw new Error('Не поддерживается версия резервной копии.');
+ if(!obj(input)||(input.formatVersion!==2&&input.formatVersion!==3&&input.formatVersion!==4)||!exact(input,[...(input.formatVersion===4?[...fields,'stockLedgers','costingVersions']:input.formatVersion===3?[...fields,'stockLedgers']:fields),...(Object.hasOwn(input,'savedDocuments')?['savedDocuments']:[])]))throw new Error('Не поддерживается версия резервной копии.');
  assertSize(input);
  const state=validateSnapshot(input.state),businessId=state.workspace?.id??null;
  if(!equal(input.state,state)||!revision(input.revision)||(input.revision===0&&!equal(state,initialState())))throw fail();
@@ -117,7 +123,6 @@ export function validateBackup(input:unknown):LocalBackup{
  const applications:{item:CatalogItem;ref:CostingRef}[]=[];
  const history=validateDirectoryArchive(businessId,directoryRecords,directoryOperations,input.formatVersion===4?(item,ref)=>applications.push({item,ref}):undefined);
  const catalogHistory=(id:string,revision:number)=>{const item=history.get(JSON.stringify(['catalog',id,revision]));return item&&'priceRule'in item?item:undefined;};
- const base={state,revision:input.revision,draft,journal,orders,orderOperations,directoryRecords,directoryOperations};
  const versions=input.formatVersion===4?validateCostingArchive(businessId,rows(input.costingVersions),catalogHistory):[];
  if(input.formatVersion===4){
   if(!versions.length)throw fail();
@@ -133,9 +138,10 @@ export function validateBackup(input:unknown):LocalBackup{
    }
   }
  }
+ const saved=savedDocumentArchive(input.savedDocuments,state.workspace,MAX_ROWS,versions.filter(isEstimateVersion),input.revision as number);
  const rawStock=input.formatVersion===2?[]:rows(input.stockLedgers);
  let stockById:Map<string,StockLedgerV2>|undefined,resolveSources:((order:Order)=>ReturnType<typeof orderSources>)|undefined;
- const evidence=validateOrderArchive(businessId,orders,orderOperations,order=>checkSources(order,history),(id,revision)=>catalogHistory(id,revision)??null,input.formatVersion===4?(order,plan,scope)=>{
+ const evidence=validateOrderArchive(businessId,orders,orderOperations,order=>{checkSources(order,history);saved.observe(order);},(id,revision)=>catalogHistory(id,revision)??null,input.formatVersion===4?(order,plan,scope)=>{
   resolveSources??=sourceResolver(directoryOperations,versions);
   stockById??=new Map((rawStock as StockLedgerV2[]).flatMap(ledger=>ledger?.scope&&Array.isArray(ledger.events)?[[ledger.scope.catalogId,ledger]]:[]));
   const sources=resolveSources(order),observed=new Map<string,CatalogItem>(),pins=new Map(plan.pins.map(p=>[p.catalogId,p]));
@@ -147,6 +153,7 @@ export function validateBackup(input:unknown):LocalBackup{
   const proposal=proposeMaterialPlan(order,sources.costingSources,sources.historical,observed,id=>pins.get(id)?.ledgerRevision??null,()=>null);
   checkMaterialPlan(plan,proposal,scope);
  }:undefined);
+ const documents=saved.finish(),base={state,revision:input.revision,draft,journal,orders,orderOperations,directoryRecords,directoryOperations,...(documents.length?{savedDocuments:documents}:{})};
  if(input.formatVersion===2){if(evidence.hasScope)throw new Error('Формат 2 не поддерживает новые подтверждения складских связей.');return {formatVersion:2,...base};}
  const stockLedgers=validateStockArchive(businessId,rawStock,catalogMap(directoryRecords),MAX_ROWS,evidence.effects,evidence.orderRevisions);
  if(input.formatVersion===4)return {formatVersion:4,...base,stockLedgers,costingVersions:versions};
@@ -195,6 +202,14 @@ function compatibleSnapshot(input:Record<string,unknown>&{formatVersion:3|4;stoc
 }
 function checkLegacyLoss(current:FullBackup,incoming:FullBackup):void{
  assertDocumentTemplateHistory(current.state.workspace?.documentTemplates,incoming.state.workspace?.documentTemplates,true);
+ assertSavedDocumentHistory(current.savedDocuments,incoming.savedDocuments);
+ // A saved estimate is a reference to an already retained immutable
+ // calculation, not a second copy of its inputs. Restore must not replace
+ // that referenced calculation even with the same numeric revision/opId.
+ const pins=(current.savedDocuments??[]).filter(row=>row.kind==='estimate');
+ if(pins.length){const prior=new Map(costingVersions(current).filter(isEstimateVersion).map(v=>[v.opId,v])),next=new Map(costingVersions(incoming).filter(isEstimateVersion).map(v=>[v.opId,v]));
+  for(const pin of pins)if(pin.kind==='estimate'&&!equal(prior.get(pin.payload.operationId),next.get(pin.payload.operationId)))throw new Error('Копия изменяет исходную версию сохранённой сметы. Данные не изменены.');
+ }
  if(current.formatVersion===4&&incoming.formatVersion!==4)throw new Error('Копия не содержит версий расчётов. Нельзя заменить сохранённые расчёты этой копией.');
  if(incoming.formatVersion===2&&current.formatVersion!==2&&current.stockLedgers.length)throw new Error('Копия формата 2 не содержит склада. Нельзя заменить существующий склад этой копией.');
 }
@@ -219,7 +234,7 @@ function validateReplacementProjection(value:FullBackup,projection:DirectoryRepl
 function counts(value:FullBackup):BackupCounts{
  const clients=value.directoryRecords.filter(row=>obj(row)&&row.kind==='client').length;
  const stock=value.formatVersion===2?[]:value.stockLedgers,versions=costingVersions(value);
- return {orders:value.orders.length,clients,catalog:value.directoryRecords.length-clients,orderOperations:value.orderOperations.length,directoryOperations:value.directoryOperations.length,stockLedgers:stock.length,stockEvents:stock.reduce((n,ledger)=>n+ledger.events.length,0),costingCalculations:new Set(versions.map(row=>row.snapshot.id)).size,costingVersions:versions.length};
+ return {orders:value.orders.length,clients,catalog:value.directoryRecords.length-clients,orderOperations:value.orderOperations.length,directoryOperations:value.directoryOperations.length,stockLedgers:stock.length,stockEvents:stock.reduce((n,ledger)=>n+ledger.events.length,0),costingCalculations:new Set(versions.map(row=>row.snapshot.id)).size,costingVersions:versions.length,savedDocuments:value.savedDocuments?.length??0};
 }
 function sameBusiness(current:WorkspaceState,incoming:WorkspaceState):void{
  if(current.workspace&&current.workspace.id!==incoming.workspace?.id)throw new Error('Это копия другого бизнеса. Текущие данные сохранены.');
@@ -238,7 +253,7 @@ function rawSnapshot(keys:IDBValidKey[],values:unknown[],data:unknown[][]){
   else if(typeof key==='string'&&obj(value)&&revision(value.revision)&&key===journalKey(value.revision))journal.push(value);
   else throw fail();
  }
- const base={formatVersion:3 as const,state:record.state,revision:record.revision,draft,journal,orders:data[0],orderOperations:data[1],directoryRecords:data[2],directoryOperations:data[3],stockLedgers:data[4]};
+ const base={formatVersion:3 as const,state:record.state,revision:record.revision,draft,journal,orders:data[0],orderOperations:data[1],directoryRecords:data[2],directoryOperations:data[3],stockLedgers:data[4],...(data[6].length?{savedDocuments:data[6]}:{})};
  const value=data[5].length?{...base,formatVersion:4 as const,costingVersions:data[5]}:base;
  return {value,reserve,generation,workspaceKeys:keys.length,costingRows:data[5]};
 }
@@ -398,6 +413,22 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
     if(!reservation||!('kind'in reservation)||!item)throw fail();return {catalogId:group.catalogId,name:item.name,unit:group.unit,reservation};
    });
    return {state:'confirmed',confirmOpId:confirmed.opId,confirmRevision:confirmed.expectedRevision+1,lines,...(materials?{materials}:{})};
+ }
+ function historicalEstimate(value:FullBackup,id:string,revision:number){
+  return costingVersions(value).filter(isEstimateVersion).find(row=>row.snapshot.id===id&&row.snapshot.revision===revision);
+ }
+ function currentPlanning(value:FullBackup,expected:PlanningDocument):PlanningDocument{
+  const workspace=value.state.workspace;if(!workspace)throw fail();
+  const template=workspace.documentTemplates?documentTemplate(workspace):undefined;
+  if(expected.kind==='estimate'){
+   const source=expected.document.estimate,estimate=historicalEstimate(value,source.id,source.revision)?.snapshot;
+   if(!estimate)throw new Error('Версия сметы недоступна.');return {kind:'estimate',document:{estimate,businessName:workspace.name,...(template?{template}:{})}};
+  }
+  if(expected.kind==='finance'){
+   const orders=(value.orders as RecordEnvelope[]).map(record=>record.events.reduce((prior,event)=>applyOrderCommand(prior,event),createOrder(record.initial)));
+   return {kind:'finance',document:buildFinanceDocument(financeReport(workspace.id,orders),workspace.name,value.revision,template)};
+  }
+  return {kind:'purchase',document:buildPurchaseDocument({businessId:workspace.id,businessName:workspace.name,workspaceRevision:value.revision,...(template?{documentTemplate:template}:{}),rows:stockDirectoryRows(workspace.id,[...catalogMap(value.directoryRecords).values()],withStock(value).stockLedgers)})};
  }
  function stockOrderRecord(value:FullBackup,orderId:string):RecordEnvelope|undefined{
   if(typeof orderId!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(orderId))throw new Error('Некорректный идентификатор заказа.');
@@ -601,6 +632,43 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
     fullWithStock({...archive,stockLedgers});tx.objectStore(STOCK_STORE).put(next);finish(next);
    });
   },
+  saveLocalOrderDocument:async(original:OrderDocument,note:string,operationId:string)=>{
+   const expected=structuredClone(original),id=savedDocumentId(operationId),sellerNote=normalizeSavedNote(note);
+   return run<SavedOrderRecord>(true,(tx,current,finish)=>{
+    const old=current.value,workspace=old.state.workspace;if(!workspace||expected.businessId!==workspace.id)throw new Error('Документ относится к другому бизнесу.');
+    const rows=old.savedDocuments??[],existing=rows.find(row=>row.id===id);
+    if(existing){if(isSavedPlanningRecord(existing)||!savedDocumentMatches(existing,workspace,expected,sellerNote))throw new Error('Идентификатор сохранения уже занят другим документом или примечанием.');finish(existing);return;}
+    const record=stockOrderRecord(old,expected.orderId);if(!record)throw new Error('Заказ больше не доступен.');
+    const order=record.events.reduce((prior,event)=>applyOrderCommand(prior,event),createOrder(record.initial));
+    const actual=buildOrderDocument(order,{businessId:workspace.id,businessName:workspace.name,demo:false,template:workspace.documentTemplates?documentTemplate(workspace):undefined},expected.kind,expected.act);
+    assertCurrentDocument(expected,actual);
+    if(rows.length>=MAX_ROWS)throw tooLarge();
+    const row=createSavedOrderRecord(actual,id,nextSavedDocumentVersion(rows,actual.kind,actual.orderId),sellerNote);
+    compatibleSnapshot({...withStock(old),savedDocuments:sortedSavedDocuments([...rows,row])});
+    tx.objectStore(SAVED_DOCUMENT_STORE).add(row);finish(row);
+   });
+  },
+  saveLocalPlanningDocument:async(original:PlanningDocument,note:string,operationId:string)=>{
+   const expected=structuredClone(original),id=savedDocumentId(operationId),sellerNote=normalizeSavedNote(note),identity=planningIdentity(expected);
+   return run<SavedPlanningRecord>(true,(tx,current,finish)=>{
+    const old=current.value,workspace=old.state.workspace;if(!workspace||identity.businessId!==workspace.id)throw new Error('Документ относится к другому бизнесу.');
+    const rows=old.savedDocuments??[],existing=rows.find(row=>row.id===id);
+    if(existing){
+     if(!isSavedPlanningRecord(existing)||existing.note!==sellerNote||!equalSavedValue(expected,planningOriginal(existing,workspace,existing.kind==='estimate'?historicalEstimate(old,existing.sourceId,existing.sourceRevision):undefined,MAX_ROWS)))throw new Error('Идентификатор сохранения уже занят другим документом или примечанием.');
+     finish(existing);return;
+    }
+    const actual=currentPlanning(old,expected);if(!equalSavedValue(expected,actual))throw new Error('Данные или оформление изменились. Откройте актуальный документ перед сохранением.');
+    if(rows.length>=MAX_ROWS)throw tooLarge();const row=createPlanningRecord(actual,id,nextSavedDocumentVersion(rows,actual.kind,identity.sourceId),sellerNote,actual.kind==='estimate'?historicalEstimate(old,identity.sourceId,identity.sourceRevision)?.opId:undefined);
+    compatibleSnapshot({...withStock(old),savedDocuments:sortedSavedDocuments([...rows,row])});tx.objectStore(SAVED_DOCUMENT_STORE).add(row);finish(row);
+   });
+  },
+  listLocalSavedDocuments:()=>run<readonly SavedDocumentSummary[]>(false,(_tx,current,finish)=>{
+   if(!current.value.state.workspace)throw new Error('Сначала создайте бизнес.');finish((current.value.savedDocuments??[]).map(savedDocumentSummary).sort((a,b)=>a.sourceId.localeCompare(b.sourceId)||a.kind.localeCompare(b.kind)||b.version-a.version));
+  }),
+  readLocalSavedDocument:(id:string)=>run<SavedDocumentView|null>(false,(_tx,current,finish)=>{
+   const workspace=current.value.state.workspace;if(!workspace)throw new Error('Сначала создайте бизнес.');
+   const key=savedDocumentId(id),row=current.value.savedDocuments?.find(row=>row.id===key);finish(row?(isSavedPlanningRecord(row)?openPlanningRecord(row,workspace,row.kind==='estimate'?historicalEstimate(current.value,row.sourceId,row.sourceRevision):undefined,MAX_ROWS):openSavedDocument(row,workspace)):null);
+  }),
   saveLocalDocumentTemplate:(expected:DocumentTemplate,draft:DocumentTemplateDraft,revision:number,proof:readonly DocumentLogo[])=>run<StateRecord>(true,(tx,current,finish)=>{
    const old=current.value,workspace=old.state.workspace;if(!workspace)throw new Error('Сначала создайте бизнес.');
    if(old.revision!==revision)throw new Error('Данные изменились во время проверки оформления. Откройте его заново.');
@@ -644,7 +712,7 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    if(value.draft!==null)state.put(value.draft,DRAFT);
    for(const row of value.journal)state.put(row,journalKey(row.revision));
    state.put(nextJournal,journalKey(nextRevision));
-   [value.orders,value.orderOperations,value.directoryRecords,value.directoryOperations,incoming.stockLedgers,costingVersions(value)].forEach((list,index)=>list.forEach(row=>tx.objectStore(DATA_STORES[index]).put(row)));
+   [value.orders,value.orderOperations,value.directoryRecords,value.directoryOperations,incoming.stockLedgers,costingVersions(value),value.savedDocuments??[]].forEach((list,index)=>list.forEach(row=>tx.objectStore(DATA_STORES[index]).put(row)));
    finish({record:next,generation:nextGeneration});
    });
    restored(committed.generation);return committed.record;

@@ -30,13 +30,14 @@ const amount=(value:number|null,unknown='Цена уточняется')=>value=
 const field=(label:string,value:string,format:'text'|'id'='text'):OrderDocumentField=>({label,format,value});
 const money=(label:string,value:number|null,extra:{unknown?:string;suffix?:string}={}):OrderDocumentField=>({label,format:'money',value,...extra});
 const position=(item:Order['lines'][number],qty:number):OrderDocumentPosition=>({label:singleLine(item.label),quantityMilli:qty,unit:UNITS[item.unit],unitPrice:item.unitPrice,total:item.unitPrice===null?null:lineAmount(item.unitPrice,qty)});
+export function orderDocumentBrandingFields(branding?:DocumentBranding):OrderDocumentField[]{return brandingFields(branding).map(f=>typeof f.value==='number'?{label:f.label,format:'integer' as const,value:f.value}:field(f.label,f.value));}
 function documentHeader(order:Order,seller:string,recipient:string,branding?:DocumentBranding):OrderDocumentField[]{
- return [field('Номер заказа',order.id,'id'),field('Исполнитель',seller),field('Получатель',recipient),field('Заказ',singleLine(order.title)),{label:'Версия заказа',format:'integer',value:order.revision},...brandingFields(branding).map(f=>typeof f.value==='number'?{label:f.label,format:'integer' as const,value:f.value}:field(f.label,f.value))];
+ return [field('Номер заказа',order.id,'id'),field('Исполнитель',seller),field('Получатель',recipient),field('Заказ',singleLine(order.title)),{label:'Версия заказа',format:'integer',value:order.revision},...orderDocumentBrandingFields(branding)];
 }
 function fieldText(f:OrderDocumentField):string{
  return (f.label?f.label+': ':'')+(f.format==='money'?amount(f.value,f.unknown)+(f.suffix??''):String(f.value));
 }
-function finishDocument(document:Omit<OrderDocument,'text'>):OrderDocument{
+export function finishDocument(document:Omit<OrderDocument,'text'>):OrderDocument{
  const {title,header,positions,notices,totals,kind,act}=document;
  const lines=[title,...header.map(fieldText),'',kind==='act'?'Включённые работы:':'Позиции:',
   ...positions.map(item=>item.label+' — '+formatQuantity(item.quantityMilli)+' '+item.unit+' × '+amount(item.unitPrice)+' = '+amount(item.total)),

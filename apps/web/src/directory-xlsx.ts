@@ -1,3 +1,4 @@
+import {historyFields,type DocumentHistory} from './document-history.ts';
 import type {DocumentTemplate} from '../../../packages/domain/src/document-template.ts';
 import {documentBranding,brandingFields,type DocumentBranding} from './document-branding.ts';
 /** Pure XLSX conversion. No persistence, network, formula evaluation or UI decisions. */
@@ -168,17 +169,17 @@ function quantityCell(value:number):ExportCell{
  const milli=BigInt(nonNegativeInteger(value,'Количество'));
  return decimalCell((milli/1000n).toString()+'.'+(milli%1000n).toString().padStart(3,'0'));
 }
-function brandingCells(branding?:DocumentBranding):ExportCell[][]{return brandingFields(branding).map(field=>[stringCell(field.label),typeof field.value==='number'?decimalCell(String(nonNegativeInteger(field.value)),'0'):stringCell(field.value)]);}
+function brandingCells(branding?:DocumentBranding,history?:DocumentHistory):ExportCell[][]{return [...brandingFields(branding),...historyFields(history)].map(field=>[stringCell(field.label),typeof field.value==='number'?decimalCell(String(nonNegativeInteger(field.value)),'0'):stringCell(field.value)]);}
 const estimateMoney=(value:number|null):ExportCell=>value===null?stringCell('Неизвестно'):amountCell(value);
 const totalsRow=(name:string,value:EstimateTotals):ExportCell[]=>[stringCell(name),estimateMoney(value.consumption.amount),amountCell(value.consumption.knownSubtotal),estimateMoney(value.purchase.amount),amountCell(value.purchase.knownSubtotal),decimalCell(String(value.purchase.unknownCount),'0')];
 /** Export a validated, saved estimate snapshot. Unknown amounts are explicit,
  * labor has no packaging, and the final total is procurement plus labor. */
-export function exportEstimateXlsx(s:EstimateSnapshot,businessName:string,template?:DocumentTemplate):Uint8Array{
+export function exportEstimateXlsx(s:EstimateSnapshot,businessName:string,template?:DocumentTemplate,history?:DocumentHistory):Uint8Array{
  if(s.formatVersion!==2||s.kind!=='estimate'||!businessName.trim()||s.lines.length>=XLSX_MAX_ROWS)throw new Error('Смета недоступна для экспорта.');
  const rows:ExportCell[][]=[['Зона','Вид','Позиция','Ед.','Чистый расход','Запас, %','Расход с запасом','Размер упаковки','Упаковок','К закупке / объём работ','Ставка, ₽','Количество в ставке','По расходу, ₽','К закупке / работы, ₽'].map(stringCell)];
  for(const line of s.lines)rows.push([stringCell(line.zone),stringCell(line.kind==='material'?'Материал':'Работа'),stringCell(line.label),stringCell(ESTIMATE_UNITS[line.unit]),quantityCell(line.quantityMilli),line.kind==='material'?amountCell(line.reserveBasisPoints):null,decimalCell(line.requiredQuantity),line.kind==='material'&&line.packageQuantityMilli!==null?quantityCell(line.packageQuantityMilli):null,line.packages===null?null:decimalCell(String(line.packages),'0'),quantityCell(line.purchaseQuantityMilli),estimateMoney(line.rate.amount),quantityCell(line.rate.basisQuantityMilli),estimateMoney(line.consumptionCost),estimateMoney(line.purchaseCost)]);
  const sections=['Раздел / зона','По расходу с запасом и работам, ₽','Известный подытог расхода, ₽','К закупке и работам, ₽','Известный подытог закупки, ₽','Неизвестных ставок'].map(stringCell);
- const summary:ExportCell[][]=[['Смета материалов и работ',s.name].map(stringCell),['Исполнитель',businessName].map(stringCell),['Идентификатор сметы',s.id].map(stringCell),[stringCell('Версия'),decimalCell(String(s.revision),'0')],...brandingCells(documentBranding(s.businessId,'estimate',template)),
+ const summary:ExportCell[][]=[['Смета материалов и работ',s.name].map(stringCell),['Исполнитель',businessName].map(stringCell),['Идентификатор сметы',s.id].map(stringCell),[stringCell('Версия'),decimalCell(String(s.revision),'0')],...brandingCells(documentBranding(s.businessId,'estimate',template),history),
   [stringCell('Ориентировочная смета, не официальная проектно-сметная документация. Закупка округляется отдельно по каждой строке; суммы и история не изменяются.')],[],sections,totalsRow('Материалы',s.result.materials),totalsRow('Работы',s.result.labor),totalsRow('Итог сметы (закупка + работы)',s.result)];
  const zoneRows=[sections,...s.result.zones.map(zone=>totalsRow(zone.zone,zone))];
  const book=XLSX.utils.book_new();
@@ -202,7 +203,7 @@ export function exportFinanceXlsx(document:FinanceDocument):Uint8Array{
  const report=document.report;
  if(report.rows.length>=XLSX_MAX_ROWS)throw tooLarge();
  const summary:ExportCell[][]=[
-  [stringCell(document.title)],[stringCell('Бизнес'),stringCell(document.businessName)],...brandingCells(document.branding),[stringCell(FINANCE_DOCUMENT_SCOPE)],[stringCell(FINANCE_DOCUMENT_LIMITS)],
+  [stringCell(document.title)],[stringCell('Бизнес'),stringCell(document.businessName)],...brandingCells(document.branding,document.history),[stringCell(FINANCE_DOCUMENT_SCOPE)],[stringCell(FINANCE_DOCUMENT_LIMITS)],
   [stringCell('Подтверждённых заказов'),decimalCell(String(report.rows.length),'0')],[stringCell('Черновиков исключено'),decimalCell(String(report.draftCount),'0')],[],
   ['Показатель','Сумма, ₽','Известный итог, ₽','Неизвестных заказов'].map(stringCell),
  ];
@@ -222,7 +223,7 @@ export function exportPurchaseXlsx(document:PurchaseDocument):Uint8Array{
  if(document.rows.length>=XLSX_MAX_ROWS)throw tooLarge();
  const money=(n:number|null)=>n===null?stringCell('Неизвестно'):amountCell(n);
  const total=(label:string,a:PurchaseAmount):ExportCell[]=>[stringCell(label),money(a.value),a.unknownRows>0&&a.unknownRows===document.rows.length?stringCell('Нет известных значений'):amountCell(a.known),decimalCell(String(a.unknownRows),'0')];
- const summary:ExportCell[][]=[[stringCell(document.title)],[stringCell('Бизнес'),stringCell(document.businessName)],...brandingCells(document.branding),[stringCell(PURCHASE_SCOPE)],[stringCell(PURCHASE_LIMITS)],
+ const summary:ExportCell[][]=[[stringCell(document.title)],[stringCell('Бизнес'),stringCell(document.businessName)],...brandingCells(document.branding,document.history),[stringCell(PURCHASE_SCOPE)],[stringCell(PURCHASE_LIMITS)],
   [stringCell('Товаров со складским учётом'),decimalCell(String(document.trackedCount),'0')],[stringCell('Товаров без складского учёта'),decimalCell(String(document.untrackedCount),'0')],[stringCell('Потребность вне складского учёта неизвестна.')],
   [stringCell('Позиций с остаточной потребностью'),decimalCell(String(document.rows.length),'0')],[stringCell('Позиций с нехваткой'),decimalCell(String(document.rows.filter(r=>r.shortMilli>0).length),'0')],[],
   ['Показатель','Оценка, ₽','Известный подытог, ₽','Неизвестных позиций'].map(stringCell),total('Оценка всей оставшейся потребности',document.needTotal),total('Оценка к закупке',document.purchaseTotal)];

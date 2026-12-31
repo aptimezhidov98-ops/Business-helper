@@ -1,3 +1,6 @@
+import type {PlanningDocument,SavedPlanningRecord} from './saved-report-document.ts';
+import {createSavedDocumentStore,type SavedOrderRecord,type SavedDocumentSummary,type SavedDocumentView} from './saved-document.ts';
+import type {OrderDocument} from './order-document.ts';
 import {assertVerifiedDocumentLogos,verifyNewDocumentLogos} from './document-logo-verification.ts';
 import {appendDocumentTemplate,assertDocumentTemplateHistory,documentTemplate,type DocumentTemplate,type DocumentTemplateDraft} from '../../../packages/domain/src/document-template.ts';
 import { orderWorkflow,createWorkspace, initialState, PROFILES, validateSnapshot, type ProfileId, type WorkspaceState } from '../../../packages/domain/src/workspace.ts';
@@ -34,7 +37,7 @@ const KEY = 'current';
 const DRAFT_KEY = 'setup_draft';
 const journalKey = (revision: number) => 'journal:' + String(revision).padStart(16,'0');
 // Material confirmations retire v7 writers. No rows or stores are rewritten.
-const DB_VERSION = 13; // Document-template history is not understood by v12 writers; no rows or stores are rewritten.
+const DB_VERSION = 14; // Saved-document history retires v13 writers; existing rows are not rewritten.
 const initialRecord = (): StateRecord => ({ revision: 0, state: initialState() });
 function validateRecord(value: unknown): StateRecord {
   if (typeof value !== 'object' || value === null || !('revision' in value) || !('state' in value) ||
@@ -69,6 +72,10 @@ export interface LocalStore extends LocalOrderStore,LocalDirectoryStore,LocalSto
   createFromDraft(id:string,expected:SetupDraft):Promise<StateRecord>;
   readState(): Promise<StateRecord>;
   saveLocalDocumentTemplate(expected:DocumentTemplate,draft:DocumentTemplateDraft):Promise<StateRecord>;
+  saveLocalOrderDocument(document:OrderDocument,note:string,operationId:string):Promise<SavedOrderRecord>;
+  saveLocalPlanningDocument(document:PlanningDocument,note:string,operationId:string):Promise<SavedPlanningRecord>;
+  listLocalSavedDocuments():Promise<readonly SavedDocumentSummary[]>;
+  readLocalSavedDocument(id:string):Promise<SavedDocumentView|null>;
   updateState(change: (state: WorkspaceState) => WorkspaceState): Promise<StateRecord>;
   replaceState(expectedRevision: number, proposed: WorkspaceState): Promise<StateRecord>;
   exportBackup(): Promise<SettingsBackup>;
@@ -91,6 +98,7 @@ export function openLocalStore(factory: IDBFactory = indexedDB, name = 'business
       createDirectoryStores(request.result);
       createStockStore(request.result);
       createCostingStore(request.result);
+      createSavedDocumentStore(request.result);
       if (!request.result.objectStoreNames.contains(STORE)) {
         request.result.createObjectStore(STORE);
       } else if (event.oldVersion === 1) {
@@ -281,6 +289,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
     saveSetupDraft:saveDraft, readSetupDraft:readDraft, readJournal,
     createFromDraft:(id,expected)=>run(true,current=>createWorkspace(current.state,id,expected.name,expected.profile),validateDraft(expected)),
     readState: () => run(false),
+    saveLocalOrderDocument:fullBackup.saveLocalOrderDocument,saveLocalPlanningDocument:fullBackup.saveLocalPlanningDocument,listLocalSavedDocuments:fullBackup.listLocalSavedDocuments,readLocalSavedDocument:fullBackup.readLocalSavedDocument,
     saveLocalDocumentTemplate:async (expected,draft)=>{
       const pinnedTemplate=structuredClone(expected),pinnedDraft=structuredClone(draft),beforeGeneration=generation;
       const current=await run(false),workspace=current.state.workspace;if(!workspace)throw new Error('Сначала создайте бизнес.');

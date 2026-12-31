@@ -1,3 +1,4 @@
+import {PlanningSaveControl} from './PlanningSaveControl.tsx';
 import {logoUrl,prepareDocumentLogo} from './document-branding.ts';
 import {useEffect,useLayoutEffect,useRef,useState,type FormEvent} from 'react';
 import type {LocalStore} from './local-store.ts';
@@ -37,6 +38,12 @@ export function StockPanel(props:Props){
   if(!purchaseReady()||!store||purchaseRef.current||snapshotRef.current!==chosen||snapshotOwner.current!==store||selectedRef.current!==null||busyRef.current||pendingRef.current||exportRef.current)return;
   try{const next={snapshot:chosen,document:scopedPurchaseDocument(chosen,businessId,businessName)};purchaseRef.current=next;setPurchase(next);setPurchaseNotice('');setError('');setSuccess('');}
   catch(e){setPurchaseNotice(err(e));}
+ }
+ function beginPurchaseSave(chosen:PurchaseSelection){
+  if(!store||!purchaseReady()||purchaseRef.current!==chosen||snapshotRef.current!==chosen.snapshot||exportRef.current||busyRef.current||pendingRef.current)return null;
+  const request=++purchaseSeq.current;exportRef.current=true;setExporting(true);
+  const valid=()=>purchaseCurrent()&&request===purchaseSeq.current&&purchaseRef.current===chosen;
+  return {valid,end:()=>{if(valid()){exportRef.current=false;setExporting(false);}}};
  }
  async function deliverPurchase(mode:'pdf'|'xlsx'|'csv'|'print',chosen:PurchaseSelection){
   if(!store||!purchaseReady()||purchaseRef.current!==chosen||snapshotRef.current!==chosen.snapshot||exportRef.current||busyRef.current||pendingRef.current)return;
@@ -133,8 +140,7 @@ export function StockPanel(props:Props){
    <button type="button" className="btn" disabled={exporting} onClick={()=>void deliverPurchase('pdf',purchase)}>Скачать PDF</button>
    <button type="button" className="btn secondary" disabled={exporting} onClick={()=>void deliverPurchase('xlsx',purchase)}>Скачать XLSX</button>
    <button type="button" className="btn secondary" disabled={exporting} onClick={()=>void deliverPurchase('csv',purchase)}>Скачать CSV</button>
-   <button type="button" className="btn secondary" disabled={exporting} onClick={()=>void deliverPurchase('print',purchase)}>Печать</button>
-  </div></section></>;
+   <button type="button" className="btn secondary" disabled={exporting} onClick={()=>void deliverPurchase('print',purchase)}>Печать</button></div><PlanningSaveControl store={store} selection={purchase} scope={businessId} input={{kind:'purchase',document:purchase.document}} disabled={exporting||parentBusy} begin={()=>beginPurchaseSave(purchase)}/></section></>;
  if(selectedId)return <><div className="heading"><div><h1>{row?.item.name??form?.intent.row.item.name??'Карточка склада'}</h1>{row&&<p className="muted">{UNITS[row.item.unit]} · {row.item.active?'Активная':'Неактивная'} позиция каталога</p>}</div><button className="btn secondary" disabled={locked} onClick={back}>К списку</button></div>{alerts}{loading&&<p role="status">Проверяем актуальные остатки…</p>}
  {!loading&&!loadError&&row&&<section className="card">{row.summary?metrics(row.summary,row.item.unit):<p>Учёт не включён · Остаток неизвестен.</p>}{!form&&<div className="actions">{(row.ledger?['intake','writeoff','adjust']:['opening']).map(mode=><button key={mode} className="btn secondary" disabled={locked} onClick={()=>openMovement(mode as ManualStockMode)}>{stockMovementNames[mode as ManualStockMode]}</button>)}</div>}</section>}
  {!loading&&!loadError&&!row&&<div className="notice error" role="alert">Карточка больше недоступна на складе. Вернитесь к списку.</div>}

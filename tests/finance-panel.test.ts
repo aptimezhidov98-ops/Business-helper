@@ -14,8 +14,8 @@ import {ORDER_CHANNEL} from '../apps/web/src/order-view.ts';
 import type {OrderAction} from '../packages/domain/src/orders.ts';
 
 // Real TSX handlers, lightweight hook host; fake-IDB, not native browser.
-async function loadPanel(){const url=new URL('../apps/web/src/FinancePanel.tsx',import.meta.url),{code}=await transformWithOxc(await readFile(url,'utf8'),fileURLToPath(url),{jsx:{runtime:'automatic'}});
- const hooks=registerHooks({resolve(specifier,context,next){return context.parentURL===url.href&&specifier==='react'?{url:import.meta.url,shortCircuit:true}:next(specifier,context);},load(u,context,next){return u===url.href?{format:'module',source:code,shortCircuit:true}:next(u,context);}});try{return (await import('../apps/web/src/FinancePanel.tsx')).FinancePanel;}finally{hooks.deregister();}}
+async function loadPanel(){const urls=[new URL('../apps/web/src/FinancePanel.tsx',import.meta.url),new URL('../apps/web/src/PlanningSaveControl.tsx',import.meta.url)],codes=new Map(await Promise.all(urls.map(async url=>[url.href,(await transformWithOxc(await readFile(url,'utf8'),fileURLToPath(url),{jsx:{runtime:'automatic'}})).code] as const)));
+ const hooks=registerHooks({resolve(specifier,context,next){return codes.has(context.parentURL??'')&&specifier==='react'?{url:import.meta.url,shortCircuit:true}:next(specifier,context);},load(u,context,next){const code=codes.get(u);return code!==undefined?{format:'module',source:code,shortCircuit:true}:next(u,context);}});try{return (await import('../apps/web/src/FinancePanel.tsx')).FinancePanel;}finally{hooks.deregister();}}
 type Slot={value?:unknown;deps?:readonly unknown[];cleanup?:()=>void};let slots:Slot[]=[],index=0,effects:(()=>void)[]=[];
 function slot():Slot{return slots[index++]??(slots[index-1]={});}
 export function useState<T>(initial:T){const current=slot();if(!Object.hasOwn(current,'value'))current.value=initial;return [current.value,(next:T|((previous:T)=>T))=>{current.value=typeof next==='function'?(next as (previous:T)=>T)(current.value as T):next;}];}
@@ -76,6 +76,7 @@ test('actual FinancePanel preview/PDF/print/XLSX attest same fresh all-time repo
   await f.apply({type:'fulfill_line',lineId:'one',quantityMilli:4000});await f.apply({type:'cancel_all'});f.notify(ORDER_CHANNEL,{businessId:'biz'});
   await until(()=>metric('Нужно вернуть')==='100,00 ₽'&&button('Скачать CSV')?.props.disabled===false);
   click('Предпросмотр отчёта');render();assert.ok(preview());const first=text(preview()!.props.children);
+  const save=visible.find(n=>typeof n.type==='function'&&n.type.name==='PlanningSaveControl');assert.ok(save);const args=save.props.input as import('../apps/web/src/saved-report-document.ts').PlanningDocument;assert.equal(args.kind,'finance');if(args.kind==='finance')assert.equal(args.document.text,first);const lease=(save.props.begin as ()=>{valid():boolean;end():void}|null)();assert.ok(lease);assert.ok(lease.valid());render();assert.ok(button('Скачать PDF')?.props.disabled);lease.end();render();
   assert.match(first,/Получено: 500,00 ₽/);assert.match(first,/Нужно вернуть: 100,00 ₽/);assert.match(first,/Расчётная маржа: -80,00 ₽/);assert.doesNotMatch(first,/PRIVATE NOTE/);
   const oldPdf=button('Скачать PDF')!.props.onClick as ()=>void;
   const before=await f.real.exportBackup(3);

@@ -1,3 +1,4 @@
+import {PlanningSaveControl} from './PlanningSaveControl.tsx';
 import {logoUrl,prepareDocumentLogo} from './document-branding.ts';
 import {useLayoutEffect,useRef,useState} from 'react';
 import {formatMoney} from '../../../packages/domain/src/money.ts';
@@ -41,6 +42,12 @@ export function FinancePanel(props:Props){
   if(!ready()||reading.current||snapshotRef.current!==chosen)return;
   try{const next={snapshot:chosen,document:documentFromObservation(chosen.observation)};selection.current=next;setPreview(next);setNotice('');}
   catch(e){setNotice(e instanceof Error?e.message:'Не удалось подготовить документ.');}
+ }
+ function beginSave(chosen:Preview){
+  if(!store||!ready()||reading.current||selection.current!==chosen||snapshotRef.current!==chosen.snapshot)return null;
+  const request=++sequence.current;reading.current=true;setDelivering(true);
+  const valid=()=>current()&&request===sequence.current&&selection.current===chosen;
+  return {valid,end:()=>{if(valid()){reading.current=false;setDelivering(false);}}};
  }
  function closePreview(chosen:Preview){
   if(reading.current||selection.current!==chosen)return;
@@ -94,7 +101,7 @@ export function FinancePanel(props:Props){
   <button type="button" className="btn" disabled={disabled} onClick={()=>void deliver('pdf',preview)}>Скачать PDF</button>
   <button type="button" className="btn secondary" disabled={disabled} onClick={()=>void deliver('xlsx',preview)}>Скачать XLSX</button>
   <button type="button" className="btn secondary" disabled={disabled} onClick={()=>void deliver('csv',preview)}>CSV отчёта</button><button type="button" className="btn secondary" disabled={disabled} onClick={()=>void deliver('print',preview)}>Печать</button>
-  <button type="button" className="btn secondary" disabled={delivering} onClick={()=>closePreview(preview)}>Закрыть</button></div></section>}
+  <button type="button" className="btn secondary" disabled={delivering} onClick={()=>closePreview(preview)}>Закрыть</button></div><PlanningSaveControl store={store} selection={preview} scope={businessId} input={{kind:'finance',document}} disabled={disabled} begin={()=>beginSave(preview)}/></section>}
  {report&&<><p className="muted">Подтверждённых заказов: {report.rows.length}. Черновиков исключено: {report.draftCount}.</p>
  <section className="card"><h2>Записанные оплаты</h2><div className="order-metrics">{metric('Получено',report.received)}{metric('Возвращено деньгами',report.refunded)}{metric('Получено за вычетом возвратов',report.netReceived)}</div></section>
  <section className="card"><h2>Денежные обязательства</h2><div className="order-metrics">{knownMetric('Осталось получить',report.remainingDue,report.rows.length)}{knownMetric('Нужно вернуть',report.refundDue,report.rows.length)}</div></section>
