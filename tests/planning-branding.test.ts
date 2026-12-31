@@ -24,7 +24,7 @@ test('all three planning document types observe same saved branding and rendered
   const s=f.s,name='QA Закупка',estimate=await s.saveLocalEstimate(estimateInput,null,'save-estimate');
   const oldFinance=await readFinanceDocument(s,'biz',name),oldPurchase=await readPurchaseDocument(s,'biz',name),base=defaultDocumentTemplate('biz'),rawCsv=exportFinanceCsv(oldFinance.report);
   const empty=documentTemplateDraft(base),draft={...empty,logo:documentLogo('image/png',PNG),accent:'#226644',requisites:'ИНН 0007',documents:{...empty.documents,estimate:{subtitle:'=QA Смета оформление',extra:'@Условия сметы'},finance:{subtitle:'=QA Финансы оформление',extra:'@Условия отчёта'},purchase:{subtitle:'=QA Закупка оформление',extra:'@Условия закупки'}}};
-  const saved=documentTemplate((await s.saveLocalDocumentTemplate(base,draft)).state.workspace!),before=await s.exportBackup(4);
+  const saved=documentTemplate((await s.saveLocalDocumentTemplate(base,draft)).state.workspace!),before=await s.exportBackup(7);
   const observed=await s.readLocalEstimateDocumentSnapshot(estimate.id,estimate.revision),stock=await s.readLocalStockDirectory(),finance=await readFinanceDocument(s,'biz',name),purchase=await readPurchaseDocument(s,'biz',name);
   assert.deepEqual([observed.documentTemplate?.revision,stock.documentTemplate?.revision,finance.branding?.revision,purchase.branding?.revision],[1,1,1,1]);
   assert.deepEqual(observed.documentTemplate,saved);assert.deepEqual(stock.documentTemplate,saved);assert.deepEqual(observed.estimate,estimate);assert.deepEqual(finance.report,oldFinance.report);assert.deepEqual(purchase.rows,oldPurchase.rows);assert.deepEqual(purchase.needTotal,oldPurchase.needTotal);assert.equal(exportFinanceCsv(finance.report),rawCsv);
@@ -36,6 +36,6 @@ test('all three planning document types observe same saved branding and rendered
    assert.equal(sheet.issues.length,0);assert.ok(sheet.rows.some(row=>row[0]==='Версия оформления'&&row[1]==='1'));assert.ok(sheet.rows.some(row=>row.includes(draft.documents[kind].subtitle)));assert.doesNotMatch(JSON.stringify(sheet.rows),/iVBORw0KGgo/);
    const rows=csvRows(csv);assert.ok(rows.some(row=>row[0]==='Версия оформления'&&row[1]==='1'));assert.ok(rows.some(row=>row.includes("'"+draft.documents[kind].subtitle)));assert.doesNotMatch(csv,/iVBORw0KGgo/);
   }
-  assert.deepEqual(await s.exportBackup(4),before);
+  assert.deepEqual(await s.exportBackup(7),before);
  }finally{f.s.close();f.peer.close();}
 });

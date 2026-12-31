@@ -38,7 +38,7 @@ async function fixture(label='QA'){
 }
 test('client history uses current exact link only, retains archived facts and original name, separates legacy IDs and never writes',async()=>{
  const f=await fixture();try{
-  const before=await f.store.exportBackup(3);
+  const before=await f.store.exportBackup(7);
   const a=await view.readClientOrderHistory(f.store,biz,'a');
   assert.equal(a.client.name,aName);assert.deepEqual(a.linked.map(row=>row.order.id),['sale','zero','unknown','archive']);assert.deepEqual(a.unverified.map(order=>order.id),['legacy']);
   const archive=a.linked.find(r=>r.order.id==='archive')!;assert.equal(archive.order.clientSnapshot?.name,'QA Анна прежняя');assert.equal(archive.order.archived,true);assert.equal(archive.summary.total,1000);assert.equal(archive.summary.received,1500);assert.equal(archive.summary.refundDue,500);assert.equal(archive.summary.refunded,0);
@@ -47,7 +47,7 @@ test('client history uses current exact link only, retains archived facts and or
   const b=await view.readClientOrderHistory(f.store,biz,'b');assert.deepEqual(b.linked.map(r=>r.order.id),['other','relinked']);assert.deepEqual(b.unverified,[]);
   await assert.rejects(view.readClientOrderHistory(f.store,'foreign','a'),/бизнес/i);await assert.rejects(view.readClientOrderHistory(f.store,biz,'missing'),/клиент/i);
   const foreign={...f.store,listLocalOrders:async()=>[{...f.archive,businessId:'other'}]};await assert.rejects(view.readClientOrderHistory(foreign,biz,'a'),/бизнес/i);
-  assert.deepEqual(await f.store.exportBackup(3),before);
+  assert.deepEqual(await f.store.exportBackup(7),before);
  }finally{f.store.close();}
 });
 
@@ -82,15 +82,15 @@ async function host(real:LocalStore){
 test('actual client card history shows exact records, unknown vs zero, archived refund and confirmed debt; refresh reflects real payment and close writes nothing',async()=>{
  const f=await fixture(),h=await host(f.store);
  try{
-  const before=await f.store.exportBackup(3);await until(()=>has(aName)&&has(bName));
+  const before=await f.store.exportBackup(7);await until(()=>has(aName)&&has(bName));
   click('История заказов: '+aName);await until(()=>has('История заказов')&&has(archiveTitle)&&has(saleTitle));
   assert.ok(card(archiveTitle).includes('Архив')&&card(archiveTitle).includes('QA Анна прежняя')&&card(archiveTitle).includes('15,00 ₽')&&card(archiveTitle).includes('Нужно вернуть: 5,00 ₽'));
   assert.ok(card(unknownTitle).includes('Неизвестно'));assert.ok(card(zeroTitle).includes('0,00 ₽')&&card(zeroTitle).includes('Черновик')&&!card(zeroTitle).includes('Осталось получить'));
   assert.ok(card(saleTitle).includes('Осталось получить: 6,00 ₽'));assert.ok(has('Неподтверждённые ссылки')&&has(legacyTitle));assert.ok(!has(otherTitle)&&!has(anonTitle)&&!has(relinkedTitle));
-  assert.deepEqual(await f.store.exportBackup(3),before);
-  await f.act(f.sale,'sale-pay-late',{type:'receive',amount:600});const paid=await f.store.exportBackup(3);h.notify(ORDER_CHANNEL,{businessId:biz});await until(()=>card(saleTitle).includes('Осталось получить: 0,00 ₽'));
-  assert.deepEqual(await f.store.exportBackup(3),paid);click('К клиентам');await until(()=>has(aName)&&has(bName)&&!has(saleTitle));click('История заказов: '+bName);await until(()=>has(otherTitle)&&has(relinkedTitle));assert.equal(has(archiveTitle),false);assert.equal(has(saleTitle),false);
-  assert.deepEqual(await f.store.exportBackup(3),paid);
+  assert.deepEqual(await f.store.exportBackup(7),before);
+  await f.act(f.sale,'sale-pay-late',{type:'receive',amount:600});const paid=await f.store.exportBackup(7);h.notify(ORDER_CHANNEL,{businessId:biz});await until(()=>card(saleTitle).includes('Осталось получить: 0,00 ₽'));
+  assert.deepEqual(await f.store.exportBackup(7),paid);click('К клиентам');await until(()=>has(aName)&&has(bName)&&!has(saleTitle));click('История заказов: '+bName);await until(()=>has(otherTitle)&&has(relinkedTitle));assert.equal(has(archiveTitle),false);assert.equal(has(saleTitle),false);
+  assert.deepEqual(await f.store.exportBackup(7),paid);
  }finally{h.close();f.store.close();}
 });
 test('retired history read after changing clients, store and error never displays stale or false empty results',async()=>{

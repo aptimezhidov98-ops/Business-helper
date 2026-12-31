@@ -96,7 +96,7 @@ test('actual act UI chooses full or partial positions, exports recorded fulfillm
   order=await command({type:'confirm'});order=await command({type:'fulfill_line',lineId:'full',quantityMilli:1000});
   order=await command({type:'fulfill_line',lineId:'partial',quantityMilli:1250});order=await command({type:'fulfill_line',lineId:'closed',quantityMilli:4000});
   order=await command({type:'cancel_line',lineId:'closed',quantityMilli:6000});order=await command({type:'receive',amount:20000});
-  const baseline=await real.exportBackup(3);
+  const baseline=await real.exportBackup(7);
   render();assert.ok(has('Заказ или бизнес изменился. Откройте актуальный акт.'));click('Акт');click('Только полностью выполненные');
   assert.deepEqual(checkboxes().map(n=>n.props.value),['full']);assert.equal(checkboxes()[0].props.checked,true);
   toggle('full');assert.equal(button('Предпросмотр акта')?.props.disabled,true);toggle('full');
@@ -104,7 +104,7 @@ test('actual act UI chooses full or partial positions, exports recorded fulfillm
   click('Скачать PDF');await until(()=>downloads.length===1&&has('PDF сформирован'));
   assert.match(downloads[0],/Акт выполненных работ.*act.*версия 6\.pdf/);
   assert.match(readPdfText(new Uint8Array(await blobs[0].arrayBuffer())).text,/Установка.*100,00 ₽/);
-  assert.deepEqual(await real.exportBackup(3),baseline);
+  assert.deepEqual(await real.exportBackup(7),baseline);
   click('Акт');click('Частичное выполнение');assert.deepEqual(checkboxes().map(n=>n.props.value),['full','partial','closed']);
   toggle('full');click('Предпросмотр акта');assert.match(text(preview()?.props.children),/Итого.*554,31 ₽/);assert.doesNotMatch(text(preview()?.props.children),/Установка|Ожидание|Получено/);
   // A second tab changes recorded fulfillment before delivering the old preview.
@@ -128,7 +128,7 @@ test('actual order-document XLSX and CSV actions use selected fresh preview; cro
  let order=await real.createLocalOrder(input,'create'),replacement=await other.createLocalOrder({...input,title:'QA История B',lines:[{...input.lines[0],unitPrice:5001}]},'create');
  const operations:import('../packages/domain/src/orders.ts').OrderAction[]=[{type:'confirm'},{type:'receive',amount:50000},{type:'fulfill_line',lineId:'one',quantityMilli:4000},{type:'cancel_all'}];
  for(const action of operations){order=await real.applyLocalOrder({businessId:'biz',orderId:order.id,expectedRevision:order.revision,opId:'op'+order.revision,action});replacement=await other.applyLocalOrder({businessId:'biz',orderId:replacement.id,expectedRevision:replacement.revision,opId:'op'+replacement.revision,action});}
- assert.equal(order.revision,replacement.revision);const baseline=await real.exportBackup(3),archiveB=await other.exportBackup(3);
+ assert.equal(order.revision,replacement.revision);const baseline=await real.exportBackup(7),archiveB=await other.exportBackup(7);
  let shown=order,reads=0,hold=false,release:()=>void=()=>{},gate=Promise.resolve(),demo=false;
  const proxy:LocalStore={...real,readLocalOrderDocumentSnapshot:async id=>{reads++;if(hold)await gate;return real.readLocalOrderDocumentSnapshot(id);}};
  let store:LocalStore=proxy;
@@ -142,13 +142,13 @@ test('actual order-document XLSX and CSV actions use selected fresh preview; cro
   const retired=button('Скачать XLSX')!.props.onClick as ()=>void;click('Предложение');retired();await tick();assert.equal(reads,0);
   const duplicate=button('Скачать XLSX')!.props.onClick as ()=>void;duplicate();duplicate();await until(()=>downloads.length===1&&has('XLSX сформирован'));assert.equal(reads,1);assert.match(downloads[0],/Предложение.*0007.*версия 4\.xlsx/);
   const [totals,positions]=await inspect(0);assert.ok(totals.some(r=>r[0]==='К возврату по локальным записям, ₽'&&r[1]==='100'));assert.deepEqual(positions[1],['=1+1;позиция','4','шт.','100','400']);
-  click('Скачать CSV');await until(()=>downloads.length===2&&has('CSV сформирован'));assert.equal(reads,2);assert.match(downloads[1],/Предложение.*версия 4\.csv/);assert.equal(blobs[1].type,'text/csv;charset=utf-8');assert.match(await blobs[1].text(),/"'0007"/);assert.match(await blobs[1].text(),/"'=1\+1;позиция";4;"шт\.";100,00;400,00/);assert.deepEqual(await real.exportBackup(3),baseline);
+  click('Скачать CSV');await until(()=>downloads.length===2&&has('CSV сформирован'));assert.equal(reads,2);assert.match(downloads[1],/Предложение.*версия 4\.csv/);assert.equal(blobs[1].type,'text/csv;charset=utf-8');assert.match(await blobs[1].text(),/"'0007"/);assert.match(await blobs[1].text(),/"'=1\+1;позиция";4;"шт\.";100,00;400,00/);assert.deepEqual(await real.exportBackup(7),baseline);
   click('Сводка');click('Скачать XLSX');await until(()=>downloads.length===3&&has('XLSX сформирован'));assert.equal(reads,3);assert.ok((await inspect(2))[0].some(r=>r[0]==='Документ'&&r[1]==='Сводка заказа'));
   click('Акт');click('Частичное выполнение');click('Предпросмотр акта');click('Скачать XLSX');await until(()=>downloads.length===4&&has('XLSX сформирован'));assert.equal(reads,4);const [actRows,actPositions]=await inspect(3);assert.ok(actRows.some(r=>r[0]==='Итого за включённые работы, ₽'&&r[1]==='400'));assert.deepEqual(actPositions[1],positions[1]);assert.doesNotMatch(JSON.stringify(actRows),/К возврату|Получено|Осталось получить/);
-  click('Скачать CSV');await until(()=>downloads.length===5&&has('CSV сформирован'));assert.equal(reads,5);assert.match(await blobs[4].text(),/Итого за включённые работы, ₽";400,00/);assert.deepEqual(await real.exportBackup(3),baseline);
+  click('Скачать CSV');await until(()=>downloads.length===5&&has('CSV сформирован'));assert.equal(reads,5);assert.match(await blobs[4].text(),/Итого за включённые работы, ₽";400,00/);assert.deepEqual(await real.exportBackup(7),baseline);
   click('Счёт');hold=true;gate=new Promise<void>(ok=>{release=ok;});click('Скачать CSV');await until(()=>reads===6);store=other;shown=replacement;render();store=proxy;shown=order;render();release();await until(()=>!button('Закрыть')?.props.disabled);assert.equal(downloads.length,5,'No output after A→B→A');assert.ok(button('Обновить предпросмотр'));
-  hold=false;click('Обновить предпросмотр');hold=true;gate=new Promise<void>(ok=>{release=ok;});click('Скачать XLSX');await until(()=>reads===7);await real.restoreBackup(archiveB,await real.previewBackup(archiveB));const restored=await real.exportBackup(3);release();await until(()=>has('Актуальность документа не подтверждена')&&!!button('Обновить предпросмотр')&&!button('Закрыть')?.props.disabled);assert.equal(downloads.length,5);
-  hold=false;click('Обновить предпросмотр');click('Скачать XLSX');await until(()=>downloads.length===6&&has('XLSX сформирован'));assert.ok((await inspect(5))[0].some(r=>r[0]==='Заказ'&&r[1]==='QA История B'));assert.deepEqual(await real.exportBackup(3),restored);assert.deepEqual(await other.exportBackup(3),archiveB);
+  hold=false;click('Обновить предпросмотр');hold=true;gate=new Promise<void>(ok=>{release=ok;});click('Скачать XLSX');await until(()=>reads===7);await real.restoreBackup(archiveB,await real.previewBackup(archiveB));const restored=await real.exportBackup(7);release();await until(()=>has('Актуальность документа не подтверждена')&&!!button('Обновить предпросмотр')&&!button('Закрыть')?.props.disabled);assert.equal(downloads.length,5);
+  hold=false;click('Обновить предпросмотр');click('Скачать XLSX');await until(()=>downloads.length===6&&has('XLSX сформирован'));assert.ok((await inspect(5))[0].some(r=>r[0]==='Заказ'&&r[1]==='QA История B'));assert.deepEqual(await real.exportBackup(7),restored);assert.deepEqual(await other.exportBackup(7),archiveB);
   demo=true;render();assert.ok(!button('Скачать XLSX')&&!button('Скачать CSV'));
  }finally{URL.createObjectURL=oldCreate;URL.revokeObjectURL=oldRevoke;for(const s of slots)s.cleanup?.();Reflect.deleteProperty(globalThis,'window');Reflect.deleteProperty(globalThis,'document');real.close();other.close();}
 });

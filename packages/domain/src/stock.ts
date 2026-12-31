@@ -40,9 +40,10 @@ export type StockCommandV3=Omit<StockCommandV2,'action'>&{readonly action:StockA
 export type StockEventV3=Omit<StockEventV2,'action'>&{readonly action:StockActionV3;readonly lot?:StockLotEvidence};
 export type StockLedgerV3={readonly scope:StockScope;readonly events:readonly StockEventV3[]};
 export type StockActionV4=StockActionV3|StockCostEnable|StockCostChange;
-export type StockCommandV4=Omit<StockCommandV3,'action'>&{readonly action:StockActionV4;readonly cost?:StockCostEvidence};
-export type StockEventV4=Omit<StockEventV3,'action'>&{readonly action:StockActionV4;readonly cost?:StockCostEvidence};
+export type StockCommandV4=Omit<StockCommandV3,'action'>&{readonly action:StockActionV4;readonly cost?:StockCostEvidence;readonly executionDay?:string};
+export type StockEventV4=Omit<StockEventV3,'action'>&{readonly action:StockActionV4;readonly cost?:StockCostEvidence;readonly executionDay?:string};
 export type StockLedgerV4={readonly scope:StockScope;readonly events:readonly StockEventV4[]};
+export function stockReturnExecutionDay(event:StockEventV4):string|null{return event.action.type==='return'?event.executionDay??event.lot?.day??null:null;}
 
 export type StockReservation={
  readonly orderId:string;readonly lineId:string;readonly catalogVersion:number;readonly confirmSequence:number;
@@ -388,13 +389,14 @@ export function stockPurchaseBalancesAtV3(ledger:StockLedgerV3,points:readonly S
 
 type ProjectionV4={stock:ProjectionV3;cost:StockCostProjection|null};
 function normalizeV4(scope:StockScope,value:unknown):StockActionV4{return typeof value==='object'&&value!==null&&'type'in value&&(value.type==='cost_enable'||value.type==='cost_method')?normalizeStockCostAction(value):normalizeV3(scope,value);}
-function costFingerprint(scope:StockScope,opId:string,action:StockActionV4,lot?:StockLotEvidence,cost?:StockCostEvidence):string{return JSON.stringify([scope.businessId,scope.catalogId,scope.unit,opId,action,...(lot?[lot]:[]),...(cost?[{cost}]:[])]);}
+function costFingerprint(scope:StockScope,opId:string,action:StockActionV4,lot?:StockLotEvidence,cost?:StockCostEvidence,executionDay?:string):string{return JSON.stringify([scope.businessId,scope.catalogId,scope.unit,opId,action,...(lot?[lot]:[]),...(cost?[{cost}]:[]),...(executionDay?[{executionDay}]:[])]);}
+function returnExecutionDay(raw:{executionDay?:string},action:StockActionV4,lot?:StockLotEvidence):string|undefined{if(!Object.hasOwn(raw,'executionDay'))return undefined;if(action.type!=='return'||lot)throw Error('Дата физического возврата не согласована.');return stockCivilDay(raw.executionDay);}
 export function stockCommandFingerprintV4(scope:StockScope,command:StockCommandV4):string{
- const checked=scopeOf(scope);sameScope(checked,command);return costFingerprint(checked,id(command.opId),normalizeV4(checked,command.action),Object.hasOwn(command,'lot')?normalizeLotEvidence(command.lot,checked.unit):undefined,Object.hasOwn(command,'cost')?normalizeStockCostEvidence(command.cost):undefined);
+ const checked=scopeOf(scope);sameScope(checked,command);const action=normalizeV4(checked,command.action),lot=Object.hasOwn(command,'lot')?normalizeLotEvidence(command.lot,checked.unit):undefined;return costFingerprint(checked,id(command.opId),action,lot,Object.hasOwn(command,'cost')?normalizeStockCostEvidence(command.cost):undefined,returnExecutionDay(command,action,lot));
 }
 function commandV4(scope:StockScope,command:StockCommandV4){
- const hasLot=Object.hasOwn(command,'lot'),hasCost=Object.hasOwn(command,'cost');if(!exact(command,['businessId','catalogId','unit','opId','expectedRevision','action',...(hasLot?['lot']:[]),...(hasCost?['cost']:[])]))throw Error('Некорректная команда склада.');
- sameScope(scope,command);const opId=id(command.opId),expected=nonNegativeInteger(command.expectedRevision,'Версия склада'),action=normalizeV4(scope,command.action),lot=hasLot?normalizeLotEvidence(command.lot,scope.unit):undefined,cost=hasCost?normalizeStockCostEvidence(command.cost):undefined;return {opId,expected,action,lot,cost,key:costFingerprint(scope,opId,action,lot,cost)};
+ const hasLot=Object.hasOwn(command,'lot'),hasCost=Object.hasOwn(command,'cost');if(!exact(command,['businessId','catalogId','unit','opId','expectedRevision','action',...(hasLot?['lot']:[]),...(hasCost?['cost']:[]),...(Object.hasOwn(command,'executionDay')?['executionDay']:[])]))throw Error('Некорректная команда склада.');
+ sameScope(scope,command);const opId=id(command.opId),expected=nonNegativeInteger(command.expectedRevision,'Версия склада'),action=normalizeV4(scope,command.action),lot=hasLot?normalizeLotEvidence(command.lot,scope.unit):undefined,cost=hasCost?normalizeStockCostEvidence(command.cost):undefined;const executionDay=returnExecutionDay(command,action,lot);return {opId,expected,action,lot,cost,executionDay,key:costFingerprint(scope,opId,action,lot,cost,executionDay)};
 }
 function initializeCost(state:ProjectionV3,action:StockCostEnable):StockCostProjection{
  if(!state.aggregate.opened)throw Error('Сначала задайте начальный физический остаток.');
@@ -433,14 +435,14 @@ function reduceV4(state:ProjectionV4,scope:StockScope,action:StockActionV4,revis
 function replayV4(ledger:StockLedgerV4,observe?:(revision:number,state:ProjectionV4)=>void):ProjectionV4{
  if(!exact(ledger,['scope','events'])||!Array.isArray(ledger.events)||Object.keys(ledger.events).length!==ledger.events.length)throw Error('Некорректная история склада.');const scope=scopeOf(ledger.scope),state:ProjectionV4={stock:initializeV3(),cost:null};
  for(const [index,event] of ledger.events.entries()){
-  const hasLot=Object.hasOwn(event,'lot'),hasCost=Object.hasOwn(event,'cost');if(!exact(event,['opId','revision','fingerprint','action',...(hasLot?['lot']:[]),...(hasCost?['cost']:[])])||event.revision!==index+1)throw Error('Нарушена последовательность операций склада.');const opId=id(event.opId),action=normalizeV4(scope,event.action),lot=hasLot?normalizeLotEvidence(event.lot,scope.unit):undefined,cost=hasCost?normalizeStockCostEvidence(event.cost):undefined,key=costFingerprint(scope,opId,action,lot,cost);if(state.stock.aggregate.operations.has(opId)||event.fingerprint!==key)throw Error('История операций склада не согласована.');reduceV4(state,scope,action,event.revision,opId,lot,cost);state.stock.aggregate.operations.set(opId,key);observe?.(event.revision,state);
+  const hasLot=Object.hasOwn(event,'lot'),hasCost=Object.hasOwn(event,'cost');if(!exact(event,['opId','revision','fingerprint','action',...(hasLot?['lot']:[]),...(hasCost?['cost']:[]),...(Object.hasOwn(event,'executionDay')?['executionDay']:[])])||event.revision!==index+1)throw Error('Нарушена последовательность операций склада.');const opId=id(event.opId),action=normalizeV4(scope,event.action),lot=hasLot?normalizeLotEvidence(event.lot,scope.unit):undefined,cost=hasCost?normalizeStockCostEvidence(event.cost):undefined,key=costFingerprint(scope,opId,action,lot,cost,returnExecutionDay(event,action,lot));if(state.stock.aggregate.operations.has(opId)||event.fingerprint!==key)throw Error('История операций склада не согласована.');reduceV4(state,scope,action,event.revision,opId,lot,cost);state.stock.aggregate.operations.set(opId,key);observe?.(event.revision,state);
  }
  return state;
 }
 export function applyStockCommandV4(ledger:StockLedgerV4,command:StockCommandV4):StockLedgerV4{
- const state=replayV4(ledger),scope=scopeOf(ledger.scope),{opId,expected,action,lot,cost,key}=commandV4(scope,command),previous=state.stock.aggregate.operations.get(opId);
+ const state=replayV4(ledger),scope=scopeOf(ledger.scope),{opId,expected,action,lot,cost,executionDay,key}=commandV4(scope,command),previous=state.stock.aggregate.operations.get(opId);
  if(previous!==undefined){if(previous!==key)throw Error('Идентификатор операции склада уже занят другими данными.');return ledger;}
- if(expected!==ledger.events.length)throw Error('Версия склада изменилась. Проверьте текущие данные.');const revision=positiveInteger(ledger.events.length+1,'Версия склада');reduceV4(state,scope,action,revision,opId,lot,cost);return {scope,events:[...ledger.events,{opId,revision,fingerprint:key,action,...(lot?{lot}:{}),...(cost?{cost}:{})}]};
+ if(expected!==ledger.events.length)throw Error('Версия склада изменилась. Проверьте текущие данные.');const revision=positiveInteger(ledger.events.length+1,'Версия склада');reduceV4(state,scope,action,revision,opId,lot,cost);return {scope,events:[...ledger.events,{opId,revision,fingerprint:key,action,...(lot?{lot}:{}),...(cost?{cost}:{}),...(executionDay?{executionDay}:{})}]};
 }
 /** Plan evidence before a new operation. Explicit actual cost is only allowed
  * on an acquisition, never on a consumption, return, or administrative event.

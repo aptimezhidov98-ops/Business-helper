@@ -17,7 +17,7 @@ test('purchase uses actual combined direct/material approved demand once per ID,
   const snapshot=await f.s.readLocalStockDirectory(),shared=snapshot.rows.find(r=>r.item.id==='shared')!;
   assert.deepEqual([shared.summary!.outstandingMilli,shared.summary!.reservedMilli,shared.summary!.shortMilli],[8000,5000,3000]);
   assert.deepEqual(shared.summary!.reservations.map(r=>['kind'in r?r.kind:'direct',r.outstandingMilli]),[['direct',4000],['material',4000]]);
-  const before=await f.s.exportBackup(4),doc=buildPurchaseDocument(snapshot);
+  const before=await f.s.exportBackup(7),doc=buildPurchaseDocument(snapshot);
   assert.deepEqual(doc.rows.map(r=>r.catalogId).sort(),['free','other','reserved','shared']);
   assert.deepEqual(doc.rows.find(r=>r.catalogId==='shared'),{catalogId:'shared',name:'Крепёж',active:true,unit:'piece',catalogRevision:0,ledgerRevision:2,outstandingMilli:8000,reservedMilli:5000,shortMilli:3000,unitCost:10000,needCost:80000,purchaseCost:30000});
   assert.equal(doc.rows.find(r=>r.catalogId==='other')!.active,false);assert.equal(doc.rows.find(r=>r.catalogId==='other')!.purchaseCost,null);assert.equal(doc.rows.find(r=>r.catalogId==='reserved')!.purchaseCost,0);
@@ -29,7 +29,7 @@ test('purchase uses actual combined direct/material approved demand once per ID,
   const xlsx=await openDirectoryXlsx(exportPurchaseXlsx(doc));assert.deepEqual(xlsx.visibleSheets,['Итоги','Позиции']);const table=xlsx.readSheet('Позиции');assert.equal(table.issues.length,0);
   const r=table.rows.find(row=>row[0]==='shared')!;assert.equal(r[1],'Крепёж');assert.deepEqual(r.slice(4,10),['8','5','3','100','800','300']);
   const other=table.rows.find(row=>row[0]==='other')!;assert.equal(other[1],'Крепёж');assert.equal(other.at(-1),'Неизвестно');assert.equal(table.rows.find(row=>row[0]==='reserved')!.at(-1),'0');
-  assert.deepEqual(await f.s.exportBackup(4),before);
+  assert.deepEqual(await f.s.exportBackup(7),before);
   await f.intake();const next=await readPurchaseDocument(f.s,'biz','QA Закупка');
   assert.equal(next.rows.find(r=>r.catalogId==='shared')!.shortMilli,1000);assert.equal(next.purchaseTotal.known,10000);assert.equal(purchaseDocumentCurrent(doc,next),false);
   const {revision,unitPrice,...input}=f.shared;await f.peer.updateLocalCatalogItem({...input,unitCost:15000},revision,'new-cost');

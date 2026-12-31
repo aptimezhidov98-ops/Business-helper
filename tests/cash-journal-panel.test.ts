@@ -12,7 +12,7 @@ import {createWorkspace} from '../packages/domain/src/workspace.ts';
 import {localOrderDate} from '../apps/web/src/order-view.ts';
 import type {CashCommand} from '../packages/domain/src/cash.ts';
 
-const urls=['FinancePanel','CashJournalPanel','PlanningSaveControl'].map(name=>new URL('../apps/web/src/'+name+'.tsx',import.meta.url)),codes=new Map(await Promise.all(urls.map(async url=>[url.href,(await transformWithOxc(await readFile(url,'utf8'),fileURLToPath(url),{jsx:{runtime:'automatic'}})).code] as const)));
+const urls=['FinancePanel','CashJournalPanel','PlanningSaveControl','AnalyticsPanel'].map(name=>new URL('../apps/web/src/'+name+'.tsx',import.meta.url)),codes=new Map(await Promise.all(urls.map(async url=>[url.href,(await transformWithOxc(await readFile(url,'utf8'),fileURLToPath(url),{jsx:{runtime:'automatic'}})).code] as const)));
 async function loadPanel(){
  const hooks=registerHooks({resolve(specifier,context,next){return codes.has(context.parentURL??'')&&specifier==='react'?{url:import.meta.url,shortCircuit:true}:next(specifier,context);},load(u,context,next){const code=codes.get(u);return code!==undefined?{format:'module',source:code,shortCircuit:true}:next(u,context);}});
  try{return (await import('../apps/web/src/FinancePanel.tsx')).FinancePanel;}finally{hooks.deregister();}
@@ -48,7 +48,7 @@ test('actual Finance route: manual dated movements, transfer and reversal; lost 
  await real.updateState(w=>createWorkspace(w,'biz','QA','universal'));
  let order=await real.createLocalOrder({businessId:'biz',id:'order',title:'QA Заказ',lines:[{id:'one',label:'Работа',unit:'service',quantityMilli:10000,unitPrice:10000,unitCost:12000}]},'create');
  for(const action of [{type:'confirm'},{type:'receive',amount:50000},{type:'fulfill_line',lineId:'one',quantityMilli:4000},{type:'cancel_all'},{type:'refund',amount:10000}] as const)order=await real.applyLocalOrder({businessId:'biz',orderId:order.id,expectedRevision:order.revision,opId:'order-'+order.revision,action});
- const before=await real.exportBackup(3);
+ const before=await real.exportBackup(7);
  let calls=0,reviews=0,attempt:CashCommand|null=null,interaction=false,scope='biz';
  const proxy:LocalStore={...real,applyLocalCashMovement:async command=>{calls++;const result=await real.applyLocalCashMovement(command);if(calls===1){attempt=command;throw Error('QA lost acknowledgment');}return result;},reviewLocalCashMovement:async command=>{reviews++;assert.deepEqual(command,attempt);return real.reviewLocalCashMovement(command);}};
  const other=await openLocalStore(new IDBFactory(),'other-cash');await other.updateState(w=>createWorkspace(w,'other','Other','universal'));let store=proxy,parentBusy=false;
@@ -71,10 +71,10 @@ test('actual Finance route: manual dated movements, transfer and reversal; lost 
   const reverse=nodes(expenseCard.props.children).find(n=>n.type==='button'&&text(n.props.children)==='Сторнировать');assert.ok(reverse);(reverse.props.onClick as ()=>void)();render();
   change('Фактическая дата','input','2027-01-05');change('Причина / примечание','textarea','Ошибка');submit();await until(()=>has('Сторнировано')&&has('Исправляет запись #2')&&button('Добавить доход')?.props.disabled===false);
   const actual=await real.readLocalCashJournal();assert.equal(actual.revision,4);assert.deepEqual([actual.totals.income,actual.totals.expense,actual.totals.net],[100000,0,100000]);assert.deepEqual(actual.totals.reversedIds,[''+actual.rows[1].id]);assert.equal(calls,4);
-  const after=await real.exportBackup(3);assert.deepEqual({...after,cashMovements:undefined},{...before,cashMovements:undefined});
+  const after=await real.exportBackup(7);assert.deepEqual({...after,cashMovements:undefined},{...before,cashMovements:undefined});
   click('К финансам по заказам');await until(()=>has('500,00 ₽')&&has('100,00 ₽')&&button('Движения вне заказов')?.props.disabled===false);assert.ok(!has('Доход QA'));
   click('Движения вне заказов');await until(()=>button('Добавить доход')?.props.disabled===false);click('Добавить доход');change('Сумма, ₽','input','99');
   const old=visible.find(n=>n.type==='form')!.props.onSubmit as (e:unknown)=>void;
-  scope='other';store=other;render();scope='biz';store=proxy;render();await until(()=>button('Движения вне заказов')?.props.disabled===false);old({preventDefault(){}});await tick();render();assert.equal(calls,4);assert.deepEqual(await real.exportBackup(3),after);assert.equal((await other.readLocalCashJournal()).revision,0);
+  scope='other';store=other;render();scope='biz';store=proxy;render();await until(()=>button('Движения вне заказов')?.props.disabled===false);old({preventDefault(){}});await tick();render();assert.equal(calls,4);assert.deepEqual(await real.exportBackup(7),after);assert.equal((await other.readLocalCashJournal()).revision,0);
  }finally{if(childHost)dispose(childHost);dispose(parentHost);Reflect.deleteProperty(globalThis,'window');real.close();peer.close();other.close();}
 });

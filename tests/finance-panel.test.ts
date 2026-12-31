@@ -14,7 +14,7 @@ import {ORDER_CHANNEL} from '../apps/web/src/order-view.ts';
 import type {OrderAction} from '../packages/domain/src/orders.ts';
 
 // Real TSX handlers, lightweight hook host; fake-IDB, not native browser.
-async function loadPanel(){const urls=[new URL('../apps/web/src/FinancePanel.tsx',import.meta.url),new URL('../apps/web/src/PlanningSaveControl.tsx',import.meta.url),new URL('../apps/web/src/CashJournalPanel.tsx',import.meta.url)],codes=new Map(await Promise.all(urls.map(async url=>[url.href,(await transformWithOxc(await readFile(url,'utf8'),fileURLToPath(url),{jsx:{runtime:'automatic'}})).code] as const)));
+async function loadPanel(){const urls=[new URL('../apps/web/src/FinancePanel.tsx',import.meta.url),new URL('../apps/web/src/PlanningSaveControl.tsx',import.meta.url),new URL('../apps/web/src/CashJournalPanel.tsx',import.meta.url),new URL('../apps/web/src/AnalyticsPanel.tsx',import.meta.url)],codes=new Map(await Promise.all(urls.map(async url=>[url.href,(await transformWithOxc(await readFile(url,'utf8'),fileURLToPath(url),{jsx:{runtime:'automatic'}})).code] as const)));
  const hooks=registerHooks({resolve(specifier,context,next){return codes.has(context.parentURL??'')&&specifier==='react'?{url:import.meta.url,shortCircuit:true}:next(specifier,context);},load(u,context,next){const code=codes.get(u);return code!==undefined?{format:'module',source:code,shortCircuit:true}:next(u,context);}});try{return (await import('../apps/web/src/FinancePanel.tsx')).FinancePanel;}finally{hooks.deregister();}}
 type Slot={value?:unknown;deps?:readonly unknown[];cleanup?:()=>void};let slots:Slot[]=[],index=0,effects:(()=>void)[]=[];
 function slot():Slot{return slots[index++]??(slots[index-1]={});}
@@ -51,11 +51,11 @@ async function fixture(){const Panel=await loadPanel(),factory=new IDBFactory(),
 test('FinancePanel fresh export reads actual latest persisted order, never writes, and displays cash versus margins',async()=>{
  const f=await fixture();try{
   await until(()=>has('По сохранённым заказам')&&metric('Получено')==='500,00 ₽'&&metric('Стоимость выполненного')==='0,00 ₽'&&button('Скачать CSV')?.props.disabled===false);assert.equal(f.downloads(),0);
-  await f.apply({type:'fulfill_line',lineId:'one',quantityMilli:4000});await f.apply({type:'cancel_all'});const before=await f.real.exportBackup(3);
+  await f.apply({type:'fulfill_line',lineId:'one',quantityMilli:4000});await f.apply({type:'cancel_all'});const before=await f.real.exportBackup(7);
   click('Скачать CSV');await until(()=>f.downloads()===1&&metric('Стоимость выполненного')==='400,00 ₽'&&metric('Нужно вернуть')==='100,00 ₽'&&metric('Расчётная маржа')==='−80,00 ₽');
-  const csv=await f.blob()!.text();assert.match(csv,/"'=QA"/);assert.match(csv,/;400,00;500,00;0,00;500,00;0,00;100,00;400,00;480,00;-80,00/);assert.doesNotMatch(csv,/PRIVATE NOTE/);assert.deepEqual(await f.real.exportBackup(3),before);
+  const csv=await f.blob()!.text();assert.match(csv,/"'=QA"/);assert.match(csv,/;400,00;500,00;0,00;500,00;0,00;100,00;400,00;480,00;-80,00/);assert.doesNotMatch(csv,/PRIVATE NOTE/);assert.deepEqual(await f.real.exportBackup(7),before);
   await f.apply({type:'refund',amount:10000});f.notify(ORDER_CHANNEL,{businessId:'biz'});await until(()=>metric('Получено за вычетом возвратов')==='400,00 ₽'&&metric('Возвращено деньгами')==='100,00 ₽'&&metric('Нужно вернуть')==='0,00 ₽'&&metric('Расчётная маржа')==='−80,00 ₽'&&button('Скачать CSV')?.props.disabled===false);assert.equal(f.downloads(),1);
-  const after=await f.real.exportBackup(3);f.focus();await until(()=>button('Скачать CSV')?.props.disabled===false);assert.deepEqual(await f.real.exportBackup(3),after);
+  const after=await f.real.exportBackup(7);f.focus();await until(()=>button('Скачать CSV')?.props.disabled===false);assert.deepEqual(await f.real.exportBackup(7),after);
  }finally{f.close();}
 });
 test('FinancePanel loses old export authority on refresh/context/restore, never displays false zero or reads demo',async()=>{
@@ -79,10 +79,10 @@ test('actual FinancePanel preview/PDF/print/XLSX attest same fresh all-time repo
   const save=visible.find(n=>typeof n.type==='function'&&n.type.name==='PlanningSaveControl');assert.ok(save);const args=save.props.input as import('../apps/web/src/saved-report-document.ts').PlanningDocument;assert.equal(args.kind,'finance');if(args.kind==='finance')assert.equal(args.document.text,first);const lease=(save.props.begin as ()=>{valid():boolean;end():void}|null)();assert.ok(lease);assert.ok(lease.valid());render();assert.ok(button('Скачать PDF')?.props.disabled);lease.end();render();
   assert.match(first,/Получено: 500,00 ₽/);assert.match(first,/Нужно вернуть: 100,00 ₽/);assert.match(first,/Расчётная маржа: -80,00 ₽/);assert.doesNotMatch(first,/PRIVATE NOTE/);
   const oldPdf=button('Скачать PDF')!.props.onClick as ()=>void;
-  const before=await f.real.exportBackup(3);
+  const before=await f.real.exportBackup(7);
   const firstPdf=button('Скачать PDF')!.props.onClick as ()=>void;firstPdf();firstPdf();await until(()=>f.downloads()===1&&has('PDF сформирован'));
   const contents=readPdfText(new Uint8Array(await f.blob()!.arrayBuffer())).text;assert.match(contents,/Нужно вернуть: 100,00 ₽/);assert.match(contents,/Стоимость выполненного: 400,00 ₽/);assert.match(contents,/Расчётная маржа: -80,00 ₽/);assert.doesNotMatch(contents,/PRIVATE NOTE/);
-  assert.deepEqual(await f.real.exportBackup(3),before);
+  assert.deepEqual(await f.real.exportBackup(7),before);
   click('Закрыть');render();click('Предпросмотр отчёта');render();
   oldPdf();await tick();render();assert.equal(f.fontReads(),1,'closed preview callback must stay retired after reopening the exact report');
   await f.apply({type:'refund',amount:10000});
@@ -95,14 +95,14 @@ test('actual FinancePanel preview/PDF/print/XLSX attest same fresh all-time repo
   click('Скачать XLSX');await until(()=>f.downloads()===2&&has('XLSX сформирован'));
   const {openDirectoryXlsx}=await import('../apps/web/src/directory-xlsx.ts');
   const book=await openDirectoryXlsx(new Uint8Array(await f.blob()!.arrayBuffer()));assert.deepEqual(book.visibleSheets,['Итоги','Заказы']);assert.ok(book.readSheet('Заказы').rows.some(row=>row[0]==='order'&&row.at(-1)==='-80'));
-  const after=await f.real.exportBackup(3);
+  const after=await f.real.exportBackup(7);
   const oldCsv=button('Скачать CSV')!.props.onClick as ()=>void;f.holdFont();const fontReads=f.fontReads();click('Скачать PDF');await until(()=>f.fontReads()>fontReads);
   f.context('other');render();f.context('biz');render();f.releaseFont();await until(()=>metric('Получено')==='500,00 ₽'&&button('Скачать CSV')?.props.disabled===false);
-  oldCsv();await tick();render();assert.equal(f.downloads(),2);assert.equal(f.printedCount(),1);assert.deepEqual(await f.real.exportBackup(3),after);
+  oldCsv();await tick();render();assert.equal(f.downloads(),2);assert.equal(f.printedCount(),1);assert.deepEqual(await f.real.exportBackup(7),after);
   click('Предпросмотр отчёта');render();await f.peer.updateState(s=>({...s,workspace:{...s.workspace!,name:'Новое имя'}}));
   click('Скачать PDF');await until(()=>has('Данные отчёта не подтверждены')&&!preview());assert.equal(f.downloads(),2);
   f.name('Новое имя');await until(()=>button('Скачать CSV')?.props.disabled===false);click('Предпросмотр отчёта');render();assert.match(text(preview()!.props.children),/Бизнес: Новое имя/);
-  const backup=await f.peer.exportBackup(3);await f.peer.restoreBackup(backup,await f.peer.previewBackup(backup));
+  const backup=await f.peer.exportBackup(7);await f.peer.restoreBackup(backup,await f.peer.previewBackup(backup));
   click('Скачать PDF');await until(()=>has('Данные отчёта не подтверждены')&&!preview());assert.equal(f.downloads(),2);
  }finally{f.close();}
 });
@@ -114,10 +114,10 @@ test('actual FinancePanel branded preview, report CSV and decoded print use one 
  try{
   await f.apply({type:'fulfill_line',lineId:'one',quantityMilli:4000});await f.apply({type:'cancel_all'});const v1=documentTemplate((await f.real.saveLocalDocumentTemplate(base,draft)).state.workspace!);f.notify('business-helper-local',{revision:2});await until(()=>metric('Нужно вернуть')==='100,00 ₽'&&button('Предпросмотр отчёта')?.props.disabled===false);
   click('Предпросмотр отчёта');render();assert.match(text(preview()!.props.children),/Версия оформления: 1/);assert.ok(visible.some(n=>n.type==='img'&&(n.props.src as string).startsWith('data:image/png')));
-  host.holdLogo();click('Печать');await until(()=>host.logoDecodes()===1);await f.peer.saveLocalDocumentTemplate(v1,{...draft,requisites:'ИНН новый'});const changed=await f.real.exportBackup(3);host.releaseLogo();await until(()=>!preview()&&has('Данные изменились'));assert.equal(host.frames.length,0);
+  host.holdLogo();click('Печать');await until(()=>host.logoDecodes()===1);await f.peer.saveLocalDocumentTemplate(v1,{...draft,requisites:'ИНН новый'});const changed=await f.real.exportBackup(7);host.releaseLogo();await until(()=>!preview()&&has('Данные изменились'));assert.equal(host.frames.length,0);
   click('Предпросмотр отчёта');render();assert.match(text(preview()!.props.children),/Версия оформления: 2/);click('Печать');await until(()=>host.frames[0]?.printCalls===1&&has('Печать запрошена'));assert.ok(host.frames[0].target.body.children.some(e=>e.tag==='img'&&e.complete));assert.match(host.text(host.frames[0].target.body),/Расчётная маржа: -80,00 ₽/);
   click('CSV отчёта');await until(()=>f.downloads()===1&&has('CSV сформирован'));const report=await f.blob()!.text();assert.match(report,/"Версия оформления";2/);assert.match(report,/"'=QA Финансы"/);assert.match(report,/"Расчётная маржа";-80,00;-80,00;0/);
-  click('Скачать CSV');await until(()=>f.downloads()===2&&has('CSV сформирован'));const raw=await f.blob()!.text();assert.doesNotMatch(raw,/Версия оформления|ИНН новый/);assert.match(raw,/;-80,00/);assert.deepEqual(await f.real.exportBackup(3),changed);
+  click('Скачать CSV');await until(()=>f.downloads()===2&&has('CSV сформирован'));const raw=await f.blob()!.text();assert.doesNotMatch(raw,/Версия оформления|ИНН новый/);assert.match(raw,/;-80,00/);assert.deepEqual(await f.real.exportBackup(7),changed);
  }finally{host.releaseLogo();f.close();}
 });
 
@@ -134,15 +134,20 @@ test('FinancePanel explicit monetary report uses applied period, retires old pre
   await until(()=>has('2027-01-03 — 2027-01-03')&&has('Итог изменения денежных средств · 200,00 ₽')&&button('Предпросмотр отчёта')?.props.disabled===false);
   click('Предпросмотр отчёта');render();assert.match(text(preview()!.props.children),/Сторнирование расхода/);
   const oldPdf=button('Скачать PDF')!.props.onClick as ()=>void;setDate('Конец периода','2027-01-02');assert.equal(preview(),undefined);click('Применить период');render();assert.ok(has('Начало периода не может быть позже конца'));oldPdf();await tick();assert.equal(f.downloads(),0);
-  setDate('Конец периода','2027-01-03');click('Применить период');await until(()=>button('Предпросмотр отчёта')?.props.disabled===false);click('Предпросмотр отчёта');render();const saved=await f.real.exportBackup(3);
+  setDate('Конец периода','2027-01-03');click('Применить период');await until(()=>button('Предпросмотр отчёта')?.props.disabled===false);click('Предпросмотр отчёта');render();const saved=await f.real.exportBackup(7);
   await add('peer-income',manual('income','2027-01-03',10000));click('Скачать PDF');await until(()=>has('Откройте актуальный предпросмотр')&&!preview());assert.equal(f.downloads(),0);
   click('Предпросмотр отчёта');render();assert.match(text(preview()!.props.children),/Итог изменения денежных средств · 300,00 ₽/);assert.doesNotMatch(text(preview()!.props.children),/PRIVATE /);
   click('Печать');await until(()=>f.printedCount()===1&&has('Печать запрошена'));assert.equal(f.printed(),text(preview()!.props.children));
   click('CSV отчёта');await until(()=>f.downloads()===1&&has('CSV сформирован'));assert.match(await f.blob()!.text(),/2027-01-03/);
   click('CSV заказов (всё время)');await until(()=>f.downloads()===2&&has('CSV сформирован'));const oldCsv=await f.blob()!.text();assert.doesNotMatch(oldCsv,/2027-01-03|Денежные движения/);assert.match(oldCsv,/;500,00;100,00;400,00;/);
-  const now=await f.real.exportBackup(3);assert.deepEqual(now.orders,saved.orders);assert.deepEqual(now.stockLedgers,saved.stockLedgers);assert.equal(now.cashMovements?.length,(saved.cashMovements?.length??0)+1);
+  const now=await f.real.exportBackup(7);assert.deepEqual(now.orders,saved.orders);assert.deepEqual(now.stockLedgers,saved.stockLedgers);assert.equal(now.cashMovements?.length,(saved.cashMovements?.length??0)+1);
   click('Отчёт по заказам');await until(()=>button('Денежный отчёт')?.props.disabled===false&&metric('Получено')==='500,00 ₽');click('Предпросмотр отчёта');render();assert.match(text(preview()!.props.children),/Финансовый отчёт по заказам/);assert.doesNotMatch(text(preview()!.props.children),/Сторнирование расхода/);
   oldPdf();await tick();assert.equal(f.downloads(),2);
-  click('Денежный отчёт');await until(()=>button('Предпросмотр отчёта')?.props.disabled===false);click('Предпросмотр отчёта');render();f.holdFont();const fontReads=f.fontReads();click('Скачать PDF');await until(()=>f.fontReads()>fontReads);f.context('other');render();f.context('biz');render();f.releaseFont();await until(()=>button('Денежный отчёт')?.props.disabled===false&&metric('Получено')==='500,00 ₽');assert.equal(f.downloads(),2);assert.deepEqual(await f.real.exportBackup(3),now);
+  click('Денежный отчёт');await until(()=>button('Предпросмотр отчёта')?.props.disabled===false);click('Предпросмотр отчёта');render();f.holdFont();const fontReads=f.fontReads();click('Скачать PDF');await until(()=>f.fontReads()>fontReads);f.context('other');render();f.context('biz');render();f.releaseFont();await until(()=>button('Денежный отчёт')?.props.disabled===false&&metric('Получено')==='500,00 ₽');assert.equal(f.downloads(),2);assert.deepEqual(await f.real.exportBackup(7),now);
  }finally{f.releaseFont();f.close();}
+});
+
+test('Finance opens isolated analytics without retiring the existing report or invoking retained CSV export',async()=>{
+ const f=await fixture();try{await until(()=>!!button('Аналитика')&&!button('Аналитика')!.props.disabled);const stale=button('Скачать CSV')!;click('Аналитика');render();const {AnalyticsPanel}=await import('../apps/web/src/AnalyticsPanel.tsx'),child=visible.find(v=>v.type===AnalyticsPanel);assert.ok(child);(stale.props.onClick as ()=>void)();await tick();assert.equal(f.downloads(),0);(child.props.onBack as ()=>void)();await until(()=>!!button('Скачать CSV')&&!button('Скачать CSV')!.props.disabled);assert.equal(f.downloads(),0);
+ }finally{f.close();}
 });

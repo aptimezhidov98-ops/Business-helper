@@ -33,13 +33,13 @@ test('estimate CSV preserves exact sub-unit reserve, huge amounts, unknown rates
 });
 test('purchase CSV reflects actual direct+material reserve, shortage and known totals, unknown vs zero, no mutation or re-rounding',async()=>{
  assert.ok(lib);const f=await purchaseFixture();try{
-  const before=await f.s.exportBackup(4),doc=buildPurchaseDocument(await f.s.readLocalStockDirectory()),rows=parsed(lib.exportPurchaseCsv(doc));
+  const before=await f.s.exportBackup(7),doc=buildPurchaseDocument(await f.s.readLocalStockDirectory()),rows=parsed(lib.exportPurchaseCsv(doc));
   assert.equal(row(rows,'Бизнес')[1],'QA Закупка');assert.equal(row(rows,'Товаров без складского учёта')[1],'1');assert.ok(rows.some(r=>r.includes('Потребность вне складского учёта неизвестна.')));
   assert.deepEqual(row(rows,"'shared").slice(1),['Крепёж','Активная','шт.','8','5','3','100,00','800,00','300,00']);
   assert.deepEqual(row(rows,"'other").slice(1),['Крепёж','Неактивная','шт.','2','0','2','Неизвестно','Неизвестно','Неизвестно']);
   assert.deepEqual(row(rows,"'reserved").slice(4),['2','2','0','Неизвестно','Неизвестно','0,00']);assert.deepEqual(row(rows,"'free").slice(4),['1,25','0','1,25','0,00','0,00','0,00']);
   assert.deepEqual(row(rows,'Оценка всей оставшейся потребности').slice(1),['Неизвестно','800,00','2']);assert.deepEqual(row(rows,'Оценка к закупке').slice(1),['Неизвестно','300,00','1']);
-  assert.doesNotMatch(JSON.stringify(rows),/Закрытые работы|Без учёта/);assert.deepEqual(await f.s.exportBackup(4),before);
+  assert.doesNotMatch(JSON.stringify(rows),/Закрытые работы|Без учёта/);assert.deepEqual(await f.s.exportBackup(7),before);
   const special={...doc,businessName:'=Бизнес',rows:[{...doc.rows[0],catalogId:'0007',name:'@Товар'}]};const specialRows=parsed(lib.exportPurchaseCsv(special));assert.equal(row(specialRows,'Бизнес')[1],"'=Бизнес");assert.equal(row(specialRows,"'0007")[1],"'@Товар");
   const allUnknown={...doc,rows:[doc.rows.find(r=>r.catalogId==='other')!],needTotal:{value:null,known:0,unknownRows:1},purchaseTotal:{value:null,known:0,unknownRows:1}};assert.deepEqual(row(parsed(lib.exportPurchaseCsv(allUnknown)),'Оценка к закупке').slice(1),['Неизвестно','Нет известных значений','1']);
   await f.intake();const next=await readPurchaseDocument(f.s,'biz','QA Закупка');assert.equal(row(parsed(lib.exportPurchaseCsv(next)),"'shared")[6],'1');

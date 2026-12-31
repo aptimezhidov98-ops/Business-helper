@@ -12,17 +12,17 @@ const withoutRevision=<T extends {workspaceRevision:number}>(value:T)=>{const {w
 test('thresholds are informational after allocations; formats 4 and 3 retain independent stock and order bytes; malformed, off and equality',async()=>{
  const {s,peer,intake}=await purchaseFixture();
  try{
-  const initial=await s.exportBackup(4),snapshot=await s.readLocalStockDirectory(),purchase=buildPurchaseDocument(snapshot);
+  const initial=await s.exportBackup(7),snapshot=await s.readLocalStockDirectory(),purchase=buildPurchaseDocument(snapshot);
   assert.equal(initial.state.workspace?.stockMinimums,undefined);assert.equal(snapshot.rows.some(belowStockMinimum),false);
   const shared=await command(s,'shared','2'),free=await command(s,'free','0,125');
   await s.setLocalStockMinimum(shared);const after=await s.readLocalStockDirectory(),row=after.rows.find(r=>r.item.id==='shared')!;
   assert.equal(row.summary!.physicalMilli,5000);assert.equal(row.summary!.reservedMilli,5000);assert.equal(row.summary!.availableMilli,0);assert.equal(row.minimumMilli,2000);assert.equal(belowStockMinimum(row),true);
   assert.deepEqual(withoutRevision(buildPurchaseDocument(after)),withoutRevision(purchase));
-  const full=await s.exportBackup(4);for(const field of ['orders','orderOperations','directoryRecords','directoryOperations','stockLedgers','costingVersions'] as const)assert.deepEqual(full[field],initial[field]);
+  const full=await s.exportBackup(7);for(const field of ['orders','orderOperations','directoryRecords','directoryOperations','stockLedgers','costingVersions'] as const)assert.deepEqual(full[field],initial[field]);
   assert.deepEqual(full.state.workspace?.stockMinimums,[{catalogId:'shared',minimumMilli:2000}]);assert.deepEqual(validateBackup(full),full);
   const invalidCases:StockMinimumCommand[]=[{...shared,expectedWorkspaceRevision:after.workspaceRevision,minimumMilli:-1},{...shared,expectedWorkspaceRevision:after.workspaceRevision,minimumMilli:1001},{...shared,expectedWorkspaceRevision:after.workspaceRevision,minimumMilli:Number.MAX_SAFE_INTEGER+1},{...shared,expectedWorkspaceRevision:after.workspaceRevision,businessId:'elsewhere'},{...shared,expectedWorkspaceRevision:after.workspaceRevision,catalogId:'untracked'},{...shared,expectedWorkspaceRevision:after.workspaceRevision,unit:'kg'},{...shared,expectedWorkspaceRevision:after.workspaceRevision,expectedGeneration:1},{...shared,expectedWorkspaceRevision:after.workspaceRevision,expectedCatalogRevision:2}];
   for(const bad of invalidCases)await assert.rejects(s.setLocalStockMinimum(bad));
-  await assert.rejects(s.setLocalStockMinimum(free),/изменил/i);assert.deepEqual(await s.exportBackup(4),full);
+  await assert.rejects(s.setLocalStockMinimum(free),/изменил/i);assert.deepEqual(await s.exportBackup(7),full);
   await assert.rejects(command(s,'untracked','2'),/складской учёт/i);
   await s.setLocalStockMinimum(await command(s,'free','0,125'));assert.equal((await s.readLocalStockDirectory()).rows.find(r=>r.item.id==='free')?.minimumMilli,125);
   await intake(); // still all received pieces consumed by prior unmet need
@@ -30,7 +30,7 @@ test('thresholds are informational after allocations; formats 4 and 3 retain ind
   const current=await command(s,'shared','1');await peer.applyLocalStock({businessId:'biz',catalogId:'shared',unit:'piece',opId:'later-intake',expectedRevision:current.expectedLedgerRevision,action:{type:'intake',quantityMilli:3000}});
   await assert.rejects(s.setLocalStockMinimum(current),/изменил/i);
   const next=await s.readLocalStockDirectory(),available=next.rows.find(r=>r.item.id==='shared')!.summary!.availableMilli;assert.equal(available,2000);assert.equal(belowStockMinimum(next.rows.find(r=>r.item.id==='shared')!),false);
-  const before=await s.exportBackup(4),same=await s.setLocalStockMinimum(await command(s,'shared','2'));assert.equal(same.revision,before.revision);assert.deepEqual(await s.exportBackup(4),before);
+  const before=await s.exportBackup(7),same=await s.setLocalStockMinimum(await command(s,'shared','2'));assert.equal(same.revision,before.revision);assert.deepEqual(await s.exportBackup(7),before);
   await s.setLocalStockMinimum(await command(s,'shared',''));assert.equal((await s.readLocalStockDirectory()).rows.find(r=>r.item.id==='shared')?.minimumMilli,undefined);
  }finally{s.close();peer.close();}
 });

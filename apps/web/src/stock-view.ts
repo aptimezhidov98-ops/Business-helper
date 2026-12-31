@@ -89,7 +89,7 @@ export function prepareStockMovement(intent:StockMovementIntent,value:string,rea
 export function stockReceiptStatus(ledger:StockLedgerV4|null,command:StockCommandV4):'committed'|'absent'|'conflict'{
  if(!ledger)return 'absent';
  if(ledger.scope.businessId!==command.businessId||ledger.scope.catalogId!==command.catalogId||ledger.scope.unit!==command.unit)throw new Error('Операция относится к другому складу.');
- const receipt=ledger.events.find(event=>event.opId===command.opId);return !receipt?'absent':receipt.fingerprint===stockCommandFingerprintV4(ledger.scope,command.action.type==='return'&&!command.cost&&receipt.cost?{...command,cost:receipt.cost}:command)?'committed':'conflict';
+ const receipt=ledger.events.find(event=>event.opId===command.opId);return !receipt?'absent':receipt.fingerprint===stockCommandFingerprintV4(ledger.scope,command.action.type==='return'?{...command,...(!command.cost&&receipt.cost?{cost:receipt.cost}:{}),...(!command.executionDay&&receipt.executionDay?{executionDay:receipt.executionDay}:{})}:command)?'committed':'conflict';
 }
 export type PhysicalReturnIntent={readonly command:Omit<StockReturnCommand,'quantityMilli'>;readonly maxMilli:number;readonly expiry?:{day:string;lots:readonly StockLot[];legacyMilli:number}};
 export function capturePhysicalReturn(order:Order,snapshot:OrderStockSnapshot,lineId:string,opId:string):PhysicalReturnIntent{

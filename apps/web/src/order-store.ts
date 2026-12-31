@@ -7,7 +7,7 @@ import { snapshotClient,type ClientSnapshot } from '../../../packages/domain/src
 import { snapshotCatalogItem,type CatalogLineSnapshot } from '../../../packages/domain/src/catalog.ts';
 import { DIRECTORY_STORES,readValidatedDirectoryEntry } from './directory-store.ts';
 import {STOCK_STORE} from './stock-store.ts';
-import {inspectStockEvent,storedOrderFingerprint,type StoredOrderEvent,type StockLineBinding,type ExpectedStockEffect,type CatalogEvidence} from './order-stock.ts';
+import {executionAction,inspectStockEvent,storedOrderFingerprint,type StoredOrderEvent,type StockLineBinding,type ExpectedStockEffect,type CatalogEvidence} from './order-stock.ts';
 import type {MaterialEvidence} from './material-order.ts';
 import type {StockLedgerV4} from '../../../packages/domain/src/stock.ts';
 
@@ -104,7 +104,7 @@ function sameArchiveValue(value:unknown,wanted:unknown):boolean{
  return value===wanted;
 }
 function archiveEvent(value:unknown):boolean{
- if(!archiveObject(value,['businessId','orderId','opId','expectedRevision','action'],['stock'])||!archiveObject(value.action,['type'],['amount','lineId','quantityMilli','unitPrice','title','dueDate','notes','clientId','clientSnapshot','lines','materialPlan','material','archived','acknowledgedObligations','stage','prepayment','payment']))return false;
+ if(!archiveObject(value,['businessId','orderId','opId','expectedRevision','action'],['stock','executionDay'])||!archiveObject(value.action,['type'],['amount','lineId','quantityMilli','unitPrice','title','dueDate','notes','clientId','clientSnapshot','lines','materialPlan','material','archived','acknowledgedObligations','stage','prepayment','payment']))return false;
  const normalized=normalizeOrderAction(value.action as OrderAction);
  return sameArchiveValue(value.action,normalized);
 }
@@ -335,7 +335,7 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
      const v2=action.type==='confirm'?action.materialPlan!==undefined:order.materialPlan!==undefined&&['manufacture_line','fulfill_line','cancel_line','cancel_all'].includes(action.type);
      const hasStockEffect=v2||['fulfill_line','cancel_line','cancel_all'].includes(action.type)&&scope?.some(line=>line.mode==='tracked');
      if((hasStockEffect||checkArchive)&&!stockAccess)throw integrityError();
-     const withStock=stockAccess&&(action.type==='confirm'||hasStockEffect);
+     const withStock=stockAccess&&(action.type==='confirm'||hasStockEffect||executionAction(action));
      const needed={record,order,next,scope,command:normalized,receipt,repeated};
      function commit(value:OrderStockCommit|null){
       if(!value)throw integrityError();

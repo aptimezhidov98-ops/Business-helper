@@ -40,7 +40,7 @@ test('new recipe confirmation cannot bypass material reserve; production spends 
  assert.equal(issued.lines[0].fulfilledMilli,1000);assert.deepEqual([(await stock(s)).physicalMilli,(await stock(s)).reservedMilli],[680,300]);
  const canceled=await s.applyLocalOrder(cmd(issued,'cancel',{type:'cancel_all',material:{pins:[{catalogId:'flour',revision:3}],actual:[]}} as OrderAction));
  assert.equal(canceled.status,'partially_completed');assert.deepEqual([(await stock(s)).physicalMilli,(await stock(s)).reservedMilli],[680,0]);
- const end=await s.exportBackup(4);assert.deepEqual(await s.applyLocalOrder(manufacture),canceled);assert.deepEqual(await s.applyLocalOrder(confirmation),canceled);assert.deepEqual(await s.exportBackup(4),end);
+ const end=await s.exportBackup(7);assert.deepEqual(await s.applyLocalOrder(manufacture),canceled);assert.deepEqual(await s.applyLocalOrder(confirmation),canceled);assert.deepEqual(await s.exportBackup(7),end);
  await assert.rejects(s.applyLocalOrder({...manufacture,action:{...manufacture.action,material:actual(321,2)} as OrderAction}));s.close();
 });
 test('atomic mixed-SKU production rejects stale stock pin or second unavailable material and never writes partial order or stock',async()=>{
@@ -67,7 +67,7 @@ test('unmade fulfillment requires explicit actual including zero; cancel unmade 
  assert.equal(canceled.lines[0].unmadeCancelledMilli,1000);assert.equal((await stock(s)).reservedMilli,0);
  const delivered=await s.applyLocalOrder(cmd(canceled,'issue',{type:'fulfill_line',lineId:'cake',quantityMilli:1000,material:{pins:[],actual:[]}} as OrderAction));
  assert.equal(delivered.status,'partially_completed');assert.equal((await stock(s)).physicalMilli,1000);
- const archive=await s.exportBackup(4),target=await openLocalStore(new IDBFactory(),db);await target.restoreBackup(archive,await target.previewBackup(archive));assert.deepEqual(await target.readLocalOrder(order.id),delivered);assert.deepEqual(await target.readLocalStock('flour'),await s.readLocalStock('flour'));
+ const archive=await s.exportBackup(7),target=await openLocalStore(new IDBFactory(),db);await target.restoreBackup(archive,await target.previewBackup(archive));assert.deepEqual(await target.readLocalOrder(order.id),delivered);assert.deepEqual(await target.readLocalStock('flour'),await s.readLocalStock('flour'));
  const forged=structuredClone(archive) as any;forged.stockLedgers[0].events.pop();assert.throws(()=>validateBackup(forged));await assert.rejects(target.previewBackup(forged));s.close();target.close();
 });
 
@@ -119,14 +119,14 @@ test('old V7 with a genuinely V1 confirmed recipe and recovery slot upgrades wit
  await assert.rejects(openLocalStore(factory,db),/заблокировано/i);
  raw.close();await new Promise(resolve=>setTimeout(resolve,0));
  const accepted=await openLocalStore(factory,db),upgraded=await new Promise<IDBDatabase>((ok,no)=>{const r=factory.open(db);r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
- assert.equal(upgraded.version,21);assert.deepEqual(Array.from(upgraded.objectStoreNames).filter(n=>n!=='saved_documents'&&n!=='cash_movements'&&n!=='purchase_plan_versions'),names);assert.ok(upgraded.objectStoreNames.contains('saved_documents'));assert.ok(upgraded.objectStoreNames.contains('cash_movements'));assert.deepEqual(await snapshot(upgraded),oldRows);const empty=await new Promise<unknown[]>((ok,no)=>{const q=upgraded.transaction('saved_documents').objectStore('saved_documents').getAll();q.onsuccess=()=>ok(q.result);q.onerror=()=>no(q.error);});assert.deepEqual(empty,[]);const emptyCash=await new Promise<unknown[]>((ok,no)=>{const q=upgraded.transaction('cash_movements').objectStore('cash_movements').getAll();q.onsuccess=()=>ok(q.result);q.onerror=()=>no(q.error);});assert.deepEqual(emptyCash,[]);const emptyPlans=await new Promise<unknown[]>((ok,no)=>{const q=upgraded.transaction('purchase_plan_versions').objectStore('purchase_plan_versions').getAll();q.onsuccess=()=>ok(q.result);q.onerror=()=>no(q.error);});assert.deepEqual(emptyPlans,[]);upgraded.close();
+ assert.equal(upgraded.version,22);assert.deepEqual(Array.from(upgraded.objectStoreNames).filter(n=>n!=='saved_documents'&&n!=='cash_movements'&&n!=='purchase_plan_versions'),names);assert.ok(upgraded.objectStoreNames.contains('saved_documents'));assert.ok(upgraded.objectStoreNames.contains('cash_movements'));assert.deepEqual(await snapshot(upgraded),oldRows);const empty=await new Promise<unknown[]>((ok,no)=>{const q=upgraded.transaction('saved_documents').objectStore('saved_documents').getAll();q.onsuccess=()=>ok(q.result);q.onerror=()=>no(q.error);});assert.deepEqual(empty,[]);const emptyCash=await new Promise<unknown[]>((ok,no)=>{const q=upgraded.transaction('cash_movements').objectStore('cash_movements').getAll();q.onsuccess=()=>ok(q.result);q.onerror=()=>no(q.error);});assert.deepEqual(emptyCash,[]);const emptyPlans=await new Promise<unknown[]>((ok,no)=>{const q=upgraded.transaction('purchase_plan_versions').objectStore('purchase_plan_versions').getAll();q.onsuccess=()=>ok(q.result);q.onerror=()=>no(q.error);});assert.deepEqual(emptyPlans,[]);upgraded.close();
  await assert.rejects(new Promise<IDBDatabase>((ok,no)=>{const r=factory.open(db,7);r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)}),/version/i);
  assert.deepEqual(await accepted.readRestoreReserve(),draft);
  const old=(await accepted.readLocalOrder(order.id))!;assert.equal(old.materialPlan,undefined);assert.equal(old.confirmed,true);
  assert.deepEqual(await accepted.applyLocalOrder(oldEvent),old);
  const issued=await accepted.applyLocalOrder(cmd(old,'legacy-issue',{type:'fulfill_line',lineId:'cake',quantityMilli:1000}));
  assert.equal(issued.lines[0].fulfilledMilli,1000);assert.equal(issued.lines[0].manufacturedMilli,undefined);assert.equal((await stock(accepted)).physicalMilli,1000);assert.equal((await stock(accepted)).reservedMilli,0);
- const after=await accepted.exportBackup(4);assert.deepEqual(after.stockLedgers,draft.stockLedgers);assert.deepEqual(after.costingVersions,draft.costingVersions);accepted.close();
+ const after=await accepted.exportBackup(7);assert.deepEqual(after.stockLedgers,draft.stockLedgers);assert.deepEqual(after.costingVersions,draft.costingVersions);accepted.close();
 });
 
 test('V2 archive rejects re-signed changed recipe contribution, pin and missing/forged scope; restored immutable source remains old after rename/detach',async()=>{
@@ -168,7 +168,7 @@ test('nonrepresentable aggregate requires explicit proposed or corrected legal t
  await s.applyLocalStock({businessId,catalogId:'untracked',unit:'kg',opId:'enable-later',expectedRevision:0,action:{type:'opening',quantityMilli:2000}});
  confirmed=await s.applyLocalOrder(cmd(confirmed,'issue-a',{type:'fulfill_line',lineId:'a',quantityMilli:1000,material:{pins:[{catalogId:'otherbox',revision:2}],actual:[{catalogId:'otherbox',quantityMilli:1000}]}}));
  assert.equal((await stock(s,'otherbox')).physicalMilli,0);assert.equal((await stock(s,'untracked')).physicalMilli,2000);assert.equal((await s.readLocalStock('untracked'))?.events.length,1);
- const end=await s.exportBackup(4);assert.deepEqual(validateBackup(end),end);s.close();
+ const end=await s.exportBackup(7);assert.deepEqual(validateBackup(end),end);s.close();
 });
 
 test('archive reserve observations never rewind the same SKU catalogue version across V1/V2 confirmations',async()=>{
@@ -206,12 +206,12 @@ test('completion act never treats manufactured-but-not-issued items or cancelled
   assert.throws(()=>buildOrderDocument(made,context,'act',{mode:'partial',lineIds:['cake']}),/выполн/i);
   const issued=await s.applyLocalOrder(cmd(made,'issue',{type:'fulfill_line',lineId:'cake',quantityMilli:1000,material:{pins:[],actual:[]}}));
   const canceled=await s.applyLocalOrder(cmd(issued,'cancel',{type:'cancel_all',material:{pins:[{catalogId:'flour',revision:3}],actual:[]}}));
-  const before=await s.exportBackup(4);
+  const before=await s.exportBackup(7);
   const doc=buildOrderDocument(canceled,context,'act',{mode:'partial',lineIds:['cake']});
   assert.match(doc.text,/cake — 1 шт\. × 3,00 ₽ = 3,00 ₽/);assert.equal(doc.payable,null);
   assert.throws(()=>buildOrderDocument(canceled,context,'act',{mode:'full',lineIds:['cake']}),/выполн/i);
   assert.equal(orderDocumentObservationCurrent(doc,await s.readLocalOrderDocumentSnapshot(order.id),context),true);
-  assert.deepEqual(await s.exportBackup(4),before);
+  assert.deepEqual(await s.exportBackup(7),before);
  }finally{s.close();}
 });
 
@@ -221,9 +221,9 @@ test('dated receipt and refund on a material order validate the complete archive
   const payment={date:'2027-01-02',method:'cash',account:'Касса'} as const,receive=cmd(confirmed,'dated-receive',{type:'receive',amount:orderSummary(confirmed).total!,payment});
   const paid=await s.applyLocalOrder(receive),paidArchive=await s.exportBackup(4);
   assert.deepEqual(paidArchive.stockLedgers,before.stockLedgers);assert.deepEqual(paidArchive.costingVersions,before.costingVersions);assert.deepEqual(paid.materialPlan,confirmed.materialPlan);assert.deepEqual(paid.payments[0].payment,payment);assert.ok(!Object.hasOwn((paidArchive.orders[0] as any).events.at(-1),'stock'));
-  const cancelled=await s.applyLocalOrder(cmd(paid,'cancel',{type:'cancel_all',material:{pins:[{catalogId:'flour',revision:2}],actual:[]}})),cancelledArchive=await s.exportBackup(4);
-  const refund=cmd(cancelled,'dated-refund',{type:'refund',amount:orderSummary(cancelled).refundDue!,payment:{date:'2027-01-03',method:'cash',account:'Касса'}}),finished=await s.applyLocalOrder(refund),after=await s.exportBackup(4);
+  const cancelled=await s.applyLocalOrder(cmd(paid,'cancel',{type:'cancel_all',material:{pins:[{catalogId:'flour',revision:2}],actual:[]}})),cancelledArchive=await s.exportBackup(7);
+  const refund=cmd(cancelled,'dated-refund',{type:'refund',amount:orderSummary(cancelled).refundDue!,payment:{date:'2027-01-03',method:'cash',account:'Касса'}}),finished=await s.applyLocalOrder(refund),after=await s.exportBackup(7);
   assert.equal(orderSummary(finished).netReceived,0);assert.deepEqual(after.stockLedgers,cancelledArchive.stockLedgers);assert.deepEqual(after.costingVersions,before.costingVersions);assert.ok(!Object.hasOwn((after.orders[0] as any).events.at(-1),'stock'));assert.deepEqual(validateBackup(after),after);
-  assert.deepEqual(await s.applyLocalOrder(receive),finished);assert.deepEqual(await s.applyLocalOrder(refund),finished);assert.deepEqual(await s.exportBackup(4),after);
+  assert.deepEqual(await s.applyLocalOrder(receive),finished);assert.deepEqual(await s.applyLocalOrder(refund),finished);assert.deepEqual(await s.exportBackup(7),after);
  }finally{s.close();}
 });

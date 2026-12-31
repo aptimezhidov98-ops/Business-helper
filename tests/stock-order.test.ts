@@ -1,3 +1,4 @@
+import {storedOrderFingerprint,type StoredOrderEvent} from '../apps/web/src/order-stock.ts';
 import {v1Ledger} from './v1-stock-fixture.ts';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
@@ -69,8 +70,8 @@ test('explicit no-retroactive scopes distinguish manual untracked service and st
  const a=await open(f);await start(a);const oldView=await a.readLocalOrderStock('legacy');assert.equal(oldView?.state,'legacy');await a.applyLocalOrder(command(oldConfirmed,'old-deliver',{type:'fulfill_line',lineId:'old',quantityMilli:1000}));assert.deepEqual(await balance(a),[10000,0,10000,0]);
  const d=await order(a,'mixed',[line('stock',item,2000),line('untracked',untracked,1000),line('service',service,1000),line('unknown',stale,1000),{id:'manual',label:item.name,unit:'piece',quantityMilli:1000,unitPrice:10000,unitCost:null}]);
  await a.updateLocalCatalogItem({...sku('stale'),name:'QA changed'},0,'stale-change');
- const renamed=await a.updateLocalCatalogItem({...sku(),name:'QA updated stock'},0,'sku-rename'),before=await a.exportBackup(3);
- await assert.rejects(confirm(a,d),/выбер|измен/i);assert.deepEqual(await a.exportBackup(3),before);
+ const renamed=await a.updateLocalCatalogItem({...sku(),name:'QA updated stock'},0,'sku-rename'),before=await a.exportBackup(7);
+ await assert.rejects(confirm(a,d),/выбер|измен/i);assert.deepEqual(await a.exportBackup(7),before);
  const edited=await a.applyLocalOrder(command(d,'reselect',{type:'replace_draft',title:d.title,dueDate:d.dueDate,notes:d.notes,clientId:d.clientId,lines:[line('stock',renamed,2000),...d.lines.filter(l=>l.id!=='stock')]}));
  const confirmed=await confirm(a,edited),view=await a.readLocalOrderStock('mixed');assert.equal(view?.state,'confirmed');
  assert.deepEqual(view?.lines.map(l=>[l.binding.lineId,l.binding.mode]),[['manual','manual'],['service','service'],['stock','tracked'],['unknown','unknown'],['untracked','untracked']]);
@@ -81,21 +82,21 @@ test('explicit no-retroactive scopes distinguish manual untracked service and st
 
 test('V3 validates order/stock evidence in both directions, restores exact effects, rejects missing scope and movements; stale restore guard',async()=>{
  const f=new IDBFactory(),{s,item}=await seed(f);await start(s);const draft=await order(s,'evidence',[line('line',item,5000)]),confirmed=await confirm(s,draft),delivered=await s.applyLocalOrder(command(confirmed,'deliver',{type:'fulfill_line',lineId:'line',quantityMilli:2000}));
- const archive=await s.exportBackup(3),ledger=archive.stockLedgers[0],target=await open(new IDBFactory());
+ const archive=await s.exportBackup(7),ledger=archive.stockLedgers[0],target=await open(new IDBFactory());
  const missingMove={...archive,stockLedgers:[{...ledger,events:ledger.events.slice(0,-1)}]};
  const missingScope=structuredClone(archive);delete (missingScope.orders[0] as {events:Record<string,unknown>[]}).events[0].stock;
  const wrongRevision=structuredClone(archive),wrongEvent=(wrongRevision.orders[0] as {events:{action:OrderAction;stock:{effects:{revision:number}[]}}[]}).events[1];
  wrongEvent.stock.effects[0].revision++;
  const wrongReceipt=wrongRevision.orderOperations.find(row=>(row as {opId:string}).opId==='deliver') as {fingerprint:string};
- wrongReceipt.fingerprint=JSON.stringify(['stock-v1',orderActionFingerprint(wrongEvent.action),wrongEvent.stock]);
+ wrongReceipt.fingerprint=storedOrderFingerprint(wrongEvent as unknown as StoredOrderEvent);
  const lostLedger={...archive,stockLedgers:[]};
- const forged=applyStockCommand(ledger,{...ledger.scope,opId:'forged',expectedRevision:ledger.events.length,action:{type:'reserve',orderId:'foreign-order',lines:[{lineId:'line',quantityMilli:1000,source:{businessId:'biz',catalogId:'sku',catalogVersion:0,unit:'piece'}}]}});
- const returned=applyStockCommand(ledger,{...ledger.scope,opId:'uncoordinated-return',expectedRevision:ledger.events.length,action:{type:'return',orderId:'evidence',lineId:'line',quantityMilli:1000}});
+ const forged=applyStockCommand(v1Ledger(ledger),{...ledger.scope,opId:'forged',expectedRevision:ledger.events.length,action:{type:'reserve',orderId:'foreign-order',lines:[{lineId:'line',quantityMilli:1000,source:{businessId:'biz',catalogId:'sku',catalogVersion:0,unit:'piece'}}]}});
+ const returned=applyStockCommand(v1Ledger(ledger),{...ledger.scope,opId:'uncoordinated-return',expectedRevision:ledger.events.length,action:{type:'return',orderId:'evidence',lineId:'line',quantityMilli:1000}});
  const reserveEvent=ledger.events[1];assert.equal(reserveEvent.action.type,'reserve');if(reserveEvent.action.type!=='reserve')throw Error('missing reserve');
  const wrongSource={...reserveEvent.action,lines:reserveEvent.action.lines.map(l=>({...l,source:{...l.source,catalogVersion:1}}))};
  const wrongHistory={...ledger,events:ledger.events.map(e=>e===reserveEvent?{...e,action:wrongSource,fingerprint:stockActionFingerprint(ledger.scope,e.opId,wrongSource)}:e)};
  for(const bad of [missingMove,missingScope,wrongRevision,lostLedger,...[forged,returned,wrongHistory].map(badLedger=>({...archive,stockLedgers:[badLedger]}))]){assert.throws(()=>validateBackup(bad));await assert.rejects(s.previewBackup(bad));}
- assert.deepEqual(await s.exportBackup(3),archive);assert.equal(await s.readRestoreReserve(),null);
+ assert.deepEqual(await s.exportBackup(7),archive);assert.equal(await s.readRestoreReserve(),null);
  await target.restoreBackup(archive,await target.previewBackup(archive));assert.deepEqual(await target.readLocalOrder('evidence'),delivered);assert.deepEqual(await target.readLocalStock('sku'),ledger);assert.deepEqual(await target.readLocalOrderStock('evidence'),await s.readLocalOrderStock('evidence'));
  assert.deepEqual(await target.applyLocalOrder(command(confirmed,'deliver',{type:'fulfill_line',lineId:'line',quantityMilli:2000})),delivered);assert.deepEqual(await target.readLocalStock('sku'),ledger);
  const peer=await open(f);await s.restoreBackup(archive,await s.previewBackup(archive));await assert.rejects(peer.applyLocalOrder(command(delivered,'stale-after-restore',{type:'cancel_all'})),/восстановлен|обновите/i);assert.deepEqual(await s.readLocalStock('sku'),ledger);

@@ -26,7 +26,7 @@ async function fixture(){
 test('real recorded finance snapshot has one inclusive dated period, undated separate, linked corrections on actual date, exact account effects',async()=>{
  const {s,peer}=await fixture();try{
   assert.equal(typeof s.readLocalFinanceCashObservation,'function','Expected atomic combined observation');
-  const before=await s.exportBackup(3);
+  const before=await s.exportBackup(7);
   const observed=await s.readLocalFinanceCashObservation(period);assert.equal(observed.reportFlavor,'recorded-cash-v2');assert.deepEqual(observed.cash.period,period);
   const {dated,undated,rows}=observed.cash;
   assert.deepEqual([dated.orderReceived,dated.orderRefunded,dated.manualIncome,dated.manualExpense,dated.corrections,dated.transfers,dated.transferCorrections,dated.net],[40000,10000,0,0,30000,1,0,60000]);
@@ -38,28 +38,28 @@ test('real recorded finance snapshot has one inclusive dated period, undated sep
   assert.equal(total.cash.rows.length,8);assert.ok(total.cash.rows.some(r=>r.opId==='reverse-transfer'));assert.deepEqual(total.cash.dated.accounts.map(a=>[a.account?.toLocaleLowerCase('ru-RU'),a.net]).sort(),[['банк',30000],['касса',100000]]);
   const zero=await s.readLocalFinanceCashObservation({from:'2027-02-01',to:'2027-02-01'});assert.equal(zero.cash.dated.net,0);assert.equal(zero.cash.undated.net,10000);assert.equal(zero.cash.rows.length,1);
   for(const invalid of [{from:'2027-02-30',to:null},{from:'2027-01-04',to:'2027-01-01'},{from:null,to:null,extra:1}])await assert.rejects(s.readLocalFinanceCashObservation(invalid));
-  assert.deepEqual(await s.exportBackup(3),before);
+  assert.deepEqual(await s.exportBackup(7),before);
  }finally{s.close();peer.close();}
 });
 
 test('same frozen recorded finance projection returns real PDF XLSX CSV, saves explicit new variant and preserves previous v1 history and exact retry',async()=>{
  const {s,peer}=await fixture();try{
   const v1=await readFinanceDocument(s,businessId,'QA');const old=await s.saveLocalPlanningDocument({kind:'finance',document:v1},'','old-finance');const oldView=await s.readLocalSavedDocument(old.id);
-  const doc=documentFromObservation(await s.readLocalFinanceCashObservation(period)),before=await s.exportBackup(3);assert.equal(doc.reportFlavor,'recorded-cash-v2');
+  const doc=documentFromObservation(await s.readLocalFinanceCashObservation(period)),before=await s.exportBackup(7);assert.equal(doc.reportFlavor,'recorded-cash-v2');
   const csv=exportFinanceDocumentCsv(doc);assert.match(csv,/2027-01-02/);assert.match(csv,/reverse-expense/);assert.match(csv,/600,00/);assert.doesNotMatch(csv,/PRIVATE /);
   const xlsx=await openDirectoryXlsx(exportFinanceXlsx(doc));assert.deepEqual(xlsx.visibleSheets,['Итоги','Заказы','Движения']);const movements=xlsx.readSheet('Движения');assert.equal(movements.issues.length,0);assert.doesNotMatch(xlsx.visibleSheets.flatMap(name=>xlsx.readSheet(name).rows.flat()).join(' '),/PRIVATE /);assert.ok(movements.rows.some(r=>r.includes('reverse-expense')&&r.includes('2027-01-01')&&r.at(-1)==='300'));assert.ok(movements.rows.some(r=>r.includes('0007')));
-  const font=new Uint8Array(await readFile(new URL('../apps/web/src/assets/NotoSans-Regular.ttf',import.meta.url)));const pdf=readPdfText(exportFinanceDocumentPdf(doc,font)).text;assert.match(pdf,/600,00 ₽/);assert.match(pdf,/reverse-expense/);assert.doesNotMatch(pdf,/PRIVATE /);assert.doesNotMatch(doc.text,/PRIVATE /);assert.deepEqual(await s.exportBackup(3),before);
+  const font=new Uint8Array(await readFile(new URL('../apps/web/src/assets/NotoSans-Regular.ttf',import.meta.url)));const pdf=readPdfText(exportFinanceDocumentPdf(doc,font)).text;assert.match(pdf,/600,00 ₽/);assert.match(pdf,/reverse-expense/);assert.doesNotMatch(pdf,/PRIVATE /);assert.doesNotMatch(doc.text,/PRIVATE /);assert.deepEqual(await s.exportBackup(7),before);
   const saved=await s.saveLocalPlanningDocument({kind:'finance',document:doc},'QA версия','recorded-v2');assert.equal(saved.version,2);assert.equal(saved.kind,'finance');if(saved.kind==='finance'){assert.equal(saved.payload.reportFlavor,'recorded-cash-v2');assert.equal(saved.payload.cashRows?.length,5);}const frozen=await s.readLocalSavedDocument(saved.id);assert.ok(frozen);assert.match(frozen.document.text,/Исторический|Историческ/);
-  const backup=await s.exportBackup(3);assert.deepEqual(validateBackup(backup),backup);assert.deepEqual(await s.readLocalSavedDocument(old.id),oldView);assert.deepEqual(backup.savedDocuments?.find(r=>r.id===old.id),old);
+  const backup=await s.exportBackup(7);assert.deepEqual(validateBackup(backup),backup);assert.deepEqual(await s.readLocalSavedDocument(old.id),oldView);assert.deepEqual(backup.savedDocuments?.find(r=>r.id===old.id),old);
   await add(peer,'later',money('income','2027-01-02',500));assert.equal(financeDocumentCurrent(doc,documentFromObservation(await s.readLocalFinanceCashObservation(period))),false);
   await assert.rejects(s.saveLocalPlanningDocument({kind:'finance',document:doc},'obsolete','new-stale'),/изменил/i);
   assert.deepEqual(await s.saveLocalPlanningDocument({kind:'finance',document:doc},'QA версия','recorded-v2'),saved);assert.deepEqual(await s.readLocalSavedDocument(saved.id),frozen);assert.ok('report'in frozen.document);const historical=frozen.document;assert.match(exportFinanceDocumentCsv(historical),/600,00/);assert.match(readPdfText(exportFinanceDocumentPdf(historical,font)).text,/600,00 ₽/);const archivedSheet=await openDirectoryXlsx(exportFinanceXlsx(historical));assert.ok(archivedSheet.readSheet('Итоги').rows.some(r=>r.includes('Сохранённая версия')));
-  const after=await s.exportBackup(3),other=await openLocalStore(new IDBFactory(),'recorded-restore');try{await other.restoreBackup(after,await other.previewBackup(after));assert.deepEqual(await other.readLocalSavedDocument(saved.id),frozen);assert.deepEqual(await other.readLocalSavedDocument(old.id),oldView);}finally{other.close();}
+  const after=await s.exportBackup(7),other=await openLocalStore(new IDBFactory(),'recorded-restore');try{await other.restoreBackup(after,await other.previewBackup(after));assert.deepEqual(await other.readLocalSavedDocument(saved.id),frozen);assert.deepEqual(await other.readLocalSavedDocument(old.id),oldView);}finally{other.close();}
   // Exact same old payloads; a malformed frozen projection is not a valid new report.
   for(const mutate of [(r:any)=>r.cashRows.push(r.cashRows[0]),(r:any)=>r.cashRows.find((r:any)=>r.opId==='refund').amount=10001,(r:any)=>r.cashRows.find((r:any)=>r.opId==='reverse-expense').reverses.date='2027-01-02',(r:any)=>r.cashRows.find((r:any)=>r.opId==='legacy').date='2027-02-01']){
    const forged=structuredClone(after);mutate((forged.savedDocuments?.find(r=>r.id===saved.id) as any).payload);assert.throws(()=>validateBackup(forged));await assert.rejects(s.previewBackup(forged));
   }
-  assert.deepEqual(await s.exportBackup(3),after);
+  assert.deepEqual(await s.exportBackup(7),after);
  }finally{s.close();peer.close();}
 });
 

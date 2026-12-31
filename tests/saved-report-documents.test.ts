@@ -9,9 +9,9 @@ test('financial report and purchase versions save explicitly, remain frozen afte
  try{
   const finance=await readFinanceDocument(f.s,'biz','QA Закупка'),purchase=await readPurchaseDocument(f.s,'biz','QA Закупка');
   assert.equal(typeof f.s.saveLocalPlanningDocument,'function','Explicit planning version operation must exist');
-  const before=await f.s.exportBackup(4);
+  const before=await f.s.exportBackup(7);
   const a=await f.s.saveLocalPlanningDocument({kind:'finance',document:finance},'=QA','finance-old'),b=await f.s.saveLocalPlanningDocument({kind:'purchase',document:purchase},'QA','purchase-old');
-  const after=await f.s.exportBackup(4);assert.deepEqual(after.savedDocuments,[a,b]);assert.deepEqual({...after,savedDocuments:undefined},{...before,savedDocuments:undefined});
+  const after=await f.s.exportBackup(7);assert.deepEqual(after.savedDocuments,[a,b]);assert.deepEqual({...after,savedDocuments:undefined},{...before,savedDocuments:undefined});
   await f.intake();assert.deepEqual(await f.s.saveLocalPlanningDocument({kind:'purchase',document:purchase},'QA','purchase-old'),b);
   await assert.rejects(f.s.saveLocalPlanningDocument({kind:'purchase',document:purchase},'QA','new-stale'),/изменил|актуаль/i);
   const old=await f.s.readLocalSavedDocument('purchase-old');assert.ok(old);assert.match(old.document.text,/К закупке: 3 шт/);assert.match(old.document.text,/Сохранённая версия: 1/);
@@ -48,11 +48,11 @@ test('all three planning versions freeze exact branded facts and restore without
   const [a,b]=await Promise.all([f.s.saveLocalPlanningDocument({kind:'finance',document:finance},'=QA note','finance-old'),f.peer.saveLocalPlanningDocument({kind:'finance',document:finance},'=QA note','finance-old')]);assert.deepEqual(a,b);
   const p=await f.s.saveLocalPlanningDocument({kind:'purchase',document:purchase},'=QA note','purchase-old');
   assert.equal(ef.kind,'estimate');assert.deepEqual(ef.payload,{businessName:'QA Закупка',title:'Смета — QA Смета — версия 0',operationId:'calc-op'});assert.doesNotMatch(JSON.stringify([ef,a,p]),/iVBORw|"branding"|"text":|"payments":|"lines":/);
-  const prior=await f.s.exportBackup(4);assert.deepEqual(validateBackup(prior),prior);
+  const prior=await f.s.exportBackup(7);assert.deepEqual(validateBackup(prior),prior);
   // A structurally valid new calculation uses same id/revision/opId but
   // a different quantity. The existing pinned reference must not change.
   const changed=calculateEstimate({...input,lines:input.lines.map(line=>line.id==='m'?{...line,quantityMilli:9999}:line)}),conflict={...prior,costingVersions:prior.costingVersions.map(v=>v.opId==='calc-op'?{opId:v.opId,snapshot:changed}:v)};
-  assert.doesNotThrow(()=>validateBackup(conflict));await assert.rejects(f.s.previewBackup(conflict),/исходную версию/);assert.deepEqual(await f.s.exportBackup(4),prior);
+  assert.doesNotThrow(()=>validateBackup(conflict));await assert.rejects(f.s.previewBackup(conflict),/исходную версию/);assert.deepEqual(await f.s.exportBackup(7),prior);
   await f.intake();await f.peer.applyLocalOrder({businessId:'biz',orderId:'partial',expectedRevision:partial.revision,opId:'new-refund',action:{type:'refund',amount:10000}});const closed=(await f.peer.readLocalOrder('closed'))!;await f.peer.applyLocalOrder({businessId:'biz',orderId:'closed',expectedRevision:closed.revision,opId:'new-payment',action:{type:'receive',amount:20000}});
   const revised=await f.peer.saveLocalEstimate({...input,revision:1,name:'Новая смета'},estimate,'next-calc');assert.equal(revised.revision,1);
   await f.peer.saveLocalDocumentTemplate(template,{...draft,logo:null,requisites:'ИНН новый'});await f.peer.updateState(w=>({...w,workspace:{...w.workspace!,name:'Новое имя'}}));
@@ -61,7 +61,7 @@ test('all three planning versions freeze exact branded facts and restore without
   }
   const other=await f.s.readLocalEstimateDocumentSnapshot(estimate.id,estimate.revision);
   const freshEstimate=await f.s.saveLocalPlanningDocument({kind:'estimate',document:{estimate:other.estimate!,businessName:other.businessName,template:other.documentTemplate}},'','estimate-new');assert.equal(freshEstimate.version,2);
-  const latest=await f.s.exportBackup(4),font=new Uint8Array(await readFile(new URL('../apps/web/src/assets/NotoSans-Regular.ttf',import.meta.url)));
+  const latest=await f.s.exportBackup(7),font=new Uint8Array(await readFile(new URL('../apps/web/src/assets/NotoSans-Regular.ttf',import.meta.url)));
   const e=await f.s.readLocalSavedDocument('estimate-old'),frozen=await f.s.readLocalSavedDocument('finance-old'),pinned=await f.s.readLocalSavedDocument('purchase-old');
   assert.ok(e&&'estimate'in e.document&&frozen&&'report'in frozen.document&&pinned&&'purchaseTotal'in pinned.document);
   const ed=e.document,fd=frozen.document,pd=pinned.document;assert.deepEqual(ed.estimate,estimate);assert.deepEqual(fd.report,finance.report);assert.deepEqual(pd.rows,purchase.rows);
@@ -86,7 +86,7 @@ test('all three planning versions freeze exact branded facts and restore without
    bad('purchase-old',r=>({...r,payload:{...r.payload,private:'forbidden'}})),
    bad('finance-old',r=>({...r,sourceRevision:latest.revision+1}))
   ];for(const v of variants){assert.throws(()=>validateBackup(v));await assert.rejects(f.s.previewBackup(v));}
-  assert.equal(byId('estimate-old').version,1);assert.deepEqual(await f.s.exportBackup(4),latest);
+  assert.equal(byId('estimate-old').version,1);assert.deepEqual(await f.s.exportBackup(7),latest);
  }finally{f.s.close();f.peer.close();}
 });
 
@@ -97,11 +97,11 @@ test('all planning versions preserve a valid workspace name with internal whites
   const docs=[{kind:'estimate' as const,document:{estimate,businessName}},{kind:'finance' as const,document:await readFinanceDocument(f.s,'biz',businessName)},{kind:'purchase' as const,document:await readPurchaseDocument(f.s,'biz',businessName)}];
   const outcomes=await Promise.allSettled(docs.map(doc=>f.s.saveLocalPlanningDocument(doc,'QA','space-'+doc.kind)));
   assert.deepEqual(outcomes.map(result=>result.status),['fulfilled','fulfilled','fulfilled']);
-  const archive=await f.s.exportBackup(4);assert.deepEqual(validateBackup(archive),archive);assert.equal(archive.savedDocuments?.length,3);
+  const archive=await f.s.exportBackup(7);assert.deepEqual(validateBackup(archive),archive);assert.equal(archive.savedDocuments?.length,3);
   const target=await openLocalStore(new IDBFactory(),'space-target');try{
    await target.restoreBackup(archive,await target.previewBackup(archive));
    for(const doc of docs){const id='space-'+doc.kind,saved=await f.s.readLocalSavedDocument(id);assert.ok(saved);assert.equal(saved.record.payload.businessName,businessName);assert.equal(saved.document.businessName,businessName);assert.deepEqual(await target.readLocalSavedDocument(id),saved);assert.deepEqual(await f.s.saveLocalPlanningDocument(doc,'QA',id),saved.record);}
-   assert.deepEqual(await f.s.exportBackup(4),archive);
+   assert.deepEqual(await f.s.exportBackup(7),archive);
   }finally{target.close();}
   for(const name of [' QA  Мастерская','QA  Мастерская ','',' '.repeat(2),'X'.repeat(101)])assert.throws(()=>validateBackup({...archive,savedDocuments:archive.savedDocuments!.map(row=>({...row,payload:{...row.payload,businessName:name}}))}));
  }finally{f.s.close();f.peer.close();}
@@ -120,7 +120,7 @@ test('fresh restore rejects fractional piece quantities and impossible closed-or
   assert.equal(finance.report.rows.find(r=>r.id==='closed')!.summary.total,finance.report.rows.find(r=>r.id==='closed')!.summary.recognizedRevenue);
   assert.equal(finance.report.rows.find(r=>r.id==='cancelled')!.summary.total,0);
   await f.s.saveLocalPlanningDocument({kind:'finance',document:finance},'','frozen-finance');await f.s.saveLocalPlanningDocument({kind:'purchase',document:purchase},'','frozen-purchase');
-  const archive=await f.s.exportBackup(4);assert.deepEqual(validateBackup(archive),archive);
+  const archive=await f.s.exportBackup(7);assert.deepEqual(validateBackup(archive),archive);
   const piece={...purchase.rows.find(r=>r.catalogId==='shared')!,outstandingMilli:8001,shortMilli:3001,needCost:80010,purchaseCost:30010};
   const increased=(s:typeof finance.report.rows[number]['summary'])=>{const total=s.total!+100;return {...s,total,remainingDue:Math.max(total-s.netReceived,0),refundDue:Math.max(s.netReceived-total,0)};};
   const bad=[

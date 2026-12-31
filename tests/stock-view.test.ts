@@ -55,10 +55,10 @@ test('draft shortage is provisional, stable by line ID, and committed view is re
 test('physical return intent pins actual order and ledger revision, rejects changed snapshot and overreturn, uses existing receipt reconciliation',async()=>{
  const f=new IDBFactory(),{s,item}=await seed(f),peer=await open(f);await start(s,10000);const draft=await order(s,'one',[line('line',item,4000)]);const confirmed=await confirm(s,draft),issued=await s.applyLocalOrder(command(confirmed,'issue',{type:'fulfill_line',lineId:'line',quantityMilli:2000}));
  const initial=(await s.readLocalOrderStockSnapshot(issued.id))!,intent=capturePhysicalReturn(issued,initial,'line','return-op');assert.equal(intent.maxMilli,2000);assert.throws(()=>preparePhysicalReturn(intent,initial,'3'));assert.throws(()=>preparePhysicalReturn(intent,initial,'0,5'));
- const one=preparePhysicalReturn(intent,initial,'1');const before=await s.exportBackup(3);assert.equal(stockReceiptStatus(await s.readLocalStock('sku'),stockReturnReceiptCommand(one)),'absent');
+ const one=preparePhysicalReturn(intent,initial,'1');const before=await s.exportBackup(7);assert.equal(stockReceiptStatus(await s.readLocalStock('sku'),stockReturnReceiptCommand(one)),'absent');
  await peer.applyLocalStock({businessId:'biz',catalogId:'sku',unit:'piece',opId:'later',expectedRevision:3,action:{type:'intake',quantityMilli:1000}});const changed=(await s.readLocalOrderStockSnapshot(issued.id))!;
  assert.throws(()=>preparePhysicalReturn(intent,changed,'1'),/изменил|верси/i);await assert.rejects(s.applyLocalStockReturn(one));
- const next=preparePhysicalReturn(capturePhysicalReturn(issued,changed,'line','new-return'),changed,'1'),result=await s.applyLocalStockReturn(next);assert.equal(stockReceiptStatus(result,stockReturnReceiptCommand(next)),'committed');assert.deepEqual(await peer.applyLocalStockReturn(next),result);assert.deepEqual((await s.exportBackup(3)).orderOperations,before.orderOperations);
+ const next=preparePhysicalReturn(capturePhysicalReturn(issued,changed,'line','new-return'),changed,'1'),result=await s.applyLocalStockReturn(next);assert.equal(stockReceiptStatus(result,stockReturnReceiptCommand(next)),'committed');assert.deepEqual(await peer.applyLocalStockReturn(next),result);assert.deepEqual((await s.exportBackup(7)).orderOperations,before.orderOperations);
  assert.equal((await s.readLocalOrderStockSnapshot(issued.id))?.view.lines[0].reservation?.returnedMilli,1000);assert.deepEqual(await s.readLocalOrder(issued.id),issued);s.close();peer.close();
 });
 

@@ -1,3 +1,4 @@
+import {legacyExecutionFixture} from './legacy-execution-fixture.ts';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {IDBFactory} from 'fake-indexeddb';
@@ -91,7 +92,7 @@ test('actual store confirmation/replay, old snapshot versions, ordinary quick-sa
   assert.deepEqual(edited.prepayment,confirmed.prepayment);assert.deepEqual(await s.applyLocalOrder(op),edited);
   const quickInput={businessId,id:'fast',lines:[line(latest,1000)]};const completed=await s.completeLocalQuickSale(quickInput,'fast',250);
   assert.equal(completed.status,'completed');assert.equal('prepayment'in completed,false);assert.equal(orderSummary(completed).netReceived,250);assert.deepEqual(await s.completeLocalQuickSale(quickInput,'fast',250),completed);
-  const archive=await s.exportBackup(3);assert.deepEqual(validateBackup(archive),archive);
+  const archive=await s.exportBackup(7);assert.deepEqual(validateBackup(archive),archive);
   const fakeSale=structuredClone(archive) as any,fast=fakeSale.orders.find((o:any)=>o.orderId==='fast');
   const removed=fast.events.splice(1);const removedIds=new Set(removed.map((e:any)=>e.opId));
   fast.operationKeys=fast.operationKeys.filter((key:string)=>!removedIds.has(key.slice(4)));
@@ -103,7 +104,7 @@ test('actual store confirmation/replay, old snapshot versions, ordinary quick-sa
   // Even an attacker who reconstructs the receipt cannot change the approved sum.
   receipt.fingerprint=storedOrderFingerprint(event);
   assert.throws(()=>validateBackup(forged),/предоплат|истори|поврежд/i);
-  await assert.rejects(s.previewBackup(forged));assert.deepEqual(await s.exportBackup(3),archive);
+  await assert.rejects(s.previewBackup(forged));assert.deepEqual(await s.exportBackup(7),archive);
   for(const policy of [undefined,{kind:'quick_sale'}]){
    const bad=structuredClone(archive) as any,first=bad.orders.find((o:any)=>o.orderId==='draft').events[0];
    if(policy===undefined)delete first.action.prepayment;else first.action.prepayment=policy;
@@ -122,7 +123,7 @@ test('V10 prior order/stock/archive data upgrades byte-identical to V15, obsolet
  await source.applyLocalStock({businessId,catalogId:item.id,unit:'piece',opId:'stock',expectedRevision:0,action:{type:'opening',quantityMilli:10000}});
  const sale=await source.completeLocalQuickSale({businessId,id:'sale',lines:[line(item,1000)]},'sale',1000);
  await source.applyLocalOrder(command(sale,'archive',{type:'set_archived',archived:true}));
- const old=await source.exportBackup(3);source.close();
+ const old=legacyExecutionFixture(await source.exportBackup(7),3);source.close();
  function rawV10(factory:IDBFactory,name:string){
   return new Promise<IDBDatabase>((ok,no)=>{const r=factory.open(name,10);r.onupgradeneeded=()=>{
    const db=r.result,tx=r.transaction!,store=db.createObjectStore('workspace_state');store.put({revision:old.revision,state:old.state},'current');
@@ -134,7 +135,7 @@ test('V10 prior order/stock/archive data upgrades byte-identical to V15, obsolet
  }
  const f=new IDBFactory(),raw=await rawV10(f,'upgrade'),names=Array.from(raw.objectStoreNames),rows=await snapshot(raw);raw.close();
  const app=await openLocalStore(f,'upgrade');try{
-  const upgraded=await openRaw(f,'upgrade');try{assert.equal(upgraded.version,21);const currentNames=Array.from(upgraded.objectStoreNames),currentRows=await snapshot(upgraded);assert.deepEqual(currentNames.filter(n=>n!=='saved_documents'&&n!=='cash_movements'&&n!=='purchase_plan_versions'),names);assert.deepEqual(currentRows.filter((_,i)=>currentNames[i]!=='saved_documents'&&currentNames[i]!=='cash_movements'&&currentNames[i]!=='purchase_plan_versions'),rows);assert.deepEqual(currentRows[currentNames.indexOf('saved_documents')],[]);assert.deepEqual(currentRows[currentNames.indexOf('cash_movements')],[]);assert.deepEqual(currentRows[currentNames.indexOf('purchase_plan_versions')],[]);}finally{upgraded.close();}
+  const upgraded=await openRaw(f,'upgrade');try{assert.equal(upgraded.version,22);const currentNames=Array.from(upgraded.objectStoreNames),currentRows=await snapshot(upgraded);assert.deepEqual(currentNames.filter(n=>n!=='saved_documents'&&n!=='cash_movements'&&n!=='purchase_plan_versions'),names);assert.deepEqual(currentRows.filter((_,i)=>currentNames[i]!=='saved_documents'&&currentNames[i]!=='cash_movements'&&currentNames[i]!=='purchase_plan_versions'),rows);assert.deepEqual(currentRows[currentNames.indexOf('saved_documents')],[]);assert.deepEqual(currentRows[currentNames.indexOf('cash_movements')],[]);assert.deepEqual(currentRows[currentNames.indexOf('purchase_plan_versions')],[]);}finally{upgraded.close();}
   await assert.rejects(openRaw(f,'upgrade',10),/version/i);assert.equal(JSON.stringify(await app.exportBackup(3)),JSON.stringify(old));
   assert.equal((await app.readLocalOrder('sale'))?.archived,true);
   const rollback=await rawV10(new IDBFactory(),'rollback');try{assert.equal(rollback.version,10);assert.deepEqual(await snapshot(rollback),rows);}finally{rollback.close();}

@@ -27,7 +27,7 @@ async function fixture(s:LocalStore){
  const latestCatalog=await s.updateLocalCatalogItem({...catalog('biz','QA Новый товар'),active:false},p.revision,'item-edit');
  return {input,o,payment,latestClient,latestCatalog};
 }
-async function full(s:LocalStore){const backup=await s.exportBackup(3);assert.equal(backup.formatVersion,3);return backup;}
+async function full(s:LocalStore,expected:3|7=7){const backup=expected===7?await s.exportBackup(7):await s.exportBackup(3);assert.equal(backup.formatVersion,expected);return backup;}
 
 test('full archive restores exact order history, payments, directory versions and old operation receipts to empty database',async()=>{
  const f=new IDBFactory(),a=await seed(f),expected=await fixture(a);
@@ -38,7 +38,7 @@ test('full archive restores exact order history, payments, directory versions an
  const b=await open(new IDBFactory());
  const imported=JSON.parse(JSON.stringify(archive));
  const preview=await b.previewBackup(imported);
- assert.equal(preview.value.formatVersion,3);assert.deepEqual(await b.readState(),{revision:0,state:{version:1,theme:'desk',workspace:null}});
+ assert.equal(preview.value.formatVersion,7);assert.deepEqual(await b.readState(),{revision:0,state:{version:1,theme:'desk',workspace:null}});
  await b.restoreBackup(imported,preview);
  assert.deepEqual(await b.readLocalOrder('order'),expected.o);
  assert.deepEqual(await b.readLocalClient('client'),expected.latestClient);
@@ -112,7 +112,7 @@ test('different history at the same restored order revision cannot be mutated by
  await target.createLocalClient(client('biz','QA Текущий клиент'),'target-client');
  const archived=await a.createLocalOrder(basic,'branch-new');
  await a.applyLocalOrder(command(archived,'archived-edit',{type:'set_details',title:'QA Архив',dueDate:null,notes:'',clientId:null}));
- const copied=await full(a),local=await target.createLocalOrder(basic,'branch-new');
+ const copied=await full(a,3),local=await target.createLocalOrder(basic,'branch-new');
  const different=await target.applyLocalOrder(command(local,'local-edit',{type:'set_details',title:'QA Текущий',dueDate:null,notes:'',clientId:null}));
  const stale=await open(f);assert.deepEqual(await stale.readLocalOrder('branch'),different);
  await target.restoreBackup(copied,await target.previewBackup(copied));
@@ -130,7 +130,7 @@ test('different history at the same restored order revision cannot be mutated by
 
 test('draft-only full archive restores an unfinished setup without pretending a business exists',async()=>{
  const a=await open(new IDBFactory());await a.saveSetupDraft({name:'QA Черновик',profile:'services'});
- const archive=await full(a);assert.equal(archive.state.workspace,null);assert.deepEqual(archive.draft,{name:'QA Черновик',profile:'services'});
+ const archive=await full(a,3);assert.equal(archive.state.workspace,null);assert.deepEqual(archive.draft,{name:'QA Черновик',profile:'services'});
  const b=await open(new IDBFactory());await b.restoreBackup(archive,await b.previewBackup(archive));
  assert.deepEqual(await b.readSetupDraft(),archive.draft);assert.equal((await b.readState()).state.workspace,null);
  await b.createFromDraft('new-biz',archive.draft!);assert.equal((await b.readState()).state.workspace?.name,'QA Черновик');
@@ -147,7 +147,7 @@ test('operations queued on restoring connection pin old generation until acknowl
  const old=await b.applyLocalOrder(command(localOrder,'local-edit',{type:'set_details',title:'QA Старый',dueDate:null,notes:'',clientId:null}));
  await b.createLocalClient(client('biz','QA Старый клиент'),'local-client');
  assert.equal(archived.revision,old.revision);
- const archive=await full(a),preview=await b.previewBackup(archive);
+ const archive=await full(a,3),preview=await b.previewBackup(archive);
  const restored=b.restoreBackup(archive,preview);
  const writes=Promise.allSettled([
   b.applyLocalOrder(command(old,'old-edit',{type:'set_details',title:'QA Устаревший',dueDate:null,notes:'',clientId:null})),

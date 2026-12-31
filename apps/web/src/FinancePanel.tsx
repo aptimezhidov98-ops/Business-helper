@@ -1,3 +1,4 @@
+import {AnalyticsPanel} from './AnalyticsPanel.tsx';
 import {CASH_REPORT_SCOPE,CASH_REPORT_LIMITS,CASH_ORDERS_SCOPE,cashPeriodText,normalizeCashPeriod,cashMetricCells,cashDetailCells,cashCellText,cashAccountCaption,type CashPeriod,type FinanceCashTotals,type FinanceCashRow} from './finance-cash.ts';
 import {CashJournalPanel} from './CashJournalPanel.tsx';
 import {PlanningSaveControl} from './PlanningSaveControl.tsx';
@@ -24,13 +25,13 @@ function downloadDocument(bytes:Uint8Array|string,mime:string,name:string){
 }
 export function FinancePanel(props:Props){
  const {store,businessId,businessName,demo,parentBusy,isParentBusy}=props;
- const [cashOpen,setCashOpen]=useState(false),cashRef=useRef(false);
+ const [cashOpen,setCashOpen]=useState(false),cashRef=useRef(false),[analytics,setAnalytics]=useState<{store:LocalStore;businessId:string;businessName:string}|null>(null),analyticsRef=useRef<typeof analytics>(null);
  const [period,setPeriod]=useState<CashPeriod|null>(null),periodRef=useRef<CashPeriod|null>(null),[draft,setDraft]=useState<CashPeriod>(allDates()),draftRef=useRef(draft),[limit,setLimit]=useState(30);
  const [snapshot,setSnapshot]=useState<Snapshot|null>(null),[preview,setPreview]=useState<Preview|null>(null),[loading,setLoading]=useState(!demo),[delivering,setDelivering]=useState(false),[error,setError]=useState(''),[notice,setNotice]=useState('');
  const context=useRef(props),sequence=useRef(0),active=useRef(false),reading=useRef(false),snapshotRef=useRef<Snapshot|null>(null),selection=useRef<Preview|null>(null);
  useLayoutEffect(()=>{context.current=props;},[props]);
  function current(){const live=context.current;return active.current&&live.store===store&&live.businessId===businessId&&live.businessName===businessName&&!live.demo&&!demo;}
- function ready(){const live=context.current;return current()&&!live.parentBusy&&!live.isParentBusy()&&!isParentBusy();}
+ function ready(){const live=context.current;return current()&&!analyticsRef.current&&!live.parentBusy&&!live.isParentBusy()&&!isParentBusy();}
  function showSnapshot(observation:FinanceObservation|null,chosen=periodRef.current){const next=observation&&store?{store,observation,period:chosen}:null;snapshotRef.current=next;setSnapshot(next);}
  function clearPreview(){selection.current=null;setPreview(null);}
  async function readSelected(chosen:CashPeriod|null){
@@ -73,6 +74,8 @@ export function FinancePanel(props:Props){
   const valid=()=>current()&&request===sequence.current&&selection.current===chosen;
   return {valid,end:()=>{if(valid()){reading.current=false;setDelivering(false);}}};
  }
+ function openAnalytics(){if(!ready()||reading.current||cashRef.current||!store)return;const chosen={store,businessId,businessName};analyticsRef.current=chosen;sequence.current++;clearPreview();setAnalytics(chosen);}
+ function closeAnalytics(chosen:NonNullable<typeof analytics>){if(!current()||analyticsRef.current!==chosen)return;analyticsRef.current=null;setAnalytics(null);void refresh();}
  function openCash(){if(!ready()||reading.current||cashRef.current||!store)return;cashRef.current=true;sequence.current++;clearPreview();setCashOpen(true);}
  function closeCash(){if(!cashRef.current||!current())return;cashRef.current=false;setCashOpen(false);void refresh();}
  function closePreview(chosen:Preview){
@@ -110,7 +113,7 @@ export function FinancePanel(props:Props){
   }}
   finally{if(valid()){reading.current=false;setDelivering(false);}}
  }
- useLayoutEffect(()=>{cashRef.current=false;setCashOpen(false);periodRef.current=null;setPeriod(null);const value=allDates();draftRef.current=value;setDraft(value);setLimit(30);},[store,businessId,demo]);
+ useLayoutEffect(()=>{cashRef.current=false;setCashOpen(false);analyticsRef.current=null;setAnalytics(null);periodRef.current=null;setPeriod(null);const value=allDates();draftRef.current=value;setDraft(value);setLimit(30);},[store,businessId,demo]);
  useLayoutEffect(()=>{
   active.current=true;reading.current=false;setDelivering(false);showSnapshot(null);clearPreview();setError('');setNotice('');
   if(demo||parentBusy){setLoading(!demo);return()=>{active.current=false;sequence.current++;};}
@@ -120,10 +123,11 @@ export function FinancePanel(props:Props){
   return()=>{active.current=false;sequence.current++;selection.current=null;snapshotRef.current=null;orders?.close();workspace?.close();window.removeEventListener('focus',focus);};
  },[store,businessId,businessName,demo,parentBusy]);
  if(demo)return <><div className="heading"><div><h1>Финансы</h1><p className="muted">Демонстрационный режим</p></div></div><section className="card">Реальный отчёт по сохранённым заказам доступен только в локальном бизнесе. Демо не читает и не выгружает его данные.</section></>;
+ if(analytics&&analyticsRef.current===analytics&&analytics.store===store&&analytics.businessId===businessId&&analytics.businessName===businessName)return <AnalyticsPanel store={analytics.store} businessId={businessId} businessName={businessName} parentBusy={parentBusy} isParentBusy={isParentBusy} onBack={()=>closeAnalytics(analytics)}/>;
  if(cashOpen&&cashRef.current)return <CashJournalPanel store={store} businessId={businessId} parentBusy={parentBusy} isParentBusy={isParentBusy} onInteractionState={props.onInteractionState} onBack={closeCash} backLabel={periodRef.current?'К денежному отчёту':undefined}/>;
  const shown=!parentBusy&&!loading&&snapshot?.store===store&&snapshotRef.current===snapshot&&snapshot.observation.report.businessId===businessId&&snapshot.observation.businessName===businessName&&snapshot.period===periodRef.current?snapshot:null;
  const report=shown?.observation.report??null,cash=shown?.observation.cash,unapplied=period!==null&&!samePeriod(period,draft),document=preview?.snapshot===shown&&selection.current===preview?preview.document:null,disabled=parentBusy||loading||delivering;
- return <><div className="heading"><div><h1>Финансы</h1><p className="muted">{period?'Денежные движения · выбранный период':'По сохранённым заказам · за всё время'}</p></div><div className="actions"><button className="btn secondary" disabled={disabled} onClick={()=>void refresh()}>Обновить</button><button className="btn" disabled={disabled||!report} onClick={()=>{if(shown&&snapshotRef.current===shown)void refresh(true);}}>{period?'CSV заказов (всё время)':'Скачать CSV'}</button><button className="btn secondary" disabled={disabled||!shown||unapplied} onClick={()=>{if(shown)openPreview(shown);}}>Предпросмотр отчёта</button><button className="btn secondary" disabled={disabled} onClick={()=>chooseMode(period?null:allDates())}>{period?'Отчёт по заказам':'Денежный отчёт'}</button><button className="btn secondary" disabled={disabled} onClick={openCash}>Движения вне заказов</button></div></div>
+ return <><div className="heading"><div><h1>Финансы</h1><p className="muted">{period?'Денежные движения · выбранный период':'По сохранённым заказам · за всё время'}</p></div><div className="actions"><button className="btn secondary" disabled={disabled} onClick={()=>void refresh()}>Обновить</button><button className="btn" disabled={disabled||!report} onClick={()=>{if(shown&&snapshotRef.current===shown)void refresh(true);}}>{period?'CSV заказов (всё время)':'Скачать CSV'}</button><button className="btn secondary" disabled={disabled||!shown||unapplied} onClick={()=>{if(shown)openPreview(shown);}}>Предпросмотр отчёта</button><button className="btn secondary" disabled={disabled} onClick={()=>chooseMode(period?null:allDates())}>{period?'Отчёт по заказам':'Денежный отчёт'}</button><button className="btn secondary" disabled={disabled} onClick={openCash}>Движения вне заказов</button><button className="btn secondary" disabled={disabled} onClick={openAnalytics}>Аналитика</button></div></div>
  {period?<section className="card"><p>{CASH_REPORT_SCOPE}</p><p>{CASH_REPORT_LIMITS}</p><p>{CASH_ORDERS_SCOPE}</p><div className="form"><label>С даты<input aria-label="Начало периода" type="date" disabled={disabled} value={draft.from??''} onChange={e=>editPeriod({from:e.target.value||null})}/></label><label>По дату<input aria-label="Конец периода" type="date" disabled={disabled} value={draft.to??''} onChange={e=>editPeriod({to:e.target.value||null})}/></label><button className="btn secondary" disabled={disabled} onClick={applyPeriod}>Применить период</button></div>{unapplied&&<p>Период ещё не применён. Предпросмотр доступен после подтверждения.</p>}<p>{cashPeriodText(period)}</p></section>:<section className="card"><p>Управленческий отчёт только по подтверждённым заказам и записанным оплатам. Даты денежных операций в этом отчёте не представлены: разбивки по месяцам нет. Это не остаток счёта, налоговый отчёт или чистая прибыль бизнеса.</p><p className="muted">Не включает самостоятельные расходы, списания склада и физические возвраты товара. CSV содержит строки подтверждённых заказов без контактов и заметок; пустая сумма означает неизвестное значение.</p></section>}{(loading||parentBusy)&&<p role="status">Читаем актуальные данные отчёта…</p>}{error&&<div className="notice error" role="alert">Данные отчёта не подтверждены. {error}</div>}{notice&&<p role="status">{notice}</p>}
  {document&&preview&&<section className="card"><h2>{document.title}</h2>{document.branding?.accent&&<div aria-hidden="true" style={{height:4,background:document.branding.accent,marginBottom:8}}/>}{document.branding?.logo&&<img alt="Логотип документа" src={logoUrl(document.branding.logo)} style={{maxWidth:160,maxHeight:100,objectFit:'contain'}}/>}<pre className="order-document-text" tabIndex={0} aria-label="Текст финансового отчёта">{document.text}</pre><div className="actions">
   <button type="button" className="btn" disabled={disabled} onClick={()=>void deliver('pdf',preview)}>Скачать PDF</button>

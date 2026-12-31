@@ -1,3 +1,4 @@
+import {legacyExecutionFixture} from './legacy-execution-fixture.ts';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {IDBFactory} from 'fake-indexeddb';
@@ -20,12 +21,12 @@ test('real local journal keeps manual income and expense separate from order cas
  const f=await fixture();try{
   assert.equal(typeof f.s.applyLocalCashMovement,'function','Expected local manual cash journal');
   const originalFinance=await readFinanceDocument(f.s,'biz','QA');await f.s.saveLocalPlanningDocument({kind:'finance',document:originalFinance},'QA old report','original-report');const pinned=await f.s.readLocalSavedDocument('original-report');
-  const before=await f.s.exportBackup(3);
+  const before=await f.s.exportBackup(7);
   const a=await f.s.applyLocalCashMovement(command('income',0,income));await f.s.applyLocalCashMovement(command('expense',1,expense));await f.s.applyLocalCashMovement(command('transfer',2,transfer));
   const snapshot=await f.s.readLocalCashJournal();
   assert.deepEqual([snapshot.totals.income,snapshot.totals.expense,snapshot.totals.net],[100000,30000,70000]);assert.deepEqual(snapshot.totals.accounts.map(a=>[a.name,a.net]),[['Касса',50000],['Банк',20000]]);
   const order=await readFinanceDocument(f.s,'biz','QA');assert.deepEqual([order.report.received,order.report.refunded,order.report.netReceived],[50000,10000,40000]);assert.deepEqual(order,originalFinance);assert.deepEqual(await f.s.readLocalSavedDocument('original-report'),pinned);
-  const after=await f.s.exportBackup(3);assert.deepEqual({...after,cashMovements:undefined},{...before,cashMovements:undefined});assert.deepEqual(await f.peer.applyLocalCashMovement(command('income',0,income)),a);assert.deepEqual(await f.s.exportBackup(3),after);
+  const after=await f.s.exportBackup(7);assert.deepEqual({...after,cashMovements:undefined},{...before,cashMovements:undefined});assert.deepEqual(await f.peer.applyLocalCashMovement(command('income',0,income)),a);assert.deepEqual(await f.s.exportBackup(7),after);
  }finally{f.s.close();f.peer.close();}
 });
 
@@ -36,18 +37,18 @@ test('date, canonical aliases, transfers and one linked correction remain in the
   const a=await f.s.applyLocalCashMovement(command('income',0,{...income,account:'  касса  '}));assert.equal(a.action.kind==='income'?a.action.account:null,'Касса');
   await f.s.applyLocalCashMovement(command('expense',1,expense));
   await f.s.applyLocalCashMovement(command('transfer',2,{...transfer,fromAccount:'касса',toAccount:' Банк '}));
-  const before=await f.s.exportBackup(3);
+  const before=await f.s.exportBackup(7);
   for(const [id,action] of [
    ['same-account',{...transfer,fromAccount:'банк',toAccount:'БАНК'}],['negative',{...expense,amount:-1}],['zero',{...expense,amount:0}],['fraction',{...expense,amount:1.5}],['bad-date',{...expense,date:'2027-02-29'}],['no-category',{...expense,category:''}],['wrong-method',{...expense,method:'fake'}],
   ] as const)await assert.rejects(f.s.applyLocalCashMovement(command(id,3,action as CashAction)));
-  assert.deepEqual(await f.s.exportBackup(3),before);
+  assert.deepEqual(await f.s.exportBackup(7),before);
   const inverse=command('reverse-expense',3,{kind:'reverse',targetId:'expense',date:'2027-01-05',note:'Ошибка записи'});
   const correction=await f.s.applyLocalCashMovement(inverse);assert.deepEqual(await f.peer.applyLocalCashMovement(inverse),correction);
   let snapshot=await f.s.readLocalCashJournal();assert.deepEqual([snapshot.totals.income,snapshot.totals.expense,snapshot.totals.net],[100000,0,100000]);assert.deepEqual(snapshot.totals.accounts.map(a=>[a.name,a.net]),[['Касса',80000],['Банк',20000]]);
   assert.equal(snapshot.rows[1].action.kind,'expense');assert.deepEqual(snapshot.totals.reversedIds,['expense']);assert.equal(correction.action.kind==='reverse'?correction.action.targetId:null,'expense');
-  const corrected=await f.s.exportBackup(3);
+  const corrected=await f.s.exportBackup(7);
   for(const targetId of ['expense','reverse-expense','missing'])await assert.rejects(f.s.applyLocalCashMovement(command('bad-'+targetId,4,{kind:'reverse',targetId,date:'2027-01-06',note:''})));
-  assert.deepEqual(await f.s.exportBackup(3),corrected);
+  assert.deepEqual(await f.s.exportBackup(7),corrected);
   await f.s.applyLocalCashMovement(command('reverse-transfer',4,{kind:'reverse',targetId:'transfer',date:'2027-01-06',note:''}));
   snapshot=await f.s.readLocalCashJournal();assert.deepEqual([snapshot.totals.net,snapshot.totals.transfers],[100000,0]);assert.deepEqual(snapshot.totals.accounts.map(a=>[a.name,a.net]),[['Касса',100000],['Банк',0]]);
   await f.s.applyLocalCashMovement(command('bank-out',5,{...expense,account:'банк',amount:15000}));
@@ -58,20 +59,20 @@ test('date, canonical aliases, transfers and one linked correction remain in the
 test('cash commands bind exact original scope, generation, revision and action; real aborted write and stale view leave no entry',async()=>{
  const f=await fixture();try{
   const first=command('income',0,income),requests=await Promise.all([f.s.applyLocalCashMovement(first),f.peer.applyLocalCashMovement(first)]);assert.deepEqual(requests[0],requests[1]);assert.equal((await f.s.readLocalCashJournal()).revision,1);
-  const before=await f.s.exportBackup(3);
+  const before=await f.s.exportBackup(7);
   for(const changed of [{...first,action:{...income,note:'Подмена'}},{...first,generation:1},{...first,expectedRevision:1}]){
    assert.equal(await f.s.reviewLocalCashMovement(changed),'conflict');await assert.rejects(f.s.applyLocalCashMovement(changed));
   }
   await assert.rejects(f.s.applyLocalCashMovement(command('stale',0,expense)),CashConflictError);
-  await assert.rejects(f.s.applyLocalCashMovement({...command('foreign',1,expense),businessId:'other'}),CashConflictError);assert.deepEqual(await f.s.exportBackup(3),before);
+  await assert.rejects(f.s.applyLocalCashMovement({...command('foreign',1,expense),businessId:'other'}),CashConflictError);assert.deepEqual(await f.s.exportBackup(7),before);
   const db=await new Promise<IDBDatabase>((ok,no)=>{const r=f.factory.open('cash');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});
   const proto=Object.getPrototypeOf(db.transaction('cash_movements').objectStore('cash_movements')) as IDBObjectStore,add=proto.add;
   proto.add=function(...args:Parameters<IDBObjectStore['add']>){if(this.name==='cash_movements'){this.transaction.abort();throw Error('QA abort');}return add.apply(this,args);};
   const second=command('expense',1,expense);
   try{await assert.rejects(f.s.applyLocalCashMovement(second));}finally{proto.add=add;db.close();}
-  assert.deepEqual(await f.s.exportBackup(3),before);assert.equal(await f.s.reviewLocalCashMovement(second),'absent');
-  await f.s.restoreBackup(before,await f.s.previewBackup(before));const restored=await f.s.exportBackup(3);
-  await assert.rejects(f.s.applyLocalCashMovement(second),CashConflictError);assert.deepEqual(await f.s.exportBackup(3),restored);
+  assert.deepEqual(await f.s.exportBackup(7),before);assert.equal(await f.s.reviewLocalCashMovement(second),'absent');
+  await f.s.restoreBackup(before,await f.s.previewBackup(before));const restored=await f.s.exportBackup(7);
+  await assert.rejects(f.s.applyLocalCashMovement(second),CashConflictError);assert.deepEqual(await f.s.exportBackup(7),restored);
   assert.deepEqual(await f.s.applyLocalCashMovement(first),requests[0]);assert.equal(await f.s.reviewLocalCashMovement(first),'committed');
   const fresh={...second,generation:(await f.s.readLocalCashJournal()).generation};
   await f.s.applyLocalCashMovement(fresh);assert.equal((await f.s.readLocalCashJournal()).revision,2);assert.equal(await f.s.reviewLocalCashMovement(fresh),'committed');
@@ -80,10 +81,10 @@ test('cash commands bind exact original scope, generation, revision and action; 
 
 test('legacy archives omit the journal; immutable history survives full/settings restore and malformed journals reject before writes',async()=>{
  const f=await fixture();try{
-  const old=await f.s.exportBackup(3);assert.ok(!Object.hasOwn(old,'cashMovements'));assert.deepEqual(validateBackup(old),old);
+  const old=await f.s.exportBackup(7);assert.ok(!Object.hasOwn(old,'cashMovements'));assert.deepEqual(validateBackup(old),old);
   await f.s.applyLocalCashMovement(command('income',0,income));await f.s.applyLocalCashMovement(command('expense',1,expense));await f.s.applyLocalCashMovement(command('reversal',2,{kind:'reverse',targetId:'expense',date:'2027-01-04',note:'QA'}));
-  const full=await f.s.exportBackup(3);assert.equal(full.cashMovements?.length,3);assert.deepEqual(validateBackup(full),full);assert.equal((await f.s.previewBackup(full)).counts?.cashMovements,3);
-  await assert.rejects(f.s.previewBackup(old),/историю денежных движений/);assert.deepEqual(await f.s.exportBackup(3),full);
+  const full=await f.s.exportBackup(7);assert.equal(full.cashMovements?.length,3);assert.deepEqual(validateBackup(full),full);assert.equal((await f.s.previewBackup(full)).counts?.cashMovements,3);
+  await assert.rejects(f.s.previewBackup(old),/историю денежных движений/);assert.deepEqual(await f.s.exportBackup(7),full);
   const rows=full.cashMovements!,bad=[
    [],[rows[0],rows[0]],[rows[0],{...rows[1],revision:3}],
    [{...rows[0],businessId:'foreign'}],[{...rows[0],action:{...rows[0].action,date:'2027-02-30'}}],
@@ -96,8 +97,8 @@ test('legacy archives omit the journal; immutable history survives full/settings
   for(const cashMovements of bad){const malformed={...full,cashMovements};assert.throws(()=>validateBackup(malformed));await assert.rejects(f.s.previewBackup(malformed));}
   const target=await openLocalStore(new IDBFactory(),'cash-restore');try{await target.restoreBackup(full,await target.previewBackup(full));assert.deepEqual((await target.readLocalCashJournal()).rows,rows);assert.deepEqual((await target.readLocalCashJournal()).totals,(await f.s.readLocalCashJournal()).totals);}finally{target.close();}
   const settings=await f.s.exportBackup();await f.s.restoreBackup(settings,await f.s.previewBackup(settings));assert.deepEqual((await f.s.readLocalCashJournal()).rows,rows);
-  const latest=await f.s.exportBackup(3);const changed={...latest,cashMovements:latest.cashMovements!.map(row=>row.id==='income'?{...row,action:{...row.action,note:'Другой текст'}}:row)};
-  assert.doesNotThrow(()=>validateBackup(changed));await assert.rejects(f.s.previewBackup(changed),/историю денежных движений/);assert.deepEqual(await f.s.exportBackup(3),latest);
+  const latest=await f.s.exportBackup(7);const changed={...latest,cashMovements:latest.cashMovements!.map(row=>row.id==='income'?{...row,action:{...row.action,note:'Другой текст'}}:row)};
+  assert.doesNotThrow(()=>validateBackup(changed));await assert.rejects(f.s.previewBackup(changed),/историю денежных движений/);assert.deepEqual(await f.s.exportBackup(7),latest);
  }finally{f.s.close();f.peer.close();}
 });
 
@@ -119,11 +120,11 @@ function rawRows(db:IDBDatabase,names:readonly string[]){return new Promise<unkn
 
 test('DB14 upgrades add only an empty cash store and retire old writers; stockless V2 cash archive restores exactly',async()=>{
  const source=await fixture();let archive:FullBackupV3;
- try{const original=await readFinanceDocument(source.s,'biz','QA');await source.s.saveLocalPlanningDocument({kind:'finance',document:original},'QA','history');archive=await source.s.exportBackup(3);}finally{source.s.close();source.peer.close();}
+ try{const original=await readFinanceDocument(source.s,'biz','QA');await source.s.saveLocalPlanningDocument({kind:'finance',document:original},'QA','history');archive=legacyExecutionFixture(await source.s.exportBackup(7),3);}finally{source.s.close();source.peer.close();}
  const f=new IDBFactory(),raw=await oldV14(f,'v14-upgrade',archive!),names=Array.from(raw.objectStoreNames),rows=await rawRows(raw,names);
  await assert.rejects(openLocalStore(f,'v14-upgrade'),/заблокировано/i);raw.close();await new Promise(ok=>setTimeout(ok,0));
  const s=await openLocalStore(f,'v14-upgrade');try{
-  const upgraded=await new Promise<IDBDatabase>((ok,no)=>{const r=f.open('v14-upgrade');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});try{assert.equal(upgraded.version,21);assert.deepEqual(Array.from(upgraded.objectStoreNames).filter(n=>n!=='cash_movements'&&n!=='purchase_plan_versions'),names);assert.deepEqual(await rawRows(upgraded,names),rows);assert.deepEqual(await rawRows(upgraded,['cash_movements','purchase_plan_versions']),[[],[]]);}finally{upgraded.close();}
+  const upgraded=await new Promise<IDBDatabase>((ok,no)=>{const r=f.open('v14-upgrade');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});try{assert.equal(upgraded.version,22);assert.deepEqual(Array.from(upgraded.objectStoreNames).filter(n=>n!=='cash_movements'&&n!=='purchase_plan_versions'),names);assert.deepEqual(await rawRows(upgraded,names),rows);assert.deepEqual(await rawRows(upgraded,['cash_movements','purchase_plan_versions']),[[],[]]);}finally{upgraded.close();}
   await assert.rejects(new Promise<IDBDatabase>((ok,no)=>{const r=f.open('v14-upgrade',14);r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);}),/version/i);assert.deepEqual(await s.exportBackup(3),archive);
  }finally{s.close();}
  const stockless=await openLocalStore(new IDBFactory(),'v2-cash');try{

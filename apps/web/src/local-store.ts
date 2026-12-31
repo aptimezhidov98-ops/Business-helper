@@ -17,8 +17,8 @@ import { createOrderStores,makeOrderStore,type LocalOrderStore } from './order-s
 import { createDirectoryStores,makeDirectoryStore,type LocalDirectoryStore } from './directory-store.ts';
 import {createStockStore,type LocalStockStore} from './stock-store.ts';
 import {createCostingStore,type LocalCostingStore} from './costing-store.ts';
-import {makeFullBackupStore,localStockCivilDay,validateBackup,hasStockOrderMetadata,readRestoreGeneration,RESTORE_GENERATION_KEY,RestoreGenerationError,type TransactionGuard,type TransactionRead,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type FullBackupV4,type FullBackupV5,type FullBackupV6,type SettingsBackup,type BackupPreview} from './local-backup.ts';
-export {validateBackup,RestoreGenerationError,QuickSaleRejectedError,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type FullBackupV4,type FullBackupV5,type FullBackupV6,type SettingsBackup,type BackupPreview} from './local-backup.ts';
+import {makeFullBackupStore,localStockCivilDay,validateBackup,hasStockOrderMetadata,readRestoreGeneration,RESTORE_GENERATION_KEY,RestoreGenerationError,type TransactionGuard,type TransactionRead,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type FullBackupV4,type FullBackupV5,type FullBackupV6,type FullBackupV7,type SettingsBackup,type BackupPreview} from './local-backup.ts';
+export {validateBackup,RestoreGenerationError,QuickSaleRejectedError,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type FullBackupV4,type FullBackupV5,type FullBackupV6,type FullBackupV7,type SettingsBackup,type BackupPreview} from './local-backup.ts';
 
 export type StateRecord = { readonly revision: number; readonly state: WorkspaceState };
 export type SetupDraft = { readonly name: string; readonly profile: ProfileId };
@@ -45,7 +45,7 @@ const KEY = 'current';
 const DRAFT_KEY = 'setup_draft';
 const journalKey = (revision: number) => 'journal:' + String(revision).padStart(16,'0');
 // Material confirmations retire v7 writers. No rows or stores are rewritten.
-const DB_VERSION = 21; // Purchase plan versions; additive store, retire old writers.
+const DB_VERSION = 22; // Purchase plan versions; additive store, retire old writers.
 const initialRecord = (): StateRecord => ({ revision: 0, state: initialState() });
 function validateRecord(value: unknown): StateRecord {
   if (typeof value !== 'object' || value === null || !('revision' in value) || !('state' in value) ||
@@ -107,6 +107,7 @@ export interface LocalStore extends LocalOrderStore,LocalDirectoryStore,LocalSto
   exportBackup(version:4): Promise<FullBackupV4>;
   exportBackup(version:5): Promise<FullBackupV5>;
   exportBackup(version:6): Promise<FullBackupV6>;
+  exportBackup(version:7): Promise<FullBackupV7>;
   exportBackup(version:'full'): Promise<FullBackup>;
   previewBackup(input:unknown):Promise<BackupPreview>;
   restoreBackup(input: unknown, expectedRevision: number|BackupPreview): Promise<StateRecord>;
@@ -278,9 +279,11 @@ function makeStore(db: IDBDatabase,initialGeneration:number,today:()=>string): L
   function exportBackup(version:4):Promise<FullBackupV4>;
   function exportBackup(version:5):Promise<FullBackupV5>;
   function exportBackup(version:6):Promise<FullBackupV6>;
+  function exportBackup(version:7):Promise<FullBackupV7>;
   function exportBackup(version:'full'):Promise<FullBackup>;
-  async function exportBackup(version?:2|3|4|5|6|'full'):Promise<LocalBackup>{
+  async function exportBackup(version?:2|3|4|5|6|7|'full'):Promise<LocalBackup>{
     if(version==='full')return fullBackup.exportFullBackup();
+    if(version===7){const value=await fullBackup.exportFullBackup();if(value.formatVersion!==7)throw new Error('Нет подтверждённых дат исполнения.');return value;}
     if(version===6){const value=await fullBackup.exportFullBackup();if(value.formatVersion!==6)throw new Error('Нет учёта фактической себестоимости.');return value;}
     if(version===5){const value=await fullBackup.exportFullBackup();if(value.formatVersion!==5)throw new Error('Доступна полная копия формата '+value.formatVersion+'.');return value;}
     if(version===4){
@@ -290,14 +293,14 @@ function makeStore(db: IDBDatabase,initialGeneration:number,today:()=>string): L
     }
     if(version===3){
       const value=await fullBackup.exportFullBackup();
-      if(value.formatVersion===4||value.formatVersion===5||value.formatVersion===6)throw new Error('Сохранённые расчёты, закупку или складскую историю можно сохранить только в полной копии формата '+value.formatVersion+'.');
+      if(value.formatVersion===4||value.formatVersion===5||value.formatVersion===6||value.formatVersion===7)throw new Error('Сохранённые расчёты, закупку или складскую историю можно сохранить только в полной копии формата '+value.formatVersion+'.');
       if(value.formatVersion!==3)throw new Error('Копия формата 3 превышает локальный предел размера. Доступна полная копия формата 2 без склада.');
       return value;
     }
     if(version===2){
       const value=await fullBackup.exportFullBackup();
       if(value.formatVersion===2)return value;
-      if(value.formatVersion===4||value.formatVersion===5||value.formatVersion===6)throw new Error('Сохранённые расчёты, закупку или складскую историю можно сохранить только в полной копии формата '+value.formatVersion+'.');
+      if(value.formatVersion===4||value.formatVersion===5||value.formatVersion===6||value.formatVersion===7)throw new Error('Сохранённые расчёты, закупку или складскую историю можно сохранить только в полной копии формата '+value.formatVersion+'.');
       const {stockLedgers,...legacy}=value;
       if(stockLedgers.length||hasStockOrderMetadata(value.orders))throw new Error('Склад и подтверждённые складские связи можно сохранить только в полной копии формата 3.');
       return {...legacy,formatVersion:2};

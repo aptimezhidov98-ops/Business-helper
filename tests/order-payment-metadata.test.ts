@@ -1,3 +1,4 @@
+import {legacyExecutionFixture} from './legacy-execution-fixture.ts';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {IDBFactory} from 'fake-indexeddb';
@@ -27,10 +28,10 @@ test('actual receipt/refund retain optional metadata in immutable order operatio
   const ret=command(order,'refund',{type:'refund',amount:10000,payment:refund} as OrderAction);order=await s.applyLocalOrder(ret);
   assert.deepEqual(order.payments[2],{operationId:'refund',kind:'refunded',amount:10000,payment:refund});
   assert.deepEqual([orderSummary(order).received,orderSummary(order).refunded,orderSummary(order).netReceived],[50000,10000,40000]);assert.equal((await s.readLocalCashJournal()).revision,0);assert.deepEqual(await s.readLocalSavedDocument('old-report'),saved);const latest=await readFinanceDocument(s,businessId,'QA');assert.match(latest.text,/Даты денежных операций в этом отчёте не представлены/);assert.doesNotMatch(latest.text,/QA терминал|2027-01-02/);
-  const after=await s.exportBackup(3);assert.deepEqual((after.orders[0] as any).events.slice(0,2),(before.orders[0] as any).events);assert.deepEqual((after.orderOperations as any[]).filter(r=>r.opId==='legacy-pay'),(before.orderOperations as any[]).filter(r=>r.opId==='legacy-pay'));
+  const after=await s.exportBackup(7);assert.deepEqual((after.orders[0] as any).events.slice(0,2),(before.orders[0] as any).events);assert.deepEqual((after.orderOperations as any[]).filter(r=>r.opId==='legacy-pay'),(before.orderOperations as any[]).filter(r=>r.opId==='legacy-pay'));
   assert.deepEqual(validateBackup(after),after);
   for(const changed of [{...c,action:{type:'receive',amount:40000}},...Object.entries({date:'2027-01-04',method:'cash',source:'QA другая запись',account:'Касса'}).map(([field,value])=>({...c,action:{...c.action,payment:{...paid,[field]:value}}})),{...c,expectedRevision:c.expectedRevision+1}])await assert.rejects(s.applyLocalOrder(changed as OrderCommand));
-  assert.deepEqual(await s.applyLocalOrder(c),order);assert.deepEqual(await s.applyLocalOrder(oldCommand),order);assert.deepEqual(await s.exportBackup(3),after);
+  assert.deepEqual(await s.applyLocalOrder(c),order);assert.deepEqual(await s.applyLocalOrder(oldCommand),order);assert.deepEqual(await s.exportBackup(7),after);
   const target=await openLocalStore(new IDBFactory(),'payment-restore');try{await target.restoreBackup(after,await target.previewBackup(after));assert.deepEqual(await target.readLocalOrder('order'),order);assert.deepEqual(await target.readLocalSavedDocument('old-report'),saved);assert.deepEqual(await target.applyLocalOrder(c),order);assert.deepEqual(await target.applyLocalOrder(ret),order);}finally{target.close();}
  }finally{s.close();peer.close();}
 });
@@ -62,11 +63,11 @@ test('settled quick sale binds actual metadata to its one payment and identical 
   await assert.rejects((s.completeLocalQuickSale as any)(unpaid,'unpaid',0,paid));assert.deepEqual(await s.exportBackup(3),before);
   const complete=(store:LocalStore,payment:unknown)=>(store.completeLocalQuickSale as any)(request,'sale',40000,payment);
   const [a,b]=await Promise.all([complete(s,paid),complete(peer,paid)]);assert.deepEqual(a,b);assert.equal(a.status,'completed');assert.deepEqual(a.payments,[{operationId:'sale-qs-pay',kind:'received',amount:40000,payment:paid}]);
-  const after=await s.exportBackup(3);for(const wrong of [undefined,{...paid,date:'2027-01-04'},{...paid,source:'Другая запись'},{...paid,method:'cash'},{...paid,account:'Касса'}])await assert.rejects(complete(s,wrong));assert.deepEqual(await s.exportBackup(3),after);
+  const after=await s.exportBackup(7);for(const wrong of [undefined,{...paid,date:'2027-01-04'},{...paid,source:'Другая запись'},{...paid,method:'cash'},{...paid,account:'Касса'}])await assert.rejects(complete(s,wrong));assert.deepEqual(await s.exportBackup(7),after);
   const old=await s.completeLocalQuickSale(legacy,'old',100);assert.deepEqual(old.payments,[{operationId:'old-qs-pay',kind:'received',amount:100}]);await assert.rejects((s.completeLocalQuickSale as any)(legacy,'old',100,paid));
   const pending=await s.completeLocalQuickSale(unpaid,'unpaid',0);assert.deepEqual(pending.payments,[]);
   assert.equal((await s.readLocalCashJournal()).revision,0);
-  const archive=await s.exportBackup(3),target=await openLocalStore(new IDBFactory(),'sale-restore');try{await target.restoreBackup(archive,await target.previewBackup(archive));assert.deepEqual(await complete(target,paid),a);assert.deepEqual(await target.completeLocalQuickSale(legacy,'old',100),old);assert.deepEqual(await target.completeLocalQuickSale(unpaid,'unpaid',0),pending);}finally{target.close();}
+  const archive=await s.exportBackup(7),target=await openLocalStore(new IDBFactory(),'sale-restore');try{await target.restoreBackup(archive,await target.previewBackup(archive));assert.deepEqual(await complete(target,paid),a);assert.deepEqual(await target.completeLocalQuickSale(legacy,'old',100),old);assert.deepEqual(await target.completeLocalQuickSale(unpaid,'unpaid',0),pending);}finally{target.close();}
  }finally{s.close();peer.close();}
 });
 
@@ -94,7 +95,7 @@ test('versions 15 and 16 upgrade retires incompatible old writers without rewrit
  const names=Array.from(raw.objectStoreNames),dump=(db:IDBDatabase)=>new Promise<unknown[]>((ok,no)=>{const tx=db.transaction(names),requests=names.map(n=>tx.objectStore(n).getAll());tx.oncomplete=()=>ok(requests.map(r=>r.result));tx.onabort=()=>no(tx.error);}),before=await dump(raw);
  await assert.rejects(openLocalStore(f,'old-payment'),/заблокировано/i);raw.close();await new Promise(ok=>setTimeout(ok,0));
  const upgraded=await openLocalStore(f,'old-payment');try{
-  const db=await new Promise<IDBDatabase>((ok,no)=>{const r=f.open('old-payment');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});try{assert.equal(db.version,21);assert.deepEqual(Array.from(db.objectStoreNames).filter(n=>n!=='purchase_plan_versions'),names);assert.deepEqual(await dump(db),before);const empty=await new Promise<unknown[]>((ok,no)=>{const q=db.transaction('purchase_plan_versions').objectStore('purchase_plan_versions').getAll();q.onsuccess=()=>ok(q.result);q.onerror=()=>no(q.error);});assert.deepEqual(empty,[]);}finally{db.close();}
+  const db=await new Promise<IDBDatabase>((ok,no)=>{const r=f.open('old-payment');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});try{assert.equal(db.version,22);assert.deepEqual(Array.from(db.objectStoreNames).filter(n=>n!=='purchase_plan_versions'),names);assert.deepEqual(await dump(db),before);const empty=await new Promise<unknown[]>((ok,no)=>{const q=db.transaction('purchase_plan_versions').objectStore('purchase_plan_versions').getAll();q.onsuccess=()=>ok(q.result);q.onerror=()=>no(q.error);});assert.deepEqual(empty,[]);}finally{db.close();}
   await assert.rejects(new Promise<IDBDatabase>((ok,no)=>{const r=f.open('old-payment',version);r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);}),/version/i);assert.deepEqual(await upgraded.exportBackup(3),archive);
  }finally{upgraded.close();}
  }
@@ -117,7 +118,7 @@ test('actual near-cap full backup rejects oversized dated receipt and refund bef
   receive=await ordinary(source.s);originalCommand=command(receive,'prior-dated',{type:'receive',amount:100,payment:{date:'2027-01-02'}});receive=await source.s.applyLocalOrder(originalCommand);
   refundOrder=await source.s.createLocalOrder(input('refund'),'refund-create');
   for(const [opId,action] of [['refund-confirm',{type:'confirm'}],['refund-paid',{type:'receive',amount:1000}],['refund-cancel',{type:'cancel_all'}]] as const)refundOrder=await source.s.applyLocalOrder(command(refundOrder,opId,action));
-  archive=await source.s.exportBackup(3);
+  archive=legacyExecutionFixture(await source.s.exportBackup(7),3);
  }finally{source.s.close();source.peer.close();}
  const cap=16*1024*1024,size=(value:unknown)=>Buffer.byteLength(JSON.stringify(value));
  // A valid historical directory receipt, not a bypassed size validator.

@@ -8,13 +8,13 @@ import {purchaseFixture} from './purchase-fixture.ts';
 const input={businessId:'biz',id:'supplier',name:'QA Поставщик',contact:'qa contact',note:'qa note',archived:false};
 test('supplier history and revisions isolated from clients/catalog/orders/stock, exact replay and stale, archive without deletion',async()=>{
  const {s,peer}=await purchaseFixture();try{
- const legacy=await s.exportBackup(4),purchase=buildPurchaseDocument(await s.readLocalStockDirectory());const current=await s.readLocalSupplierDirectory();assert.deepEqual(current.entries,[]);
+ const legacy=await s.exportBackup(7),purchase=buildPurchaseDocument(await s.readLocalStockDirectory());const current=await s.readLocalSupplierDirectory();assert.deepEqual(current.entries,[]);
  const created=await s.createLocalSupplier(input,'supplier-create',current.generation);assert.equal(created.revision,0);assert.equal(created.archived,false);
  assert.deepEqual(await s.createLocalSupplier(input,'supplier-create',current.generation),created);await assert.rejects(s.createLocalSupplier({...input,name:'Different'},'supplier-create',current.generation));
  const renamed=await peer.updateLocalSupplier({...input,name:'Новое имя'},0,'supplier-edit',current.generation);assert.equal(renamed.revision,1);
  await assert.rejects(s.updateLocalSupplier({...input,name:'Устаревшее'},0,'supplier-stale',current.generation),/Версия/);
  const archived=await s.updateLocalSupplier({...input,name:renamed.name,archived:true},1,'supplier-archive',current.generation);assert.equal(archived.revision,2);assert.equal(archived.archived,true);assert.deepEqual((await s.readLocalSupplierDirectory()).entries,[archived]);
- const final=await s.exportBackup(4);assert.deepEqual(validateBackup(final),final);assert.deepEqual(final.stockLedgers,legacy.stockLedgers);assert.deepEqual(final.orders,legacy.orders);assert.deepEqual(final.orderOperations,legacy.orderOperations);assert.deepEqual(final.costingVersions,legacy.costingVersions);assert.deepEqual(buildPurchaseDocument(await s.readLocalStockDirectory()),purchase);
+ const final=await s.exportBackup(7);assert.deepEqual(validateBackup(final),final);assert.deepEqual(final.stockLedgers,legacy.stockLedgers);assert.deepEqual(final.orders,legacy.orders);assert.deepEqual(final.orderOperations,legacy.orderOperations);assert.deepEqual(final.costingVersions,legacy.costingVersions);assert.deepEqual(buildPurchaseDocument(await s.readLocalStockDirectory()),purchase);
  assert.deepEqual(final.directoryRecords.filter(r=>(r as {kind:string}).kind!=='supplier'),legacy.directoryRecords);assert.deepEqual(final.directoryOperations.filter(r=>(r as {kind:string}).kind!=='supplier'),legacy.directoryOperations);
  assert.equal(final.directoryRecords.filter(r=>(r as {kind:string}).kind==='supplier').length,1);assert.equal(final.directoryOperations.filter(r=>(r as {kind:string}).kind==='supplier').length,3);
  assert.equal(await s.readLocalClient('supplier'),null);assert.equal(await s.readLocalCatalogItem('supplier'),null);assert.equal((await s.readDirectorySnapshot('catalog')).entries.length,legacy.directoryRecords.length);

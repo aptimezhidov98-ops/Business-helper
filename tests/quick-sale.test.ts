@@ -34,12 +34,12 @@ test('quick sale commits new anonymous order, completed quantities, exact cash, 
   assert.deepEqual(a,b);assert.equal(a.clientId,null);assert.equal(a.status,'completed');assert.equal(a.confirmed,true);assert.ok(a.lines.every(l=>l.fulfilledMilli===l.quantityMilli&&l.cancelledMilli===0));
   assert.equal(orderSummary(a).total,5000);assert.equal(orderSummary(a).received,2300);assert.equal(orderSummary(a).remainingDue,2700);assert.equal(orderSummary(a).recognizedRevenue,5000);assert.equal(orderSummary(a).recognizedCost,2500);
   assert.deepEqual(await balance(s,'sku'),[2000,2000,0,0]);assert.deepEqual(await balance(s,'other'),[4000,0,4000,0]);assert.deepEqual(await s.readLocalOrder('prior'),prior);
-  const after=await s.exportBackup(3);assert.equal(after.orders.length,2);assert.equal(after.orderOperations.length,before.orderOperations.length+7);assert.deepEqual(after.directoryRecords,before.directoryRecords);assert.deepEqual(after.directoryOperations,before.directoryOperations);
+  const after=await s.exportBackup(7);assert.equal(after.orders.length,2);assert.equal(after.orderOperations.length,before.orderOperations.length+7);assert.deepEqual(after.directoryRecords,before.directoryRecords);assert.deepEqual(after.directoryOperations,before.directoryOperations);
   assert.deepEqual(after.stockLedgers.map(l=>[l.scope.catalogId,l.events.slice(-2).map(e=>e.action.type)]),[['other',['reserve','fulfill']],['sku',['fulfill','fulfill']]]);
   const report=await readFinanceReport(s,businessId);assert.equal(report.rows.length,2);assert.equal(report.revenue.value,5000);assert.equal(report.received,2300);
   for(const changed of [0,5000])await assert.rejects(s.completeLocalQuickSale(sale,'sale-op',changed),/операц|данн/i);
   await assert.rejects(s.completeLocalQuickSale({...sale,lines:[...sale.lines.slice(0,3),{...sale.lines[3],unitPrice:2000}]},'sale-op',2300),/операц|данн/i);
-  assert.deepEqual(await s.exportBackup(3),after);assert.deepEqual(validateBackup(after),after);
+  assert.deepEqual(await s.exportBackup(7),after);assert.deepEqual(validateBackup(after),after);
   const restored=await open(new IDBFactory());try{await restored.restoreBackup(after,await restored.previewBackup(after));assert.deepEqual(await restored.readLocalOrder('sale'),a);assert.deepEqual(await restored.completeLocalQuickSale(sale,'sale-op',2300),a);assert.deepEqual(await restored.readLocalStock('sku'),await s.readLocalStock('sku'));}finally{restored.close();}
  }finally{s.close();peer.close();}
 });
@@ -97,8 +97,8 @@ test('quick sale rejects saved recipe or kit without actual consumption confirma
   const before=await s.exportBackup(4);assert.deepEqual(await balance(s,'sku'),[5000,3000,2000,0]);
   const sold=await s.completeLocalQuickSale(input('direct-mixed',[line('a',sku,2000)]),'direct-mixed',2000);
   assert.equal(sold.status,'completed');assert.deepEqual(await balance(s,'sku'),[3000,3000,0,0]);assert.deepEqual(await s.readLocalOrder(confirmed.id),confirmed);
-  const mixed=await s.exportBackup(4);assert.deepEqual(mixed.costingVersions,before.costingVersions);assert.deepEqual(mixed.directoryOperations,before.directoryOperations);assert.deepEqual(validateBackup(mixed),mixed);
+  const mixed=await s.exportBackup(7);assert.deepEqual(mixed.costingVersions,before.costingVersions);assert.deepEqual(mixed.directoryOperations,before.directoryOperations);assert.deepEqual(validateBackup(mixed),mixed);
   const ledger=mixed.stockLedgers.find(l=>l.scope.catalogId==='sku')!;assert.deepEqual(ledger.events.map(e=>e.action.type),['opening','reserve','reserve_v2','reserve','fulfill']);
-  assert.deepEqual(await s.completeLocalQuickSale(input('direct-mixed',[line('a',sku,2000)]),'direct-mixed',2000),sold);assert.deepEqual(await s.exportBackup(4),mixed);
+  assert.deepEqual(await s.completeLocalQuickSale(input('direct-mixed',[line('a',sku,2000)]),'direct-mixed',2000),sold);assert.deepEqual(await s.exportBackup(7),mixed);
  }finally{s.close();}
 });

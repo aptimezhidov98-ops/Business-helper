@@ -61,7 +61,7 @@ test('central historical list opens all three planning types and exports each re
  const recorded=documentFromObservation(await f.s.readLocalFinanceCashObservation({from:'2027-01-03',to:'2027-01-03'}));
  await f.s.saveLocalPlanningDocument({kind:'finance',document:recorded},'=История QA','hist-recorded');
  await f.s.applyLocalCashMovement({businessId:'biz',expectedRevision:journal.revision+1,generation:journal.generation,opId:'qa-later',action:{kind:'expense',date:'2027-01-03',amount:10000,account:'Банк',method:'cash',category:'QA',source:'',note:''}});
- await f.intake();const before=await f.s.exportBackup(4);
+ await f.intake();const before=await f.s.exportBackup(7);
  const host=fakePrintWindow(),blobs:Blob[]=[],names:string[]=[],oldCreate=URL.createObjectURL,oldRevoke=URL.revokeObjectURL,oldFetch=globalThis.fetch;URL.createObjectURL=value=>{blobs.push(value as Blob);return 'blob:qa';};URL.revokeObjectURL=()=>{};globalThis.fetch=async()=>new Response(await readFile(new URL('../apps/web/src/assets/NotoSans-Regular.ttf',import.meta.url)));
  Object.assign(globalThis,{window:{...host.window,atob:globalThis.atob,btoa:globalThis.btoa},document:{body:{append(){}},createElement(tag:string){assert.equal(tag,'a');return {href:'',download:'',click(){names.push(this.download);},remove(){}};}}});slots=[];component=()=>Panel({store:f.s,businessId:'biz',demo:false,parentBusy:false,isParentBusy:()=>false,onBack(){}});
  try{
@@ -78,7 +78,7 @@ test('central historical list opens all three planning types and exports each re
    if(kind==='recorded'){assert.match(host.text(host.frames[count].target.body),/700,00 ₽/);assert.doesNotMatch(host.text(host.frames[count].target.body),/PRIVATE CASH/);const archived=await openDirectoryXlsx(new Uint8Array(await blobs[start+1].arrayBuffer()));assert.ok(archived.readSheet('Движения').rows.some(r=>r.includes('qa-recorded')&&r.at(-1)==='700'));assert.ok(!archived.readSheet('Движения').rows.some(r=>r.includes('qa-later')));}
    click('К списку версий');
   }
-  assert.equal(names.length,12);assert.deepEqual(await f.s.exportBackup(4),before);
+  assert.equal(names.length,12);assert.deepEqual(await f.s.exportBackup(7),before);
  }finally{URL.createObjectURL=oldCreate;URL.revokeObjectURL=oldRevoke;globalThis.fetch=oldFetch;for(const s of slots)s.cleanup?.();Reflect.deleteProperty(globalThis,'window');Reflect.deleteProperty(globalThis,'document');f.s.close();f.peer.close();}
 });
 

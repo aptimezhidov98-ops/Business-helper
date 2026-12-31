@@ -1,3 +1,4 @@
+import {legacyExecutionFixture} from './legacy-execution-fixture.ts';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {IDBFactory} from 'fake-indexeddb';
@@ -88,11 +89,11 @@ const rawOpen=(f:IDBFactory,name:string,version?:number)=>new Promise<IDBDatabas
 const snapshot=(base:IDBDatabase)=>new Promise<unknown[]>((ok,no)=>{const names=Array.from(base.objectStoreNames),tx=base.transaction(names),gets=names.map(name=>tx.objectStore(name).getAll());tx.oncomplete=()=>ok(gets.map(g=>g.result));tx.onabort=()=>no(tx.error);});
 test('V9 closed archive history upgrades to V13 with identical old archive bytes, blocked obsolete writer and no new object stores',async()=>{
  const s=await openLocalStore(new IDBFactory(),db);await s.updateState(w=>workspace.createWorkspace(w,businessId,'QA','universal'));
- const sale=await s.completeLocalQuickSale(plain('sale'),'sale',1000);await s.applyLocalOrder(command(sale,'archive',{type:'set_archived',archived:true}));const draft=await s.createLocalOrder(plain('draft'),'draft'),before=await s.exportBackup(3);s.close();
+ const sale=await s.completeLocalQuickSale(plain('sale'),'sale',1000);await s.applyLocalOrder(command(sale,'archive',{type:'set_archived',archived:true}));const draft=await s.createLocalOrder(plain('draft'),'draft'),before=legacyExecutionFixture(await s.exportBackup(7),3);s.close();
  const target=new IDBFactory(),old=await rawV9(target,'upgrade',before),names=Array.from(old.objectStoreNames),rows=await snapshot(old);
  try{await assert.rejects(openLocalStore(target,'upgrade'),/заблокировано/i);}finally{old.close();}
  await new Promise(resolve=>setTimeout(resolve,0));const accepted=await openLocalStore(target,'upgrade');
- try{const raw=await rawOpen(target,'upgrade');try{assert.equal(raw.version,21);const currentNames=Array.from(raw.objectStoreNames),currentRows=await snapshot(raw);assert.deepEqual(currentNames.filter(n=>n!=='saved_documents'&&n!=='cash_movements'&&n!=='purchase_plan_versions'),names);assert.deepEqual(currentRows.filter((_,i)=>currentNames[i]!=='saved_documents'&&currentNames[i]!=='cash_movements'&&currentNames[i]!=='purchase_plan_versions'),rows);assert.deepEqual(currentRows[currentNames.indexOf('saved_documents')],[]);assert.deepEqual(currentRows[currentNames.indexOf('cash_movements')],[]);assert.deepEqual(currentRows[currentNames.indexOf('purchase_plan_versions')],[]);}finally{raw.close();}
+ try{const raw=await rawOpen(target,'upgrade');try{assert.equal(raw.version,22);const currentNames=Array.from(raw.objectStoreNames),currentRows=await snapshot(raw);assert.deepEqual(currentNames.filter(n=>n!=='saved_documents'&&n!=='cash_movements'&&n!=='purchase_plan_versions'),names);assert.deepEqual(currentRows.filter((_,i)=>currentNames[i]!=='saved_documents'&&currentNames[i]!=='cash_movements'&&currentNames[i]!=='purchase_plan_versions'),rows);assert.deepEqual(currentRows[currentNames.indexOf('saved_documents')],[]);assert.deepEqual(currentRows[currentNames.indexOf('cash_movements')],[]);assert.deepEqual(currentRows[currentNames.indexOf('purchase_plan_versions')],[]);}finally{raw.close();}
   await assert.rejects(rawOpen(target,'upgrade',9),/version/i);assert.equal(JSON.stringify(await accepted.exportBackup(3)),JSON.stringify(before));assert.equal((await accepted.readLocalOrder('sale'))?.archived,true);
   const stage=workspace.orderWorkflow((await accepted.readState()).state.workspace!).stages[0];assert.deepEqual((await accepted.applyLocalOrder(command(draft,'stage',{type:'set_work_stage',stage}))).workStage,stage);
   const rollback=await rawV9(new IDBFactory(),'rollback',before);try{assert.equal(rollback.version,9);assert.deepEqual(await snapshot(rollback),rows);}finally{rollback.close();}

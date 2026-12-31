@@ -1,3 +1,4 @@
+import {legacyExecutionFixture} from './legacy-execution-fixture.ts';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {IDBFactory} from 'fake-indexeddb';
@@ -42,11 +43,11 @@ async function fixture(factory=new IDBFactory(),name=db){
 test('real archive/return preserves stock, finance, history, repeat order and all old receipts; backup restore and exact replay',async()=>{
  const {s,sale,draft,factory}=await fixture(),peer=await openLocalStore(factory,db);
  try{
-  const before=await s.exportBackup(3),finance=await readFinanceReport(s,businessId),stock=await s.readLocalStock('sku'),req=archived(sale,'archive');
-  await assert.rejects(s.applyLocalOrder(archived(draft,'wrong')),/заверш|закры|архив/i);assert.deepEqual(await s.exportBackup(3),before);
+  const before=await s.exportBackup(7),finance=await readFinanceReport(s,businessId),stock=await s.readLocalStock('sku'),req=archived(sale,'archive');
+  await assert.rejects(s.applyLocalOrder(archived(draft,'wrong')),/заверш|закры|архив/i);assert.deepEqual(await s.exportBackup(7),before);
   const [a,b]=await Promise.all([s.applyLocalOrder(req),peer.applyLocalOrder(req)]);
   assert.deepEqual(a,b);assert.equal(a.archived,true);assert.deepEqual(orderData(a),orderData(sale));assert.deepEqual(await readFinanceReport(s,businessId),finance);assert.deepEqual(await s.readLocalStock('sku'),stock);
-  const after=await s.exportBackup(3);assert.equal(after.orderOperations.length,before.orderOperations.length+1);assert.ok(before.orderOperations.every(row=>after.orderOperations.some(other=>JSON.stringify(row)===JSON.stringify(other))));assert.deepEqual(after.stockLedgers,before.stockLedgers);assert.deepEqual(after.directoryRecords,before.directoryRecords);assert.deepEqual(after.directoryOperations,before.directoryOperations);
+  const after=await s.exportBackup(7);assert.equal(after.orderOperations.length,before.orderOperations.length+1);assert.ok(before.orderOperations.every(row=>after.orderOperations.some(other=>JSON.stringify(row)===JSON.stringify(other))));assert.deepEqual(after.stockLedgers,before.stockLedgers);assert.deepEqual(after.directoryRecords,before.directoryRecords);assert.deepEqual(after.directoryOperations,before.directoryOperations);
   const stored=(after.orders as RecordEnvelope[]).find(o=>o.orderId===sale.id)!;assert.deepEqual(stored.events.at(-1),req);assert.deepEqual(validateBackup(after),after);
   const repeat=repeatOrderForm(a,businessId,await s.listLocalClients(),await s.listLocalCatalogItems());assert.equal(repeat.form.lines[0].price,'10,00');assert.notEqual(repeat.form.id,a.id);assert.equal('archived'in repeat.form,false);
   const restored=await openLocalStore(new IDBFactory(),db);try{
@@ -60,10 +61,10 @@ test('real archive/return preserves stock, finance, history, repeat order and al
 
 test('forged archive event for a draft fails full validation and restore before writes even with matching receipt',async()=>{
  const {s,draft}=await fixture();try{
-  const before=await s.exportBackup(3),bad=structuredClone(before),row=(bad.orders as RecordEnvelope[]).find(o=>o.orderId===draft.id)!;
+  const before=await s.exportBackup(7),bad=structuredClone(before),row=(bad.orders as RecordEnvelope[]).find(o=>o.orderId===draft.id)!;
   const event=archived(draft,'forged');row.events=[...row.events,event];row.operationKeys=[...row.operationKeys,businessId+':'+event.opId];
   const receipt:Receipt={businessId,orderId:draft.id,opId:event.opId,kind:'command',fingerprint:orderActionFingerprint(event.action),revision:draft.revision+1};bad.orderOperations.push(receipt);
-  assert.throws(()=>validateBackup(bad),/заверш|закры|архив/i);await assert.rejects(s.previewBackup(bad));await assert.rejects(s.restoreBackup(bad,before.revision));assert.deepEqual(await s.exportBackup(3),before);
+  assert.throws(()=>validateBackup(bad),/заверш|закры|архив/i);await assert.rejects(s.previewBackup(bad));await assert.rejects(s.restoreBackup(bad,before.revision));assert.deepEqual(await s.exportBackup(7),before);
  }finally{s.close();}
 });
 
@@ -81,13 +82,13 @@ async function rawV8(factory:IDBFactory,name:string,old:FullBackupV3){
 const rawAll=(f:IDBFactory,name:string,version?:number)=>new Promise<IDBDatabase>((ok,no)=>{const r=version===undefined?f.open(name):f.open(name,version);r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});
 const snapshot=(base:IDBDatabase)=>new Promise<unknown[]>((ok,no)=>{const names=Array.from(base.objectStoreNames),tx=base.transaction(names),gets=names.map(name=>tx.objectStore(name).getAll());tx.oncomplete=()=>ok(gets.map(g=>g.result));tx.onabort=()=>no(tx.error);});
 test('existing V8 blocks incompatible writer; V15 opens byte-equivalent old rows with empty document/cash stores',async()=>{
- const {s,sale}=await fixture(),before=await s.exportBackup(3);s.close();
+ const {s,sale}=await fixture(),before=legacyExecutionFixture(await s.exportBackup(7),3);s.close();
  const target=new IDBFactory(),old=await rawV8(target,'upgrade',before),names=Array.from(old.objectStoreNames),rows=await snapshot(old);
  try{await assert.rejects(openLocalStore(target,'upgrade'),/заблокировано/i);}finally{old.close();}
  await new Promise(resolve=>setTimeout(resolve,0));
  const accepted=await openLocalStore(target,'upgrade');
  try{
-  const raw=await rawAll(target,'upgrade');try{assert.equal(raw.version,21);const currentNames=Array.from(raw.objectStoreNames),currentRows=await snapshot(raw);assert.deepEqual(currentNames.filter(n=>n!=='saved_documents'&&n!=='cash_movements'&&n!=='purchase_plan_versions'),names);assert.deepEqual(currentRows.filter((_,i)=>currentNames[i]!=='saved_documents'&&currentNames[i]!=='cash_movements'&&currentNames[i]!=='purchase_plan_versions'),rows);assert.deepEqual(currentRows[currentNames.indexOf('saved_documents')],[]);assert.deepEqual(currentRows[currentNames.indexOf('cash_movements')],[]);assert.deepEqual(currentRows[currentNames.indexOf('purchase_plan_versions')],[]);}finally{raw.close();}
+  const raw=await rawAll(target,'upgrade');try{assert.equal(raw.version,22);const currentNames=Array.from(raw.objectStoreNames),currentRows=await snapshot(raw);assert.deepEqual(currentNames.filter(n=>n!=='saved_documents'&&n!=='cash_movements'&&n!=='purchase_plan_versions'),names);assert.deepEqual(currentRows.filter((_,i)=>currentNames[i]!=='saved_documents'&&currentNames[i]!=='cash_movements'&&currentNames[i]!=='purchase_plan_versions'),rows);assert.deepEqual(currentRows[currentNames.indexOf('saved_documents')],[]);assert.deepEqual(currentRows[currentNames.indexOf('cash_movements')],[]);assert.deepEqual(currentRows[currentNames.indexOf('purchase_plan_versions')],[]);}finally{raw.close();}
   await assert.rejects(rawAll(target,'upgrade',8),/version/i);assert.deepEqual(await accepted.exportBackup(3),before);assert.deepEqual(await accepted.readLocalOrder(sale.id),sale);
   const archivedOrder=await accepted.applyLocalOrder(archived(sale,'archive'));assert.equal(archivedOrder.archived,true);
   const rollback=await rawV8(new IDBFactory(),'rollback',before);try{assert.equal(rollback.version,8);assert.deepEqual(await snapshot(rollback),rows);}finally{rollback.close();}
@@ -102,18 +103,18 @@ test('archive with current unpaid debt or pending refund requires exact acknowle
   let refund=await s.createLocalOrder(x,'refund-create');
   for(const [id,action] of [['refund-confirm',{type:'confirm'}],['refund-pay',{type:'receive',amount:2000}],['refund-issue',{type:'fulfill_line',lineId:'a',quantityMilli:1000}],['refund-cancel',{type:'cancel_all'}]] as [string,OrderAction][])refund=await s.applyLocalOrder(command(refund,id,action));
   assert.equal(orderSummary(unpaid).remainingDue,600);assert.equal(orderSummary(refund).refundDue,1000);
-  const before=await s.exportBackup(3),finance=await readFinanceReport(s,businessId);
+  const before=await s.exportBackup(7),finance=await readFinanceReport(s,businessId);
   const ack=(order:Order,id:string,remainingDue:number|null,refundDue:number|null)=>command(order,id,{type:'set_archived',archived:true,acknowledgedObligations:{remainingDue,refundDue}});
-  for(const bad of [archived(unpaid,'missing'),ack(unpaid,'wrong',1000,0),archived(refund,'no-refund-proof'),ack(refund,'wrong-refund',0,500)]){await assert.rejects(s.applyLocalOrder(bad),/подтверж|сумм|долг|возврат/i);assert.deepEqual(await s.exportBackup(3),before);}
+  for(const bad of [archived(unpaid,'missing'),ack(unpaid,'wrong',1000,0),archived(refund,'no-refund-proof'),ack(refund,'wrong-refund',0,500)]){await assert.rejects(s.applyLocalOrder(bad),/подтверж|сумм|долг|возврат/i);assert.deepEqual(await s.exportBackup(7),before);}
   const a=await s.applyLocalOrder(ack(unpaid,'archive-unpaid',600,0)),b=await s.applyLocalOrder(ack(refund,'archive-refund',0,1000));
   assert.equal(a.archived,true);assert.equal(b.archived,true);assert.deepEqual(await readFinanceReport(s,businessId),finance);
-  const hidden=await s.exportBackup(3);assert.deepEqual(hidden.stockLedgers,before.stockLedgers);assert.deepEqual(validateBackup(hidden),hidden);
+  const hidden=await s.exportBackup(7);assert.deepEqual(hidden.stockLedgers,before.stockLedgers);assert.deepEqual(validateBackup(hidden),hidden);
   const tampered=structuredClone(hidden),row=(tampered.orders as RecordEnvelope[]).find(o=>o.orderId===a.id)!,event={...row.events.at(-1)!,action:{type:'set_archived' as const,archived:true,acknowledgedObligations:{remainingDue:500,refundDue:0}}};
   row.events=[...row.events.slice(0,-1),event];(tampered.orderOperations as Receipt[]).find(r=>r.opId===event.opId)!.fingerprint=orderActionFingerprint(event.action);
-  assert.throws(()=>validateBackup(tampered),/подтверж|сумм|долг|возврат/i);await assert.rejects(s.previewBackup(tampered));assert.deepEqual(await s.exportBackup(3),hidden);
+  assert.throws(()=>validateBackup(tampered),/подтверж|сумм|долг|возврат/i);await assert.rejects(s.previewBackup(tampered));assert.deepEqual(await s.exportBackup(7),hidden);
   assert.deepEqual(orderData(a),orderData(unpaid));assert.deepEqual(orderData(b),orderData(refund));
   const settled=await s.applyLocalOrder(command(a,'late-pay',{type:'receive',amount:600})),returned=await s.applyLocalOrder(command(b,'refund-money',{type:'refund',amount:1000}));
-  assert.equal(settled.archived,true);assert.equal(returned.archived,true);assert.equal(orderSummary(settled).remainingDue,0);assert.equal(orderSummary(returned).refundDue,0);assert.deepEqual((await s.exportBackup(3)).stockLedgers,before.stockLedgers);
+  assert.equal(settled.archived,true);assert.equal(returned.archived,true);assert.equal(orderSummary(settled).remainingDue,0);assert.equal(orderSummary(returned).refundDue,0);assert.deepEqual((await s.exportBackup(7)).stockLedgers,before.stockLedgers);
   const financeNow=await readFinanceReport(s,businessId);await s.applyLocalOrder(archived(settled,'unarchive-one',false));await s.applyLocalOrder(archived(returned,'unarchive-two',false));assert.deepEqual(await readFinanceReport(s,businessId),financeNow);
   const newer=await s.readLocalOrder(a.id);await assert.rejects(s.applyLocalOrder(ack(newer!,'stale-proof',600,0)),/подтверж|сумм|долг|возврат/i);
  }finally{s.close();}
@@ -133,9 +134,9 @@ test('unknown closed price requires explicit null obligations; archived recipe k
   const rev=(await s.readLocalStock('sku'))!.events.length;
   order=await s.applyLocalOrder(command(order,'recipe-issue',{type:'fulfill_line',lineId:'a',quantityMilli:1000,material:{pins:[{catalogId:'sku',revision:rev}],actual:[{catalogId:'sku',quantityMilli:1000}]}}));
   order=await s.applyLocalOrder(command(order,'recipe-pay',{type:'receive',amount:2000}));
-  const before=await s.exportBackup(4),sources=(await s.readLocalOrderStockSnapshot(order.id))!.costingSources;
+  const before=await s.exportBackup(7),sources=(await s.readLocalOrderStockSnapshot(order.id))!.costingSources;
   const hidden=await s.applyLocalOrder(archived(order,'recipe-archive'));assert.deepEqual(orderData(hidden),orderData(order));assert.deepEqual((await s.readLocalOrderStockSnapshot(order.id))!.costingSources,sources);
-  const after=await s.exportBackup(4);assert.deepEqual(after.stockLedgers,before.stockLedgers);assert.deepEqual(after.costingVersions,before.costingVersions);assert.deepEqual(after.directoryOperations,before.directoryOperations);assert.deepEqual(validateBackup(after),after);
-  const restored=await openLocalStore(new IDBFactory(),db);try{await restored.restoreBackup(after,await restored.previewBackup(after));assert.deepEqual(await restored.readLocalOrder(hidden.id),hidden);assert.deepEqual((await restored.readLocalOrderStockSnapshot(hidden.id))!.costingSources,sources);const returned=await restored.applyLocalOrder(archived(hidden,'recipe-return',false));assert.deepEqual(orderData(returned),orderData(order));assert.deepEqual((await restored.exportBackup(4)).stockLedgers,before.stockLedgers);}finally{restored.close();}
+  const after=await s.exportBackup(7);assert.deepEqual(after.stockLedgers,before.stockLedgers);assert.deepEqual(after.costingVersions,before.costingVersions);assert.deepEqual(after.directoryOperations,before.directoryOperations);assert.deepEqual(validateBackup(after),after);
+  const restored=await openLocalStore(new IDBFactory(),db);try{await restored.restoreBackup(after,await restored.previewBackup(after));assert.deepEqual(await restored.readLocalOrder(hidden.id),hidden);assert.deepEqual((await restored.readLocalOrderStockSnapshot(hidden.id))!.costingSources,sources);const returned=await restored.applyLocalOrder(archived(hidden,'recipe-return',false));assert.deepEqual(orderData(returned),orderData(order));assert.deepEqual((await restored.exportBackup(7)).stockLedgers,before.stockLedgers);}finally{restored.close();}
  }finally{s.close();}
 });
