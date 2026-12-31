@@ -45,7 +45,7 @@ const KEY = 'current';
 const DRAFT_KEY = 'setup_draft';
 const journalKey = (revision: number) => 'journal:' + String(revision).padStart(16,'0');
 // Material confirmations retire v7 writers. No rows or stores are rewritten.
-const DB_VERSION = 18; // Purchase plan versions; additive store, retire old writers.
+const DB_VERSION = 19; // Purchase plan versions; additive store, retire old writers.
 const initialRecord = (): StateRecord => ({ revision: 0, state: initialState() });
 function validateRecord(value: unknown): StateRecord {
   if (typeof value !== 'object' || value === null || !('revision' in value) || !('state' in value) ||
@@ -84,6 +84,10 @@ export interface LocalStore extends LocalOrderStore,LocalDirectoryStore,LocalSto
   readLocalPurchaseDraft():Promise<PurchaseDraftObservation>;
   saveLocalPurchaseDraft(command:SavePurchaseDraft):Promise<PurchasePlanSnapshot>;
   reviewLocalPurchaseDraft(command:SavePurchaseDraft):Promise<'committed'|'absent'|'conflict'>;
+  confirmLocalPurchaseOrder(command:import('./purchase-plan-store.ts').ConfirmPurchaseOrder):Promise<import('./purchase-plan-store.ts').OrderedPurchaseSnapshot>;
+  reviewLocalPurchaseOrder(command:import('./purchase-plan-store.ts').ConfirmPurchaseOrder):Promise<'committed'|'absent'|'conflict'>;
+  applyLocalPurchaseMovement(command:import('./purchase-plan-store.ts').PurchaseMovementCommand):Promise<import('./purchase-plan-store.ts').OrderedPurchaseSnapshot>;
+  reviewLocalPurchaseMovement(command:import('./purchase-plan-store.ts').PurchaseMovementCommand):Promise<'committed'|'absent'|'conflict'>;
   saveLocalDocumentTemplate(expected:DocumentTemplate,draft:DocumentTemplateDraft):Promise<StateRecord>;
   saveLocalOrderDocument(document:OrderDocument,note:string,operationId:string):Promise<SavedOrderRecord>;
   saveLocalPlanningDocument(document:PlanningDocument,note:string,operationId:string):Promise<SavedPlanningRecord>;
@@ -280,14 +284,14 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
     }
     if(version===3){
       const value=await fullBackup.exportFullBackup();
-      if(value.formatVersion===4)throw new Error('Сохранённые расчёты можно сохранить только в полной копии формата 4.');
+      if(value.formatVersion===4)throw new Error('Сохранённые расчёты или приёмку закупок можно сохранить только в полной копии формата 4.');
       if(value.formatVersion!==3)throw new Error('Копия формата 3 превышает локальный предел размера. Доступна полная копия формата 2 без склада.');
       return value;
     }
     if(version===2){
       const value=await fullBackup.exportFullBackup();
       if(value.formatVersion===2)return value;
-      if(value.formatVersion===4)throw new Error('Сохранённые расчёты можно сохранить только в полной копии формата 4.');
+      if(value.formatVersion===4)throw new Error('Сохранённые расчёты или приёмку закупок можно сохранить только в полной копии формата 4.');
       const {stockLedgers,...legacy}=value;
       if(stockLedgers.length||hasStockOrderMetadata(value.orders))throw new Error('Склад и подтверждённые складские связи можно сохранить только в полной копии формата 3.');
       return {...legacy,formatVersion:2};
@@ -310,7 +314,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
     saveSetupDraft:saveDraft, readSetupDraft:readDraft, readJournal,
     createFromDraft:(id,expected)=>run(true,current=>createWorkspace(current.state,id,expected.name,expected.profile),validateDraft(expected)),
     readState: () => run(false),
-    setLocalCatalogPin:fullBackup.setLocalCatalogPin,setLocalStockMinimum:fullBackup.setLocalStockMinimum,readLocalPurchaseDraft:fullBackup.readLocalPurchaseDraft,saveLocalPurchaseDraft:fullBackup.saveLocalPurchaseDraft,reviewLocalPurchaseDraft:fullBackup.reviewLocalPurchaseDraft,
+    setLocalCatalogPin:fullBackup.setLocalCatalogPin,setLocalStockMinimum:fullBackup.setLocalStockMinimum,readLocalPurchaseDraft:fullBackup.readLocalPurchaseDraft,saveLocalPurchaseDraft:fullBackup.saveLocalPurchaseDraft,reviewLocalPurchaseDraft:fullBackup.reviewLocalPurchaseDraft,confirmLocalPurchaseOrder:fullBackup.confirmLocalPurchaseOrder,reviewLocalPurchaseOrder:fullBackup.reviewLocalPurchaseOrder,applyLocalPurchaseMovement:fullBackup.applyLocalPurchaseMovement,reviewLocalPurchaseMovement:fullBackup.reviewLocalPurchaseMovement,
     saveLocalOrderDocument:fullBackup.saveLocalOrderDocument,saveLocalPlanningDocument:fullBackup.saveLocalPlanningDocument,listLocalSavedDocuments:fullBackup.listLocalSavedDocuments,readLocalSavedDocument:fullBackup.readLocalSavedDocument,
     saveLocalDocumentTemplate:async (expected,draft)=>{
       const pinnedTemplate=structuredClone(expected),pinnedDraft=structuredClone(draft),beforeGeneration=generation;

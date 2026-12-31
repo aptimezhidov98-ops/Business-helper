@@ -100,7 +100,7 @@ export function preparePhysicalReturn(intent:PhysicalReturnIntent,snapshot:Order
 }
 export function stockMovementLabel(event:StockEventV2,unit:Unit):string{
  const action=event.action;if(action.type==='material_settle')return 'Фактический расход: '+stockQty(action.actualMilli,unit)+' · Закрыто нормы: '+stockQty(action.plannedMilli,unit);
- const labels={reserve_v2:'Резерв товаров и материалов',release_v2:'Освобождение резерва',opening:'Начальный остаток',intake:'Приход',writeoff:'Списание',adjust:'Пересчёт остатка',reserve:'Резерв заказа',fulfill:'Выдача по заказу',cancel:'Отмена резерва',cancel_all:'Отмена резерва заказа',return:'Физический возврат'};
+ const labels={reserve_v2:'Резерв товаров и материалов',release_v2:'Освобождение резерва',opening:'Начальный остаток',intake:'Приход',purchase_intake:'Приёмка закупки',writeoff:'Списание',adjust:'Пересчёт остатка',reserve:'Резерв заказа',fulfill:'Выдача по заказу',cancel:'Отмена резерва',cancel_all:'Отмена резерва заказа',return:'Физический возврат'};
  const quantity=action.type==='adjust'?action.physicalMilli:'lines'in action?sumIntegers(action.lines.map(line=>line.quantityMilli)):action.quantityMilli;
  return `${labels[action.type]}: ${stockQty(quantity,unit)}`;
 }

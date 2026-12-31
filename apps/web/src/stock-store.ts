@@ -51,7 +51,7 @@ export function validateStockArchive(businessId:string|null,rows:readonly unknow
   // reservation cannot rewind the catalogue even after rename or restore.
   let observedCatalogRevision:number|null=null;
   for(const event of validated.events){
-   const action=event.action;if(manual(action))continue;
+   const action=event.action;if(manual(action)||action.type==='purchase_intake')continue; // purchase evidence checked bijectively by full archive validator
    if(!('orderId'in action))throw invalid();
    const previous=lastOrderRevision.get(action.orderId)??0;
    if(action.type==='return'){

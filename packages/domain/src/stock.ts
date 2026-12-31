@@ -24,6 +24,7 @@ export type StockLedger={readonly scope:StockScope;readonly events:readonly Stoc
 export type StockReservationInputV2=StockReservationInput & {readonly kind:'direct'|'material'};
 type StockReleaseInputV2={readonly kind:'direct'|'material';readonly lineId:string;readonly quantityMilli:number};
 export type StockActionV2=StockAction
+ | {readonly type:'purchase_intake';readonly purchaseId:string;readonly quantityMilli:number}
  | {readonly type:'reserve_v2';readonly orderId:string;readonly lines:readonly StockReservationInputV2[]}
  | {readonly type:'material_settle';readonly orderId:string;readonly lineId:string;readonly plannedMilli:number;readonly actualMilli:number}
  | {readonly type:'release_v2';readonly orderId:string;readonly all:boolean;readonly lines:readonly StockReleaseInputV2[]};
@@ -85,6 +86,9 @@ function normalize(scope:StockScope,value:unknown,allowV2=false):StockActionV2{
   case 'opening':case 'intake':case 'writeoff':
    if(!exact(row,['type','quantityMilli']))throw new Error('Некорректная операция склада.');
    return {type,quantityMilli:quantity(row.quantityMilli,scope,type==='opening')};
+  case 'purchase_intake':
+   if(!allowV2||!exact(row,['type','purchaseId','quantityMilli']))throw new Error('Некорректная приёмка закупки.');
+   return {type,purchaseId:id(row.purchaseId),quantityMilli:quantity(row.quantityMilli,scope)};
   case 'adjust':
    if(!exact(row,['type','physicalMilli']))throw new Error('Некорректная корректировка склада.');
    return {type:'adjust',physicalMilli:quantity(row.physicalMilli,scope,true)};
@@ -198,7 +202,7 @@ function reduce(state:Projection,action:StockActionV2,sequence:number):void{
  }
  if(!state.opened)throw new Error('Сначала явно задайте начальный остаток.');
  switch(action.type){
-  case 'intake':state.physical=sumIntegers([state.physical,action.quantityMilli]);return;
+  case 'intake':case 'purchase_intake':state.physical=sumIntegers([state.physical,action.quantityMilli]);return;
   case 'writeoff':
    if(action.quantityMilli>state.physical)throw new Error('Списание больше физического остатка.');
    state.physical-=action.quantityMilli;return;
