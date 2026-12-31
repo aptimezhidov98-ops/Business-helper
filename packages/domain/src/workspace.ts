@@ -1,3 +1,4 @@
+import {normalizeDiscountRuleVersions,type DiscountRuleVersion} from './loyalty-discount.ts';
 import {normalizeLocationVersions,type StockLocationVersion} from './stock-locations.ts';
 import {scopedAlertPreferences,type AlertPreferences} from './alert-preferences.ts';
 import {normalizeStockMinimums,type StockMinimum} from './stock-minimum.ts';
@@ -27,7 +28,7 @@ export type DashboardCard = { readonly module: ModuleId; readonly visible: boole
 export type OrderStage={readonly id:string;readonly name:string};
 export type OrderBoardGrouping='stage'|'status';
 export type OrderWorkflow={readonly stages:readonly OrderStage[];readonly autoAssignFirst:boolean;readonly boardGrouping?:OrderBoardGrouping};
-export type Workspace = { readonly cards: readonly DashboardCard[]; readonly id: string; readonly name: string; readonly profile: ProfileId; readonly orderWorkflow?:OrderWorkflow; readonly documentTemplates?:DocumentTemplateProfile; readonly pinnedCatalogIds?:readonly string[]; readonly stockMinimums?:readonly StockMinimum[]; readonly alertPreferences?:AlertPreferences; readonly stockLocations?:readonly StockLocationVersion[]; readonly modules: readonly ModuleId[]; readonly page: PageId };
+export type Workspace = { readonly cards: readonly DashboardCard[]; readonly id: string; readonly name: string; readonly profile: ProfileId; readonly orderWorkflow?:OrderWorkflow; readonly documentTemplates?:DocumentTemplateProfile; readonly pinnedCatalogIds?:readonly string[]; readonly stockMinimums?:readonly StockMinimum[]; readonly alertPreferences?:AlertPreferences; readonly stockLocations?:readonly StockLocationVersion[];readonly discountRules?:readonly DiscountRuleVersion[]; readonly modules: readonly ModuleId[]; readonly page: PageId };
 export type WorkspaceState = { readonly version: 1; readonly theme: ThemeId; readonly workspace: Workspace | null };
 const moduleIds = Object.keys(MODULES) as ModuleId[];
 const has = <T extends object>(record: T, key: unknown): key is keyof T => typeof key === 'string' && Object.hasOwn(record, key);
@@ -171,7 +172,7 @@ export function validateSnapshot(input: unknown): WorkspaceState {
   const state: WorkspaceState = { version: 1, theme: input.theme, workspace: null };
   if (input.workspace === null) return state;
   const w = input.workspace;
-  if (!obj(w) || !exactKeys(w,['id','name','profile','modules','page','cards',...(Object.hasOwn(w,'orderWorkflow')?['orderWorkflow']:[]),...(Object.hasOwn(w,'documentTemplates')?['documentTemplates']:[]),...(Object.hasOwn(w,'pinnedCatalogIds')?['pinnedCatalogIds']:[]),...(Object.hasOwn(w,'stockMinimums')?['stockMinimums']:[]),...(Object.hasOwn(w,'alertPreferences')?['alertPreferences']:[]),...(Object.hasOwn(w,'stockLocations')?['stockLocations']:[])])) throw new Error('Некорректные данные бизнеса.');
+  if (!obj(w) || !exactKeys(w,['id','name','profile','modules','page','cards',...(Object.hasOwn(w,'orderWorkflow')?['orderWorkflow']:[]),...(Object.hasOwn(w,'documentTemplates')?['documentTemplates']:[]),...(Object.hasOwn(w,'pinnedCatalogIds')?['pinnedCatalogIds']:[]),...(Object.hasOwn(w,'stockMinimums')?['stockMinimums']:[]),...(Object.hasOwn(w,'alertPreferences')?['alertPreferences']:[]),...(Object.hasOwn(w,'stockLocations')?['stockLocations']:[]),...(Object.hasOwn(w,'discountRules')?['discountRules']:[])])) throw new Error('Некорректные данные бизнеса.');
   if (w.id === 'demo') throw new Error('Демо нельзя сохранять как реальный бизнес.');
   const id = checkedId(w.id), name = checkedName(w.name);
   if (!has(PROFILES, w.profile)) throw new Error('Некорректный профиль бизнеса.');
@@ -180,7 +181,7 @@ export function validateSnapshot(input: unknown): WorkspaceState {
   if (w.page !== 'home' && w.page !== 'settings' && (!has(MODULES,w.page) || !modules.includes(w.page))) throw new Error('Некорректный открытый раздел.');
   if (!Array.isArray(w.cards) || w.cards.length !== moduleIds.length || !w.cards.every(c => obj(c) && exactKeys(c,['module','visible','size']) && has(MODULES,c.module) && typeof c.visible === 'boolean' && (c.size === 'normal' || c.size === 'wide')) || new Set(w.cards.map(c => c.module)).size !== moduleIds.length) throw new Error('Некорректные карточки.');
   const cards = w.cards.map(c => ({ module: c.module, visible: c.visible, size: c.size })) as DashboardCard[];
-  return { ...state, workspace: { id, name, profile: w.profile, cards, modules, page: w.page as PageId,...(Object.hasOwn(w,'orderWorkflow')?{orderWorkflow:normalizeWorkflow(w.orderWorkflow)}:{}),...(Object.hasOwn(w,'documentTemplates')?{documentTemplates:normalizeDocumentTemplateProfile(w.documentTemplates,id)}:{}),...(Object.hasOwn(w,'pinnedCatalogIds')?{pinnedCatalogIds:normalizeCatalogPins(w.pinnedCatalogIds)}:{}),...(Object.hasOwn(w,'stockMinimums')?{stockMinimums:normalizeStockMinimums(w.stockMinimums)}:{}),...(Object.hasOwn(w,'alertPreferences')?{alertPreferences:checkedAlertPreferences(w.alertPreferences,id)}:{}),...(Object.hasOwn(w,'stockLocations')?{stockLocations:normalizeLocationVersions(w.stockLocations,id)}:{}) } };
+  return { ...state, workspace: { id, name, profile: w.profile, cards, modules, page: w.page as PageId,...(Object.hasOwn(w,'orderWorkflow')?{orderWorkflow:normalizeWorkflow(w.orderWorkflow)}:{}),...(Object.hasOwn(w,'documentTemplates')?{documentTemplates:normalizeDocumentTemplateProfile(w.documentTemplates,id)}:{}),...(Object.hasOwn(w,'pinnedCatalogIds')?{pinnedCatalogIds:normalizeCatalogPins(w.pinnedCatalogIds)}:{}),...(Object.hasOwn(w,'stockMinimums')?{stockMinimums:normalizeStockMinimums(w.stockMinimums)}:{}),...(Object.hasOwn(w,'alertPreferences')?{alertPreferences:checkedAlertPreferences(w.alertPreferences,id)}:{}),...(Object.hasOwn(w,'stockLocations')?{stockLocations:normalizeLocationVersions(w.stockLocations,id)}:{}),...(Object.hasOwn(w,'discountRules')?{discountRules:checkedDiscountRules(w.discountRules,id)}:{}) } };
 }
 
 /** Alert markers are changed only by the scoped notification transaction or a full restore. */
@@ -189,3 +190,7 @@ export function withoutAlertPreferences(state:WorkspaceState):WorkspaceState{if(
 
 export function preserveStockLocations(current:WorkspaceState,proposed:WorkspaceState):WorkspaceState{const old=current.workspace,next=proposed.workspace;if(!next)return proposed;const saved=old?.id===next.id?old.stockLocations:undefined;if(next.stockLocations!==undefined&&JSON.stringify(saved)!==JSON.stringify(next.stockLocations))throw Error('Места хранения изменяются на складе или полной резервной копией.');return saved!==undefined&&next.stockLocations===undefined?{...proposed,workspace:{...next,stockLocations:saved}}:proposed;}
 export function withoutStockLocations(state:WorkspaceState):WorkspaceState{if(!state.workspace?.stockLocations)return state;const {stockLocations:_,...workspace}=state.workspace;return {...state,workspace};}
+
+function checkedDiscountRules(raw:unknown,id:string){const versions=normalizeDiscountRuleVersions(raw,id);if(!versions.length)throw Error('Пустая история скидок не записывается.');return versions;}
+export function preserveDiscountRules(current:WorkspaceState,proposed:WorkspaceState):WorkspaceState{const old=current.workspace,next=proposed.workspace;if(!next)return proposed;const saved=old?.id===next.id?old.discountRules:undefined;if(next.discountRules!==undefined&&JSON.stringify(saved)!==JSON.stringify(next.discountRules))throw Error('Правила скидок изменяются в справочнике скидок или полной резервной копией.');return saved!==undefined&&next.discountRules===undefined?{...proposed,workspace:{...next,discountRules:saved}}:proposed;}
+export function withoutDiscountRules(state:WorkspaceState):WorkspaceState{if(!state.workspace?.discountRules)return state;const {discountRules:_,...workspace}=state.workspace;return {...state,workspace};}

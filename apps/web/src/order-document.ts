@@ -1,6 +1,7 @@
 import type {DocumentTemplate} from '../../../packages/domain/src/document-template.ts';
 import {documentBranding,brandingFields,attachPrintBranding,type DocumentBranding} from './document-branding.ts';
 import {printLocalDocument} from './print-document.ts';
+import {orderRevenueFor} from '../../../packages/domain/src/loyalty-discount.ts';
 import {orderSummary,type Order} from '../../../packages/domain/src/orders.ts';
 import {formatMoney,lineAmount,nonNegativeInteger,sumIntegers} from '../../../packages/domain/src/money.ts';
 import {formatQuantity,STATUS_LABEL,UNITS} from './order-view.ts';
@@ -17,7 +18,7 @@ export type OrderDocumentField=
  | {readonly label:string;readonly format:'text'|'id';readonly value:string}
  | {readonly label:string;readonly format:'integer';readonly value:number}
  | {readonly label:string;readonly format:'money';readonly value:number|null;readonly unknown?:string;readonly suffix?:string};
-export type OrderDocumentPosition={readonly label:string;readonly quantityMilli:number;readonly unit:string;readonly unitPrice:number|null;readonly total:number|null};
+export type OrderDocumentPosition={readonly label:string;readonly quantityMilli:number;readonly unit:string;readonly unitPrice:number|null;readonly total:number|null;readonly gross?:number|null;readonly discount?:number|null};
 export type OrderDocument={
  readonly kind:OrderDocumentKind;readonly businessId:string;readonly businessName:string;readonly orderId:string;readonly revision:number;
  readonly title:string;readonly text:string;readonly payable:number|null;readonly act?:OrderActSelection;readonly branding?:DocumentBranding;
@@ -29,7 +30,8 @@ const singleLine=(text:string)=>text.replace(/\s+/gu,' ').trim();
 const amount=(value:number|null,unknown='Цена уточняется')=>value===null?unknown:formatMoney(value);
 const field=(label:string,value:string,format:'text'|'id'='text'):OrderDocumentField=>({label,format,value});
 const money=(label:string,value:number|null,extra:{unknown?:string;suffix?:string}={}):OrderDocumentField=>({label,format:'money',value,...extra});
-const position=(item:Order['lines'][number],qty:number):OrderDocumentPosition=>({label:singleLine(item.label),quantityMilli:qty,unit:UNITS[item.unit],unitPrice:item.unitPrice,total:item.unitPrice===null?null:lineAmount(item.unitPrice,qty)});
+function documentPositions(order:Order){const revenue=orderRevenueFor(order);return (item:Order['lines'][number],qty:number):OrderDocumentPosition=>{const gross=item.unitPrice===null?null:lineAmount(item.unitPrice,qty),total=revenue(item,qty);return {label:singleLine(item.label),quantityMilli:qty,unit:UNITS[item.unit],unitPrice:item.unitPrice,total,...(order.discount?{gross,discount:gross===null||total===null?null:gross-total}:{})};};}
+function discountFields(order:Order,positions:readonly OrderDocumentPosition[]):OrderDocumentField[]{if(!order.discount)return [];return [money('Стоимость до скидки',positions.some(p=>p.gross===null)?null:sumIntegers(positions.map(p=>p.gross!))),money('Скидка',sumIntegers(positions.map(p=>p.discount??0)))];}
 export function orderDocumentBrandingFields(branding?:DocumentBranding):OrderDocumentField[]{return brandingFields(branding).map(f=>typeof f.value==='number'?{label:f.label,format:'integer' as const,value:f.value}:field(f.label,f.value));}
 function documentHeader(order:Order,seller:string,recipient:string,branding?:DocumentBranding):OrderDocumentField[]{
  return [field('Номер заказа',order.id,'id'),field('Исполнитель',seller),field('Получатель',recipient),field('Заказ',singleLine(order.title)),{label:'Версия заказа',format:'integer',value:order.revision},...orderDocumentBrandingFields(branding)];
@@ -40,7 +42,7 @@ function fieldText(f:OrderDocumentField):string{
 export function finishDocument(document:Omit<OrderDocument,'text'>):OrderDocument{
  const {title,header,positions,notices,totals,kind,act}=document;
  const lines=[title,...header.map(fieldText),'',kind==='act'?'Включённые работы:':'Позиции:',
-  ...positions.map(item=>item.label+' — '+formatQuantity(item.quantityMilli)+' '+item.unit+' × '+amount(item.unitPrice)+' = '+amount(item.total)),
+  ...positions.map(item=>item.label+' — '+formatQuantity(item.quantityMilli)+' '+item.unit+' × '+amount(item.unitPrice)+(item.gross!==undefined?' = '+amount(item.gross)+'; скидка: '+amount(item.discount??null)+'; итого: ':' = ')+amount(item.total)),
   ...notices,'',...totals.map(fieldText)];
  for(const row of [...header,...positions,...totals])Object.freeze(row);
  if(act){Object.freeze(act.lineIds);Object.freeze(act);}
@@ -61,9 +63,9 @@ function buildAct(order:Order,seller:string,recipient:string,selection:OrderActS
  if(requested.size!==selection.lineIds.length)throw new Error('Позиции акта не должны повторяться.');
  const items=orderActLines(order,selection.mode).filter(item=>requested.has(item.id));
  if(items.length!==requested.size)throw new Error('Выбранная позиция не подтверждена как выполненная в этом режиме.');
- const positions=items.map(item=>position(item,item.fulfilledMilli));
+ const position=documentPositions(order),positions=items.map(item=>position(item,item.fulfilledMilli));
  const total=positions.some(item=>item.total===null)?null:sumIntegers(positions.map(item=>item.total!));
- const totals=[money('Итого за включённые работы',total),
+ const totals=[...discountFields(order,positions),money('Итого за включённые работы',total),
   field('','Подтверждённое выполнение по локальным записям на момент указанной версии заказа. Неисполненные и отменённые количества не включены. Повторный акт может содержать те же работы.'),
   field('','Внутренний расчётный документ. Это не официально утверждённая форма, не подтверждение оплаты и не требование платежа.')];
  return finishDocument({kind:'act',businessId:order.businessId,businessName:seller,orderId:order.id,revision:order.revision,title:'Акт выполненных работ',payable:null,
@@ -86,13 +88,13 @@ export function buildOrderDocument(order:Order,context:OrderDocumentContext,kind
  const totals=orderSummary(order);
  const payable=order.confirmed&&order.status!=='cancelled'&&totals.total!==null&&totals.refundDue===0?totals.remainingDue:null;
  const heading=kind==='invoice'?(order.confirmed&&totals.total!==null?'Счёт по заказу':'Проект счёта'):kind==='proposal'?'Предложение по заказу':'Сводка заказа';
- const positions=order.lines.flatMap(item=>{
+ const position=documentPositions(order),positions=order.lines.flatMap(item=>{
   const qty=item.quantityMilli-item.cancelledMilli;return qty===0?[]:[position(item,qty)];
  });
  const notices:string[]=[];
  if(!positions.length)notices.push('Нет действующих позиций.');
  if(order.lines.some(item=>item.cancelledMilli>0))notices.push('Отменённое количество не входит в стоимость.');
- const fields=[money(order.confirmed?'Стоимость заказа':'Предварительная стоимость',totals.total)];
+ const fields=[...discountFields(order,positions),money(order.confirmed?'Стоимость заказа':'Предварительная стоимость',totals.total)];
  if(order.prepayment)fields.push(money('Согласованная предоплата',order.prepayment.amount,{unknown:'Сумма уточняется',suffix:order.prepayment.dueDate?' · Срок: '+order.prepayment.dueDate:''}));
  fields.push(money(order.prepayment?'Фактически записано получено':'Предоплата / оплата, записано получено',totals.received,{suffix:order.payments.length?'':' (записей нет)'}));
  if(totals.refunded>0)fields.push(money('Возвращено по записям',totals.refunded));
@@ -125,6 +127,7 @@ export function orderDocumentObservationCurrent(document:OrderDocument,observed:
 /** Both tabular formats consume the same customer-facing fields, not source
  * orders or parsed text. Non-value notes keep their explanatory wording. */
 export const ORDER_POSITION_HEADERS=['Позиция','Количество','Единица','Цена за единицу, ₽','Сумма, ₽'] as const;
+export function orderPositionHeaders(doc:OrderDocument):readonly string[]{return doc.positions.some(p=>p.gross!==undefined)?[...ORDER_POSITION_HEADERS.slice(0,4),'До скидки, ₽','Скидка, ₽',ORDER_POSITION_HEADERS[4]]:ORDER_POSITION_HEADERS;}
 export const ORDER_DOCUMENT_MAX_POSITIONS=1000;
 export function orderDocumentFields(doc:OrderDocument):readonly OrderDocumentField[]{
  return [field('Документ',doc.title),...doc.header,...doc.notices.map(note=>field('',note)),...doc.totals];
@@ -139,8 +142,8 @@ export function exportOrderDocumentCsv(doc:OrderDocument):string{
  const rows=orderDocumentFields(doc).map(f=>[
   safeCell(orderDocumentFieldLabel(f)),f.format==='money'?csvMoney(f.value,f.unknown):f.format==='integer'?String(nonNegativeInteger(f.value)):safeCell(f.value,f.format==='id'),
   safeCell(f.format==='money'?(f.suffix??'').trim():'')].join(';'));
- rows.push('',ORDER_POSITION_HEADERS.map(value=>safeCell(value)).join(';'));
- for(const item of doc.positions)rows.push([safeCell(item.label),formatQuantity(nonNegativeInteger(item.quantityMilli)),safeCell(item.unit),csvMoney(item.unitPrice),csvMoney(item.total)].join(';'));
+ rows.push('',orderPositionHeaders(doc).map(value=>safeCell(value)).join(';'));
+ for(const item of doc.positions)rows.push([safeCell(item.label),formatQuantity(nonNegativeInteger(item.quantityMilli)),safeCell(item.unit),csvMoney(item.unitPrice),...(item.gross!==undefined?[csvMoney(item.gross),csvMoney(item.discount??null)]:[]),csvMoney(item.total)].join(';'));
  const result='\ufeff'+rows.join('\r\n')+'\r\n';
  if(new TextEncoder().encode(result).byteLength>CSV_MAX_BYTES)throw new Error('CSV превышает допустимый размер 2 МиБ.');
  return result;

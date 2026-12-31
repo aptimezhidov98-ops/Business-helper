@@ -1,3 +1,5 @@
+import {DiscountRuleAuthority,type DiscountRuleVersion} from '../../../packages/domain/src/loyalty-discount.ts';
+import {nonNegativeInteger} from '../../../packages/domain/src/money.ts';
 import type {DocumentTemplate} from '../../../packages/domain/src/document-template.ts';
 import {initialOrderStage,sameOrderStage,type OrderWorkflow,type OrderStage} from '../../../packages/domain/src/workspace.ts';
 import type {TransactionGuard} from './local-backup.ts';
@@ -104,7 +106,7 @@ function sameArchiveValue(value:unknown,wanted:unknown):boolean{
  return value===wanted;
 }
 function archiveEvent(value:unknown):boolean{
- if(!archiveObject(value,['businessId','orderId','opId','expectedRevision','action'],['stock','executionDay'])||!archiveObject(value.action,['type'],['amount','lineId','quantityMilli','unitPrice','title','dueDate','notes','clientId','clientSnapshot','lines','materialPlan','material','archived','acknowledgedObligations','stage','prepayment','payment','priority']))return false;
+ if(!archiveObject(value,['businessId','orderId','opId','expectedRevision','action'],['stock','executionDay'])||!archiveObject(value.action,['type'],['amount','lineId','quantityMilli','unitPrice','title','dueDate','notes','clientId','clientSnapshot','lines','materialPlan','material','archived','acknowledgedObligations','stage','prepayment','payment','priority','discount']))return false;
  const normalized=normalizeOrderAction(value.action as OrderAction);
  return sameArchiveValue(value.action,normalized);
 }
@@ -146,6 +148,7 @@ type TxContext={
  workspaceRevision?:number;
  documentTemplate?:DocumentTemplate;
  workflow?:OrderWorkflow;
+ discountAuthority?:DiscountRuleAuthority;
  transaction:IDBTransaction;
  orders:IDBObjectStore;
  operations:IDBObjectStore;
@@ -229,7 +232,7 @@ export function createOrderStores(db:IDBDatabase){
   const s=db.createObjectStore(OPERATION_STORE,{keyPath:['businessId','opId']});s.createIndex(ORDER_INDEX,['businessId','orderId']);s.createIndex(BUSINESS_INDEX,'businessId');
  }
 }
-export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown)=>string|{businessId:string;businessName:string;workspaceRevision?:number;workflow?:OrderWorkflow;documentTemplate?:DocumentTemplate},isClosed:()=>boolean,guard?:TransactionGuard,stockAccess?:OrderStockAccess):LocalOrderStore{
+export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown)=>string|{businessId:string;businessName:string;workspaceRevision?:number;workflow?:OrderWorkflow;documentTemplate?:DocumentTemplate;discountRules?:readonly DiscountRuleVersion[]},isClosed:()=>boolean,guard?:TransactionGuard,stockAccess?:OrderStockAccess):LocalOrderStore{
  function run<T>(write:boolean,work:(ctx:TxContext,finish:(value:T)=>void)=>void,withStock=false):Promise<T>{
   return new Promise((resolve,reject)=>{
    if(isClosed()){reject(new Error('Локальная база закрыта или обновлена.'));return;}
@@ -250,7 +253,7 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
    const start=()=>read(tx.objectStore(WORKSPACE_STORE).get('current'),raw=>{
     const identity=readWorkspaceIdentity(raw),businessId=typeof identity==='string'?identity:identity.businessId;
     const businessName=typeof identity==='string'?undefined:identity.businessName;
-    work({businessId,businessName,workspaceRevision:typeof identity==='string'?undefined:identity.workspaceRevision,documentTemplate:typeof identity==='string'?undefined:identity.documentTemplate,workflow:typeof identity==='string'?undefined:identity.workflow,transaction:tx,orders,operations,read},value=>{result=value;completed=true;});
+    work({businessId,businessName,workspaceRevision:typeof identity==='string'?undefined:identity.workspaceRevision,documentTemplate:typeof identity==='string'?undefined:identity.documentTemplate,workflow:typeof identity==='string'?undefined:identity.workflow,discountAuthority:typeof identity==='string'||!identity.discountRules?undefined:new DiscountRuleAuthority(businessId,identity.discountRules),transaction:tx,orders,operations,read},value=>{result=value;completed=true;});
    });
    if(guard)guard(tx,read,start);else start();
   });
@@ -267,7 +270,7 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
   ctx.read(ctx.orders.get([ctx.businessId,orderId]),raw=>{
    ctx.read(ctx.operations.index(ORDER_INDEX).getAll([ctx.businessId,orderId]),receipts=>{
     if(raw===undefined){if(receipts.length)throw integrityError();then(null);return;}
-    then(envelope(raw,ctx.businessId,orderId,receipts));
+    const value=envelope(raw,ctx.businessId,orderId,receipts);if(value.order.discount){if(!ctx.discountAuthority)throw integrityError();ctx.discountAuthority.attest(value.order.discount);}then(value);
    });
   });
  }
@@ -282,7 +285,7 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
      const orders=raw.map(record=>{
       const orderId=id(record?.orderId),own=grouped.get(orderId)??[];
       grouped.delete(orderId);
-      return envelope(record,ctx.businessId,orderId,own).order;
+      const order=envelope(record,ctx.businessId,orderId,own).order;if(order.discount){if(!ctx.discountAuthority)throw integrityError();ctx.discountAuthority.attest(order.discount);}return order;
      });
      if(grouped.size)throw integrityError();
      finish(orders);
@@ -315,13 +318,13 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
   applyLocalOrder:async original=>{
    // A submitted receipt/refund keeps its exact operation and references even
    // if the caller changes an input object while IndexedDB is opening.
-   const payment=original?.action?.type==='receive'||original?.action?.type==='refund',priority=original?.action?.type==='set_priority',command=payment||priority||original.locationSources!==undefined?structuredClone(original):original;
+   const payment=original?.action?.type==='receive'||original?.action?.type==='refund',priority=original?.action?.type==='set_priority',command=payment||priority||original.locationSources!==undefined||original.discountGeneration!==undefined?structuredClone(original):original;
    const checkArchive=priority||payment&&Object.hasOwn(command.action,'payment');
    return run<Order>(true,(ctx,finish)=>{
    if(command.businessId!==ctx.businessId)throw new Error('Операция относится к другому бизнесу.');
    const orderId=id(command.orderId),opId=id(command.opId),action=normalizeOrderAction(command.action);
    if(action.type==='confirm'&&action.prepayment?.kind==='quick_sale')throw new Error('Быстрая продажа выполняется отдельной операцией.');
-   const normalized:LocationOrderCommand={businessId:ctx.businessId,orderId,opId,expectedRevision:command.expectedRevision,action,...(Object.hasOwn(command,'locationSources')?{locationSources:normalizeOrderLocationSources(command.locationSources)}:{})};if(normalized.locationSources&&!['fulfill_line','manufacture_line'].includes(action.type))throw integrityError();
+   const normalized:LocationOrderCommand={businessId:ctx.businessId,orderId,opId,expectedRevision:command.expectedRevision,action,...(Object.hasOwn(command,'locationSources')?{locationSources:normalizeOrderLocationSources(command.locationSources)}:{}),...(Object.hasOwn(command,'discountGeneration')?{discountGeneration:nonNegativeInteger(command.discountGeneration as number,'Версия восстановления')}: {})};if((action.type==='confirm'&&!!action.discount)!==Object.hasOwn(normalized,'discountGeneration'))throw integrityError();if(normalized.locationSources&&!['fulfill_line','manufacture_line'].includes(action.type))throw integrityError();
    const receipt:Receipt={businessId:ctx.businessId,opId,orderId,kind:'command',fingerprint:orderActionFingerprint(action),revision:command.expectedRevision+1};
    ctx.read(ctx.operations.get([ctx.businessId,opId]),rawReceipt=>{
     // For stock-aware commands the full fingerprint also binds the persisted

@@ -31,8 +31,15 @@ const rowKeys=['id','title','status','summary'];
 const amountKeys=['total','received','refunded','netReceived','remainingDue','refundDue','recognizedRevenue','recognizedCost','recognizedProfit'];
 const purchaseKeys=['catalogId','name','active','unit','catalogRevision','ledgerRevision','outstandingMilli','reservedMilli','shortMilli','unitCost','needCost','purchaseCost'];
 function validFinanceRow(raw:unknown):raw is FinanceRow{
- if(!exact(raw,rowKeys)||!validId(raw.id)||!label(raw.title)||typeof raw.status!=='string'||raw.status==='draft'||!Object.hasOwn(STATUS_LABEL,raw.status)||!exact(raw.summary,amountKeys))return false;
- const s=raw.summary;
+ if(!exact(raw,rowKeys)||!validId(raw.id)||!label(raw.title)||typeof raw.status!=='string'||raw.status==='draft'||!Object.hasOwn(STATUS_LABEL,raw.status)||(!exact(raw.summary,amountKeys)&&!exact(raw.summary,[...amountKeys,'grossTotal','totalDiscount','grossRecognized','recognizedDiscount'])))return false;
+ const s=raw.summary as Record<string,unknown>;
+ if(Object.hasOwn(s,'grossTotal')){const valid=(gross:unknown,discount:unknown,net:unknown)=>maybeAmount(gross)&&maybeAmount(discount)&&(net===null?gross===null&&discount===null:nonnegative(net)&&gross!==null&&discount!==null&&gross>=net&&discount===gross-net);if(!valid(s.grossTotal,s.totalDiscount,s.total)||!valid(s.grossRecognized,s.recognizedDiscount,s.recognizedRevenue))return false;
+  const within=(active:unknown,recognized:unknown)=>active===null||nonnegative(active)&&nonnegative(recognized)&&recognized<=active;
+  if(!within(s.grossTotal,s.grossRecognized)||!within(s.totalDiscount,s.recognizedDiscount))return false;
+  if((raw.status==='completed'||raw.status==='partially_completed')&&(s.grossTotal!==s.grossRecognized||s.totalDiscount!==s.recognizedDiscount))return false;
+  if((raw.status==='confirmed'||raw.status==='cancelled')&&(s.grossRecognized!==0||s.recognizedDiscount!==0))return false;
+  if(raw.status==='cancelled'&&(s.grossTotal!==0||s.totalDiscount!==0))return false;
+ }
  if(!nonnegative(s.received)||!nonnegative(s.refunded)||s.refunded>s.received||s.netReceived!==s.received-s.refunded||!maybeAmount(s.total)||!maybeAmount(s.recognizedRevenue)||!maybeAmount(s.recognizedCost))return false;
  if(s.total!==null&&(s.recognizedRevenue===null||s.recognizedRevenue>s.total))return false;
  if((raw.status==='confirmed'||raw.status==='cancelled')&&(s.recognizedRevenue!==0||s.recognizedCost!==0))return false;

@@ -43,7 +43,7 @@ test('additive actual v4 migration leaves raw prior rows and V2 reserve unchange
  assert.deepEqual(await s.exportBackup(2),v2);assert.deepEqual(await s.readLocalOrder('order'),paid);assert.equal(await s.readLocalStock('sku'),null);
  assert.deepEqual(await s.applyLocalOrder(payment),paid);
  assert.deepEqual(await s.createLocalCatalogItem(sku(),'catalog-create'),item);
- raw=await rawOpen(f,24);assert.equal(raw.version,24);assert.ok(raw.objectStoreNames.contains('stock_ledgers'));assert.deepEqual(await readRows(raw,oldStores),rows);raw.close();
+ raw=await rawOpen(f,25);assert.equal(raw.version,25);assert.ok(raw.objectStoreNames.contains('stock_ledgers'));assert.deepEqual(await readRows(raw,oldStores),rows);raw.close();
  await s.restoreBackup(v2,await s.previewBackup(v2));assert.deepEqual((await s.exportBackup(3)).stockLedgers,[]);assert.deepEqual(await s.readLocalOrder('order'),paid);s.close();
 });
 
@@ -114,7 +114,7 @@ test('catalog edits/merge/replace cannot change tracked unit/kind; backup pins i
 });
 
 test('failed stock write and failed full restore rollback all stock/history/reserve atomically',async()=>{
- const f=new IDBFactory(),s=await seed(f);await s.applyLocalStock(opening(10000));const before=await s.exportBackup(3),raw=await rawOpen(f,24);
+ const f=new IDBFactory(),s=await seed(f);await s.applyLocalStock(opening(10000));const before=await s.exportBackup(3),raw=await rawOpen(f,25);
  const proto=Object.getPrototypeOf(raw.transaction('stock_ledgers').objectStore('stock_ledgers')) as IDBObjectStore,put=proto.put;
  proto.put=function(this:IDBObjectStore,...args:Parameters<IDBObjectStore['put']>){const r=put.apply(this,args);if(this.name==='stock_ledgers')this.transaction.abort();return r;};
  try{await assert.rejects(s.applyLocalStock(intake()));await assert.rejects(s.restoreBackup(before,await s.previewBackup(before)));}finally{proto.put=put;raw.close();}
@@ -174,7 +174,7 @@ test('valid stockless v4 archive at the V2 byte limit remains exportable, previe
  const plan={snapshot:await s.readDirectorySnapshot('client'),commands:[{kind:'client' as const,input:{businessId:'biz',id:'client',name:'QA changed',phone:null,contact:null,note:currentNote},expectedRevision:1,opId:'replace-client',replace:true as const}]};
  await assert.rejects(s.prepareDirectoryReplacementBackup(plan),/предел/i);assert.deepEqual(await s.readRestoreReserve(),v2);
  await assert.rejects(s.restoreBackup(v2,preview),/предел/i); // New journal entry itself would exceed even V2.
- raw=await rawOpen(f,24);assert.deepEqual(await readRows(raw,oldStores),oldRows);assert.deepEqual(await readRows(raw,['stock_ledgers']),[[]]);raw.close();
+ raw=await rawOpen(f,25);assert.deepEqual(await readRows(raw,oldStores),oldRows);assert.deepEqual(await readRows(raw,['stock_ledgers']),[[]]);raw.close();
  // A valid V2 source that leaves precisely enough room for the new journal.
  // Its projected V2 still fits, but the V3 wrapper cannot fit at that limit.
  const small=makeLegacy(''),growth=size({...small,revision:2,journal:[...small.journal,{revision:2,businessId:'biz'}]})-size(small);

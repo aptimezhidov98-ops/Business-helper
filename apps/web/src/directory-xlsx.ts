@@ -13,10 +13,10 @@ import type {DirectoryEntry} from './directory-view.ts';
 import type {DirectoryKind} from './directory-store.ts';
 import {verifyXlsxZip,checkGeneratedXlsxZip,XLSX_MAX_BYTES} from './xlsx-zip.ts';
 import {inspectOoxml,XLSX_MAX_ROWS,type OoxmlSheet,type RawXlsxCell} from './xlsx-ooxml.ts';
-import {FINANCE_ROW_HEADERS,financeRowAmounts} from './finance-view.ts';
+import {financeRowHeaders,financeRowAmounts} from './finance-view.ts';
 import {financeDocumentMetrics,FINANCE_DOCUMENT_SCOPE,FINANCE_DOCUMENT_LIMITS,type FinanceDocument} from './finance-document.ts';
 import {STATUS_LABEL,UNITS} from './order-view.ts';
-import {ORDER_POSITION_HEADERS,ORDER_DOCUMENT_MAX_POSITIONS,orderDocumentFields,orderDocumentFieldLabel,type OrderDocument} from './order-document.ts';
+import {orderPositionHeaders,ORDER_DOCUMENT_MAX_POSITIONS,orderDocumentFields,orderDocumentFieldLabel,type OrderDocument} from './order-document.ts';
 import {PURCHASE_SCOPE,PURCHASE_LIMITS,type PurchaseDocument,type PurchaseAmount} from './purchase-document.ts';
 
 export type XlsxCellKind='blank'|'text'|'number'|'zero-padded'|'boolean'|'issue';
@@ -212,10 +212,10 @@ export function exportFinanceXlsx(document:FinanceDocument):Uint8Array{
  for(const {label,amount} of financeDocumentMetrics(report))summary.push([stringCell(label),financeMoneyCell(amount.value),amount.unknownOrders>0&&amount.unknownOrders===report.rows.length?stringCell('Нет известных значений'):financeMoneyCell(amount.known),decimalCell(String(amount.unknownOrders),'0')]);
  summary.push([stringCell('Маржа рассчитана только по заказам, в которых известны и стоимость выполненного, и расчётная себестоимость.')]);
  if(summary.length>XLSX_MAX_ROWS)throw tooLarge();
- const rows:ExportCell[][]=[FINANCE_ROW_HEADERS.map(stringCell)];
- for(const row of report.rows)rows.push([stringCell(row.id),stringCell(row.title),stringCell(STATUS_LABEL[row.status]),...financeRowAmounts(row.summary).map(financeMoneyCell)]);
+ const rows:ExportCell[][]=[financeRowHeaders(report).map(stringCell)];
+ for(const row of report.rows)rows.push([stringCell(row.id),stringCell(row.title),stringCell(STATUS_LABEL[row.status]),...financeRowAmounts(row.summary,report.grossRevenue!==undefined).map(financeMoneyCell)]);
  const book=XLSX.utils.book_new(),totals=XLSX.utils.aoa_to_sheet(summary),orders=XLSX.utils.aoa_to_sheet(rows);
- totals['!cols']=[44,36,26,22].map(wch=>({wch}));orders['!cols']=[20,36,22,...Array(9).fill(22)].map(wch=>({wch}));
+ totals['!cols']=[44,36,26,22].map(wch=>({wch}));orders['!cols']=[20,36,22,...Array(report.grossRevenue!==undefined?13:9).fill(22)].map(wch=>({wch}));
  XLSX.utils.book_append_sheet(book,totals,'Итоги');XLSX.utils.book_append_sheet(book,orders,'Заказы');
  if(cash){const movements=XLSX.utils.aoa_to_sheet([CASH_FLOW_HEADERS.map(stringCell),...cash.rows.map(row=>cashDetailCells(row).map(cashCell))]);movements['!cols']=[18,34,24,20,24,24,24,24,18,22,22].map(wch=>({wch}));XLSX.utils.book_append_sheet(book,movements,'Движения');}
  const bytes=new Uint8Array(XLSX.write(book,{type:'array',bookType:'xlsx',compression:true,bookSST:false}));checkGeneratedXlsxZip(bytes);return bytes;
@@ -247,10 +247,10 @@ export function exportOrderDocumentXlsx(document:OrderDocument):Uint8Array{
  const summary:ExportCell[][]=orderDocumentFields(document).map(f=>[stringCell(orderDocumentFieldLabel(f)),
   f.format==='money'?money(f.value,f.unknown):f.format==='integer'?decimalCell(String(nonNegativeInteger(f.value)),'0'):stringCell(f.value),
   f.format==='money'&&f.suffix?stringCell(f.suffix.trim()):null]);
- const rows:ExportCell[][]=[ORDER_POSITION_HEADERS.map(stringCell)];
- for(const p of document.positions)rows.push([stringCell(p.label),quantityCell(p.quantityMilli),stringCell(p.unit),money(p.unitPrice),money(p.total)]);
+ const rows:ExportCell[][]=[orderPositionHeaders(document).map(stringCell)];
+ for(const p of document.positions)rows.push([stringCell(p.label),quantityCell(p.quantityMilli),stringCell(p.unit),money(p.unitPrice),...(p.gross!==undefined?[money(p.gross),money(p.discount??null)]:[]),money(p.total)]);
  const book=XLSX.utils.book_new(),totals=XLSX.utils.aoa_to_sheet(summary),positions=XLSX.utils.aoa_to_sheet(rows);
- totals['!cols']=[48,56,30].map(wch=>({wch}));positions['!cols']=[36,16,12,24,24].map(wch=>({wch}));
+ totals['!cols']=[48,56,30].map(wch=>({wch}));positions['!cols']=[36,16,12,24,...(document.positions.some(p=>p.gross!==undefined)?[24,24]:[]),24].map(wch=>({wch}));
  XLSX.utils.book_append_sheet(book,totals,'Итоги');XLSX.utils.book_append_sheet(book,positions,'Позиции');
  const bytes=new Uint8Array(XLSX.write(book,{type:'array',bookType:'xlsx',compression:true,bookSST:false}));checkGeneratedXlsxZip(bytes);return bytes;
 }
