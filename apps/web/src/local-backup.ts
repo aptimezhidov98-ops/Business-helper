@@ -13,7 +13,7 @@ import {buildOrderDocument,type OrderDocument} from './order-document.ts';
 import {assertVerifiedDocumentLogos} from './document-logo-verification.ts';
 import {appendDocumentTemplate,assertDocumentTemplateHistory,documentTemplate,type DocumentTemplate,type DocumentTemplateDraft,type DocumentLogo} from '../../../packages/domain/src/document-template.ts';
 import {quotePrepayment} from '../../../packages/domain/src/prepayment.ts';
-import {initialState,PROFILES,validateSnapshot,type ProfileId,type WorkspaceState} from '../../../packages/domain/src/workspace.ts';
+import {initialState,PROFILES,validateSnapshot,retainCatalogPins,setCatalogPin,type CatalogPinCommand,type ProfileId,type WorkspaceState} from '../../../packages/domain/src/workspace.ts';
 import {snapshotClient} from '../../../packages/domain/src/clients.ts';
 import {snapshotCatalogItem,type CatalogItem} from '../../../packages/domain/src/catalog.ts';
 import {createStockLedger,applyStockCommandV2,stockSummaryV2,type StockCommand,type StockLedger,type StockLedgerV2,type StockReservation,type MaterialReservation} from '../../../packages/domain/src/stock.ts';
@@ -375,8 +375,8 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    readSnapshot(tx,read,current=>{currentGeneration(current.generation,expectedGeneration);work(tx,current,value=>{result=value;completed=true;});});
   });
  }
- function saveWorkspace(tx:IDBTransaction,current:CurrentSnapshot,state:WorkspaceState):StateRecord{
-  const old=current.value,revision=old.revision+1,draft=state.workspace?null:old.draft;
+ function saveWorkspace(tx:IDBTransaction,current:CurrentSnapshot,proposed:WorkspaceState):StateRecord{
+  const old=current.value,state=retainCatalogPins(old.state,proposed),revision=old.revision+1,draft=state.workspace?null:old.draft;
   if(!Number.isSafeInteger(revision)||current.workspaceKeys+(old.revision===0?2:1)>MAX_ROWS)throw tooLarge();
   const journal={revision,businessId:state.workspace?.id??null};
   assertSize({...old,state,revision,draft,journal:[...old.journal,journal]});
@@ -733,6 +733,16 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    const workspace=current.value.state.workspace;if(!workspace)throw new Error('Сначала создайте бизнес.');
    const key=savedDocumentId(id),row=current.value.savedDocuments?.find(row=>row.id===key);finish(row?(isSavedPlanningRecord(row)?openPlanningRecord(row,workspace,row.kind==='estimate'?historicalEstimate(current.value,row.sourceId,row.sourceRevision):undefined,MAX_ROWS):openSavedDocument(row,workspace)):null);
   }),
+  async setLocalCatalogPin(original:CatalogPinCommand){
+   const command=structuredClone(original);
+   return run<StateRecord>(true,(tx,current,finish)=>{
+    const old=current.value,next=setCatalogPin(old.state,command);
+    if(old.revision!==command.expectedRevision)throw new Error('Настройки бизнеса изменились. Обновите закрепления.');
+    if(command.pinned){const item=catalogMap(old.directoryRecords).get(command.catalogId);if(!item?.active||item.businessId!==command.businessId||item.kind!=='product'&&item.kind!=='service')throw new Error('Закрепить можно только активный товар или услугу текущего бизнеса.');}
+    if(next===old.state){finish({revision:old.revision,state:old.state});return;}
+    finish(saveWorkspace(tx,current,next));
+   });
+  },
   saveLocalDocumentTemplate:(expected:DocumentTemplate,draft:DocumentTemplateDraft,revision:number,proof:readonly DocumentLogo[])=>run<StateRecord>(true,(tx,current,finish)=>{
    const old=current.value,workspace=old.state.workspace;if(!workspace)throw new Error('Сначала создайте бизнес.');
    if(old.revision!==revision)throw new Error('Данные изменились во время проверки оформления. Откройте его заново.');
@@ -762,14 +772,14 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    const nextRevision=Math.max(current.value.revision,value.revision)+1;
    const nextGeneration=current.generation+1;
    if(!Number.isSafeInteger(nextRevision)||!Number.isSafeInteger(nextGeneration))throw new Error('Достигнут предел версий.');
-   const next={revision:nextRevision,state:value.state};
+   const next={revision:nextRevision,state:retainCatalogPins(current.value.state,value.state)};
    const nextJournal={revision:nextRevision,businessId:value.state.workspace?.id??null};
    // The restored state itself must remain exportable at the same bounds.
    if(value.journal.length+4+(value.draft===null?0:1)>MAX_ROWS)throw tooLarge();
    const incoming=withStock(value);
    // A restored V2 must still fit V2, including the new journal entry.
    // The next snapshot may use V3, or the validated stockless V2 envelope.
-   assertSize({...value,revision:nextRevision,journal:[...value.journal,nextJournal]});
+   assertSize({...value,state:next.state,revision:nextRevision,journal:[...value.journal,nextJournal]});
    STORES.forEach(name=>tx.objectStore(name).clear());
    const state=tx.objectStore(WORKSPACE);
    state.put(current.value,RESERVE);state.put(next,CURRENT);state.put(nextGeneration,RESTORE_GENERATION_KEY);

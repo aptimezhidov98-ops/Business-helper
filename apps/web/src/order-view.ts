@@ -1,3 +1,4 @@
+import {CATALOG_PIN_LIMIT} from '../../../packages/domain/src/workspace.ts';
 import {samePrepaymentRule} from '../../../packages/domain/src/prepayment.ts';
 import type {OrderWorkflow,OrderStage} from '../../../packages/domain/src/workspace.ts';
 import { createOrder,orderSummary,businessSummary,type Order,type OrderAction,type OrderCommand,type OrderInput,type OrderStatus,type Unit } from '../../../packages/domain/src/orders.ts';
@@ -105,16 +106,17 @@ export function filterOrders(orders:readonly Order[],filter:OrderFilter,search:s
 /** Suggestions, not a second catalog: only exact links in dated saved orders
  * contribute. Use the current active card, never copy historical amounts.
  * There is no last-use timestamp; ordering is by creation of the saved order. */
-export function recentCatalogItems(orders:readonly Order[],catalog:readonly CatalogItem[],businessId:string):CatalogItem[]{
+export function recentCatalogItems(orders:readonly Order[],catalog:readonly CatalogItem[],businessId:string,pinnedIds:readonly string[]=[]):CatalogItem[]{
  const current=new Map(catalog.filter(item=>item.businessId===businessId&&item.active).map(item=>[item.id,item]));
  const dated=orders.filter(order=>order.businessId===businessId&&order.createdAt!==null)
   .map(order=>({order,time:Date.parse(order.createdAt!)}))
   .sort((a,b)=>b.time-a.time||(a.order.id<b.order.id?-1:a.order.id>b.order.id?1:0));
  const seen=new Set<string>(),result:CatalogItem[]=[];
+ for(const id of pinnedIds){const item=current.get(id);if(!item||seen.has(id)||item.kind!=='product'&&item.kind!=='service')continue;seen.add(id);result.push(item);if(result.length===CATALOG_PIN_LIMIT)return result;}
  for(const {order} of dated)for(const line of order.lines){
   const source=line.catalogSnapshot;if(!source||source.businessId!==businessId||seen.has(source.catalogId))continue;
   const item=current.get(source.catalogId);if(!item||item.revision<source.catalogVersion)continue;
-  seen.add(item.id);result.push(item);if(result.length===5)return result;
+  seen.add(item.id);result.push(item);if(result.length===CATALOG_PIN_LIMIT)return result;
  }
  return result;
 }

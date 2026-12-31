@@ -85,6 +85,8 @@ test('recent catalog suggestions are at most five unique current active exact li
  const saved=[undated,previous,sameDate,dated],before=structuredClone(saved);
  const suggestions=recentCatalogItems(saved,active,'biz');
  assert.deepEqual(suggestions,[newer,b,c,d,e]);
+ assert.deepEqual(recentCatalogItems(saved,active,'biz',['f','b','off','missing']),[f,b,newer,c,d]);
+ assert.deepEqual(recentCatalogItems([],active,'biz',['f','b','off','missing']),[f,b]);
  assert.equal(suggestions[0].unit,'kg');assert.equal(suggestions[0].unitPrice,654);assert.equal(suggestions[0].unitCost,null);
  assert.deepEqual(recentCatalogItems([...saved].reverse(),[...active].reverse(),'biz'),suggestions);
  assert.deepEqual(recentCatalogItems([],active,'biz'),[]);

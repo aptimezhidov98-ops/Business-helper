@@ -24,7 +24,7 @@ export type DashboardCard = { readonly module: ModuleId; readonly visible: boole
 export type OrderStage={readonly id:string;readonly name:string};
 export type OrderBoardGrouping='stage'|'status';
 export type OrderWorkflow={readonly stages:readonly OrderStage[];readonly autoAssignFirst:boolean;readonly boardGrouping?:OrderBoardGrouping};
-export type Workspace = { readonly cards: readonly DashboardCard[]; readonly id: string; readonly name: string; readonly profile: ProfileId; readonly orderWorkflow?:OrderWorkflow; readonly documentTemplates?:DocumentTemplateProfile; readonly modules: readonly ModuleId[]; readonly page: PageId };
+export type Workspace = { readonly cards: readonly DashboardCard[]; readonly id: string; readonly name: string; readonly profile: ProfileId; readonly orderWorkflow?:OrderWorkflow; readonly documentTemplates?:DocumentTemplateProfile; readonly pinnedCatalogIds?:readonly string[]; readonly modules: readonly ModuleId[]; readonly page: PageId };
 export type WorkspaceState = { readonly version: 1; readonly theme: ThemeId; readonly workspace: Workspace | null };
 const moduleIds = Object.keys(MODULES) as ModuleId[];
 const has = <T extends object>(record: T, key: unknown): key is keyof T => typeof key === 'string' && Object.hasOwn(record, key);
@@ -37,6 +37,28 @@ function checkedName(value: unknown): string {
 function checkedId(value: unknown): string {
   if (typeof value !== 'string' || !value || value.length > 128 || !/^[a-zA-Z0-9_-]+$/.test(value)) throw new Error('Некорректный идентификатор бизнеса.');
   return value;
+}
+export const CATALOG_PIN_LIMIT=5;
+export type CatalogPinCommand={readonly businessId:string;readonly expectedRevision:number;readonly expectedPinnedIds:readonly string[];readonly catalogId:string;readonly pinned:boolean};
+function normalizeCatalogPins(value:unknown):string[]{
+ if(!Array.isArray(value)||value.length>CATALOG_PIN_LIMIT||Object.keys(value).length!==value.length||[...value].some(id=>typeof id!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(id))||new Set(value).size!==value.length)throw new Error('Закрепления каталога: допускается до 5 разных позиций.');
+ return [...value];
+}
+export function catalogPins(w:Pick<Workspace,'pinnedCatalogIds'>):readonly string[]{return w.pinnedCatalogIds??[];}
+// Missing is the legacy format, not a request to discard a newer preference.
+// Explicit [] means the seller removed all pins, and restores as such.
+export function retainCatalogPins(current:WorkspaceState,proposed:WorkspaceState):WorkspaceState{
+ const a=current.workspace,b=proposed.workspace;
+ return a&&b&&a.id===b.id&&a.pinnedCatalogIds!==undefined&&b.pinnedCatalogIds===undefined?{...proposed,workspace:{...b,pinnedCatalogIds:a.pinnedCatalogIds}}:proposed;
+}
+export function setCatalogPin(state:WorkspaceState,command:CatalogPinCommand):WorkspaceState{
+ const w=requireWorkspace(state);
+ if(!obj(command)||!exactKeys(command,['businessId','expectedRevision','expectedPinnedIds','catalogId','pinned'])||command.businessId!==w.id||!Number.isSafeInteger(command.expectedRevision)||command.expectedRevision<0||typeof command.catalogId!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(command.catalogId)||typeof command.pinned!=='boolean')throw new Error('Некорректное закрепление каталога.');
+ const expected=normalizeCatalogPins(command.expectedPinnedIds),current=catalogPins(w);
+ if(current.length!==expected.length||current.some((id,i)=>id!==expected[i]))throw new Error('Закрепления изменились. Обновите список.');
+ if(current.includes(command.catalogId)===command.pinned)return state;
+ const pinnedCatalogIds=normalizeCatalogPins(command.pinned?[...current,command.catalogId]:current.filter(id=>id!==command.catalogId));
+ return {...state,workspace:{...w,pinnedCatalogIds}};
 }
 const stagePresets:Record<ProfileId,readonly (readonly [string,string])[]>={
  services:[['new','Новая заявка'],['agreement','Согласование'],['scheduled','Запланировано'],['service','Оказание услуги']],
@@ -145,7 +167,7 @@ export function validateSnapshot(input: unknown): WorkspaceState {
   const state: WorkspaceState = { version: 1, theme: input.theme, workspace: null };
   if (input.workspace === null) return state;
   const w = input.workspace;
-  if (!obj(w) || !exactKeys(w,['id','name','profile','modules','page','cards',...(Object.hasOwn(w,'orderWorkflow')?['orderWorkflow']:[]),...(Object.hasOwn(w,'documentTemplates')?['documentTemplates']:[])])) throw new Error('Некорректные данные бизнеса.');
+  if (!obj(w) || !exactKeys(w,['id','name','profile','modules','page','cards',...(Object.hasOwn(w,'orderWorkflow')?['orderWorkflow']:[]),...(Object.hasOwn(w,'documentTemplates')?['documentTemplates']:[]),...(Object.hasOwn(w,'pinnedCatalogIds')?['pinnedCatalogIds']:[])])) throw new Error('Некорректные данные бизнеса.');
   if (w.id === 'demo') throw new Error('Демо нельзя сохранять как реальный бизнес.');
   const id = checkedId(w.id), name = checkedName(w.name);
   if (!has(PROFILES, w.profile)) throw new Error('Некорректный профиль бизнеса.');
@@ -154,5 +176,5 @@ export function validateSnapshot(input: unknown): WorkspaceState {
   if (w.page !== 'home' && w.page !== 'settings' && (!has(MODULES,w.page) || !modules.includes(w.page))) throw new Error('Некорректный открытый раздел.');
   if (!Array.isArray(w.cards) || w.cards.length !== moduleIds.length || !w.cards.every(c => obj(c) && exactKeys(c,['module','visible','size']) && has(MODULES,c.module) && typeof c.visible === 'boolean' && (c.size === 'normal' || c.size === 'wide')) || new Set(w.cards.map(c => c.module)).size !== moduleIds.length) throw new Error('Некорректные карточки.');
   const cards = w.cards.map(c => ({ module: c.module, visible: c.visible, size: c.size })) as DashboardCard[];
-  return { ...state, workspace: { id, name, profile: w.profile, cards, modules, page: w.page as PageId,...(Object.hasOwn(w,'orderWorkflow')?{orderWorkflow:normalizeWorkflow(w.orderWorkflow)}:{}),...(Object.hasOwn(w,'documentTemplates')?{documentTemplates:normalizeDocumentTemplateProfile(w.documentTemplates,id)}:{}) } };
+  return { ...state, workspace: { id, name, profile: w.profile, cards, modules, page: w.page as PageId,...(Object.hasOwn(w,'orderWorkflow')?{orderWorkflow:normalizeWorkflow(w.orderWorkflow)}:{}),...(Object.hasOwn(w,'documentTemplates')?{documentTemplates:normalizeDocumentTemplateProfile(w.documentTemplates,id)}:{}),...(Object.hasOwn(w,'pinnedCatalogIds')?{pinnedCatalogIds:normalizeCatalogPins(w.pinnedCatalogIds)}:{}) } };
 }

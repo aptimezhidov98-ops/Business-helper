@@ -9,7 +9,7 @@ import {createSavedDocumentStore,type SavedOrderRecord,type SavedDocumentSummary
 import type {OrderDocument} from './order-document.ts';
 import {assertVerifiedDocumentLogos,verifyNewDocumentLogos} from './document-logo-verification.ts';
 import {appendDocumentTemplate,assertDocumentTemplateHistory,documentTemplate,type DocumentTemplate,type DocumentTemplateDraft} from '../../../packages/domain/src/document-template.ts';
-import { orderWorkflow,createWorkspace, initialState, PROFILES, validateSnapshot, type ProfileId, type WorkspaceState } from '../../../packages/domain/src/workspace.ts';
+import { retainCatalogPins,type CatalogPinCommand,orderWorkflow,createWorkspace, initialState, PROFILES, validateSnapshot, type ProfileId, type WorkspaceState } from '../../../packages/domain/src/workspace.ts';
 
 import { createOrderStores,makeOrderStore,type LocalOrderStore } from './order-store.ts';
 import { createDirectoryStores,makeDirectoryStore,type LocalDirectoryStore } from './directory-store.ts';
@@ -77,6 +77,7 @@ export interface LocalStore extends LocalOrderStore,LocalDirectoryStore,LocalSto
   readJournal(): Promise<JournalEntry[]>;
   createFromDraft(id:string,expected:SetupDraft):Promise<StateRecord>;
   readState(): Promise<StateRecord>;
+  setLocalCatalogPin(command:CatalogPinCommand):Promise<StateRecord>;
   saveLocalDocumentTemplate(expected:DocumentTemplate,draft:DocumentTemplateDraft):Promise<StateRecord>;
   saveLocalOrderDocument(document:OrderDocument,note:string,operationId:string):Promise<SavedOrderRecord>;
   saveLocalPlanningDocument(document:PlanningDocument,note:string,operationId:string):Promise<SavedPlanningRecord>;
@@ -172,7 +173,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
       }
       function apply(current:StateRecord) {
         if (!write || !change) { result = current; return; }
-        const state = validateSnapshot(change(current));
+        const state = retainCatalogPins(current.state,validateSnapshot(change(current)));
         if(current.state.workspace&&state.workspace?.id!==current.state.workspace.id)throw new Error('Нельзя заменить идентификатор действующего бизнеса.');
         assertDocumentTemplateHistory(current.state.workspace?.documentTemplates,state.workspace?.documentTemplates,templateRestore);
         if (current.revision === Number.MAX_SAFE_INTEGER) throw new Error('Достигнут предел версий.');
@@ -302,6 +303,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
     saveSetupDraft:saveDraft, readSetupDraft:readDraft, readJournal,
     createFromDraft:(id,expected)=>run(true,current=>createWorkspace(current.state,id,expected.name,expected.profile),validateDraft(expected)),
     readState: () => run(false),
+    setLocalCatalogPin:fullBackup.setLocalCatalogPin,
     saveLocalOrderDocument:fullBackup.saveLocalOrderDocument,saveLocalPlanningDocument:fullBackup.saveLocalPlanningDocument,listLocalSavedDocuments:fullBackup.listLocalSavedDocuments,readLocalSavedDocument:fullBackup.readLocalSavedDocument,
     saveLocalDocumentTemplate:async (expected,draft)=>{
       const pinnedTemplate=structuredClone(expected),pinnedDraft=structuredClone(draft),beforeGeneration=generation;

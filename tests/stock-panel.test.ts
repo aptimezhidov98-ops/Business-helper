@@ -821,3 +821,29 @@ test('actual order payment and refund forms keep optional factual metadata, exac
   const actual=(await real.readLocalOrder('order'))!;assert.deepEqual(actual.payments[2].payment,{method:'bank_transfer',source:'QA возврат'});assert.equal(actual.payments[2].amount,10000);assert.equal((await real.readLocalCashJournal()).revision,0);const after=await real.exportBackup(3);assert.deepEqual(after.stockLedgers,before.stockLedgers);assert.deepEqual(after.cashMovements,before.cashMovements);assert.deepEqual(after.directoryRecords,before.directoryRecords);
  }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
 });
+
+test('actual order quick suggestions pin selected card without order write, reopen persisted ordering, unpin unavailable and reject retired controls',async()=>{
+ const OrdersPanel=await loadOrdersPanel(),factory=new IDBFactory(),real=await openLocalStore(factory,'pin-order-ui'),peer=await openLocalStore(factory,'pin-order-ui');
+ await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));
+ const base={businessId:'biz',id:'a',name:'QA Recent',kind:'product' as const,unit:'piece' as const,active:true,unitCost:500,priceRule:{kind:'manual' as const,unitPrice:1000}},a=await real.createLocalCatalogItem(base,'a'),other=await real.createLocalCatalogItem({...base,id:'b',name:'QA Pinned'},'b');
+ await real.createLocalOrder({businessId:'biz',id:'old',createdAt:'2026-12-30T00:00:00.000Z',title:'QA старый',lines:[{id:'one',label:a.name,unit:a.unit,quantityMilli:1000,unitPrice:a.unitPrice,unitCost:a.unitCost,catalogSnapshot:snapshotCatalogItem(a,'biz')}]},'old');
+ let calls=0,focus=()=>{};store={...real,setLocalCatalogPin:async(...args)=>{calls++;return real.setLocalCatalogPin(...args);}};
+ component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ Object.assign(globalThis,{window:{addEventListener(type:string,handler:()=>void){if(type==='focus')focus=handler;},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ const select=()=>find('select',p=>p['aria-label']==='Выбрать из каталога: позиция 1'),group=(label:string)=>visible.find(n=>n.type==='optgroup'&&String(n.props.label).startsWith(label)),ids=(n:Node)=>nodes(n.props.children).filter(row=>row.type==='option').map(row=>row.props.value);
+ try{
+  const before=await real.exportBackup(3);
+  await until(()=>has('QA старый'));click(button('+ Новый заказ'));await until(()=>!!group('Недавние позиции'));assert.deepEqual(ids(group('Недавние позиции')!),['a']);change(select(),'b');render();assert.ok(has('Итого: 10,00 ₽'));
+  const pin=button('Закрепить позицию');click(pin);click(pin);await until(()=>!!group('Закреплённые позиции')&&ids(group('Закреплённые позиции')!)[0]==='b');assert.equal(calls,1);assert.deepEqual(ids(select()),['','b','a']);assert.ok(has('Итого: 10,00 ₽'));
+  const pinned=await real.exportBackup(3);assert.deepEqual(pinned.orders,before.orders);assert.deepEqual(pinned.orderOperations,before.orderOperations);assert.deepEqual(pinned.directoryRecords,before.directoryRecords);assert.deepEqual(pinned.stockLedgers,before.stockLedgers);
+  await peer.updateLocalCatalogItem({...base,id:other.id,name:'QA Pinned current',priceRule:{kind:'manual',unitPrice:2400}},0,'new-price');focus();await until(()=>!!group('Закреплённые позиции')&&text(group('Закреплённые позиции')!.props.children).includes('24,00 ₽'));assert.ok(has('Итого: 10,00 ₽'),'pin or refresh must not reprice a selected draft');
+  click(button('Назад'));await until(()=>has('QA старый'));click(button('+ Новый заказ'));await until(()=>!!group('Закреплённые позиции'));assert.deepEqual(ids(select()),['','b','a']);assert.ok(!visible.some(n=>n.type==='input'&&n.props.value==='24,00'));
+  change(select(),'b');render();assert.ok(has('Итого: 24,00 ₽'));submit(find('form'));await until(()=>has('Черновик сохранён на устройстве.')&&has('Позиции заказа'));
+  const made=(await real.listLocalOrders()).find(o=>o.id!=='old')!;assert.equal(made.lines[0].unitPrice,2400);assert.equal(made.lines[0].catalogSnapshot?.catalogId,'b');assert.equal((await real.readLocalOrder('old'))?.lines[0].unitPrice,1000);const ordersSaved=await real.exportBackup(3);
+  click(button('К списку'));await until(()=>has('QA старый'));click(button('Быстрая продажа'));await until(()=>!!group('Закреплённые позиции'));assert.deepEqual(ids(select()),['','b','a']);assert.ok(!visible.some(n=>n.type==='input'&&n.props.value==='24,00'));
+  click(pin);assert.equal(calls,1);
+  await peer.updateLocalCatalogItem({...base,id:other.id,name:'QA Pinned current',priceRule:{kind:'manual',unitPrice:2400},active:false},1,'inactive');focus();await until(()=>!group('Закреплённые позиции')&&has('QA Pinned')&&has('неактивна'));
+  const unpin=visible.find(n=>n.type==='button'&&n.props['aria-label']==='Снять закрепление b');assert.ok(unpin);click(unpin);await until(()=>!group('Закреплённые позиции')&&!visible.some(n=>n.props['aria-label']==='Снять закрепление b')&&button('Назад').props.disabled===false);assert.equal(calls,2);assert.deepEqual((await real.readState()).state.workspace?.pinnedCatalogIds,[]);
+  const after=await real.exportBackup(3);assert.deepEqual(after.orders,ordersSaved.orders);assert.deepEqual(after.orderOperations,ordersSaved.orderOperations);assert.deepEqual(after.stockLedgers,before.stockLedgers);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();peer.close();}
+});
