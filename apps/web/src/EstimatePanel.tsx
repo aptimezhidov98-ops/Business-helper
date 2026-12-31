@@ -20,8 +20,13 @@ function verifiedHistory(rows:readonly EstimateSnapshot[],id:string,businessId:s
 
 export function EstimatePanel({store,businessId,businessName,demo,parentBusy,isParentBusy,onInteractionState}:Props){
  const [list,setList]=useState<readonly EstimateSnapshot[]|null>(null),[history,setHistory]=useState<readonly EstimateSnapshot[]|null>(null),[selected,setSelected]=useState<string|null>(null),[revision,setRevision]=useState<number|null>(null);
+ const [exportGeneration,setExportGeneration]=useState(0),exportScope=useRef(0);
  const [form,setForm]=useState<EstimateForm|null>(null),[pending,setPending]=useState<EstimateAttempt|null>(null),[busy,setBusy]=useState(false),[loading,setLoading]=useState(!demo),[error,setError]=useState(''),[notice,setNotice]=useState('');
  const ctx=useRef({store,businessId,businessName,demo});ctx.current={store,businessId,businessName,demo};
+ // A temporary scope change retires both captured handlers and an in-flight
+ // readonly export even if the same name/selection comes back. Other saved
+ // estimate actions keep their existing sequence and recovery logic.
+ useLayoutEffect(()=>{setExportGeneration(++exportScope.current);},[store,businessId,businessName,demo,parentBusy]);
  const active=useRef<typeof ctx.current|null>(null),seq=useRef(0),queued=useRef(false),busyRef=useRef(false),channel=useRef<BroadcastChannel|null>(null);
  const listRef=useRef<readonly EstimateSnapshot[]|null>(null),historyRef=useRef<readonly EstimateSnapshot[]|null>(null),selectedRef=useRef<string|null>(null),revisionRef=useRef<number|null>(null),formRef=useRef<EstimateForm|null>(null),pendingRef=useRef<EstimateAttempt|null>(null);
  function current(){const a=active.current,c=ctx.current;return !!a&&!demo&&!c.demo&&a.store===store&&a.businessId===businessId&&c.store===store&&c.businessId===businessId;}
@@ -84,14 +89,15 @@ export function EstimatePanel({store,businessId,businessName,demo,parentBusy,isP
   catch(e){if(running(request))setError(err(e));}finally{end(request,checked);}
  }
  function exportSelection(s:EstimateSnapshot){
-  return current()&&ctx.current.businessName===businessName&&selectedRef.current===s.id&&revisionRef.current===s.revision&&!formRef.current&&!!listRef.current&&historyRef.current?.find(v=>v.revision===s.revision)===s;
+  return current()&&exportGeneration===exportScope.current&&ctx.current.businessName===businessName&&selectedRef.current===s.id&&revisionRef.current===s.revision&&!formRef.current&&!!listRef.current&&historyRef.current?.find(v=>v.revision===s.revision)===s;
  }
- async function exportDocument(s:EstimateSnapshot,format:'XLSX'|'PDF'|'PRINT'){
+ async function exportDocument(s:EstimateSnapshot,format:'XLSX'|'CSV'|'PDF'|'PRINT'){
   if(!idle()||!exportSelection(s))return;const request=begin();if(request===null)return;let reload=false;
   try{
    if(!store)throw new Error('Локальные данные недоступны.');
-   let encode:((snapshot:EstimateSnapshot,name:string)=>Uint8Array)|null=null,print:((snapshot:EstimateSnapshot,name:string)=>void)|null=null;
+   let encode:((snapshot:EstimateSnapshot,name:string)=>Uint8Array|string)|null=null,print:((snapshot:EstimateSnapshot,name:string)=>void)|null=null;
    if(format==='XLSX'){const {exportEstimateXlsx}=await import('./directory-xlsx.ts');encode=exportEstimateXlsx;}
+   else if(format==='CSV'){const {exportEstimateCsv}=await import('./planning-csv.ts');encode=exportEstimateCsv;}
    else if(format==='PDF'){const {exportEstimatePdf,loadEstimatePdfFont}=await import('./estimate-pdf.ts');const font=await loadEstimatePdfFont();encode=(snapshot,name)=>exportEstimatePdf(snapshot,name,font);}
    else{const {printEstimateDocument}=await import('./estimate-document.ts');print=printEstimateDocument;}
    if(!running(request))return;
@@ -107,7 +113,7 @@ export function EstimatePanel({store,businessId,businessName,demo,parentBusy,isP
    if(print){print(s,observed.businessName);setNotice('Печать запрошена. Если диалог не открылся, скачайте PDF. Физическая печать не подтверждена.');return;}
    if(!encode)throw new Error('Формат документа недоступен.');
    const bytes=encode(s,observed.businessName),name=s.name.replace(/[\\/:*?"<>|\u0000-\u001f]/g,'_').trim().slice(0,80)||'Смета';
-   const url=URL.createObjectURL(new Blob([new Uint8Array(bytes).buffer],{type:format==='PDF'?'application/pdf':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
+   const url=URL.createObjectURL(new Blob([typeof bytes==='string'?bytes:new Uint8Array(bytes).buffer],{type:format==='PDF'?'application/pdf':format==='CSV'?'text/csv;charset=utf-8':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
    try{const link=document.createElement('a');link.href=url;link.download=name+' — версия '+s.revision+'.'+format.toLowerCase();document.body.append(link);try{link.click();}finally{link.remove();}}
    finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}
    setNotice(format+' сформирован: версия '+s.revision+'. Проверьте загрузки браузера.');
@@ -139,7 +145,7 @@ export function EstimatePanel({store,businessId,businessName,demo,parentBusy,isP
    </form></section></>;
  }
  if(selected)return <><div className="heading"><div><h1>{shown?.name??'Смета'}</h1>{shown&&<p className="muted">Версия {shown.revision} · Смета материалов и работ</p>}</div><button className="btn secondary" disabled={locked} onClick={()=>back(selected)}>К списку</button></div>{alerts}
-  {list&&shown&&latest&&<><section className="card"><label>Версия сметы<select disabled={locked} value={String(shown.revision)} onChange={e=>{if(idle()&&selectedRef.current===selected&&historyRef.current?.some(s=>s.revision===Number(e.target.value))){revisionRef.current=Number(e.target.value);setRevision(revisionRef.current);setNotice('');setError('');}}}>{history?.map(s=><option key={s.revision} value={s.revision}>{s.revision}{s.revision===latest.revision?' — последняя':''}</option>)}</select></label><p>{shown.revision===latest.revision?'Сохранённая версия неизменна. Изменения создают новую версию.':'Историческая версия · только просмотр.'}</p><button className="btn" disabled={locked||loading||shown.revision!==latest.revision} onClick={()=>newVersion(shown)}>Новая версия из последней</button><button className="btn secondary" disabled={locked||loading} onClick={()=>void exportDocument(shown,'XLSX')}>Скачать XLSX</button><button className="btn secondary" disabled={locked||loading} onClick={()=>void exportDocument(shown,'PDF')}>Скачать PDF</button><button className="btn secondary" disabled={locked||loading} onClick={()=>void exportDocument(shown,'PRINT')}>Печать</button></section>
+  {list&&shown&&latest&&<><section className="card"><label>Версия сметы<select disabled={locked} value={String(shown.revision)} onChange={e=>{if(idle()&&selectedRef.current===selected&&historyRef.current?.some(s=>s.revision===Number(e.target.value))){revisionRef.current=Number(e.target.value);setRevision(revisionRef.current);setNotice('');setError('');}}}>{history?.map(s=><option key={s.revision} value={s.revision}>{s.revision}{s.revision===latest.revision?' — последняя':''}</option>)}</select></label><p>{shown.revision===latest.revision?'Сохранённая версия неизменна. Изменения создают новую версию.':'Историческая версия · только просмотр.'}</p><button className="btn" disabled={locked||loading||shown.revision!==latest.revision} onClick={()=>newVersion(shown)}>Новая версия из последней</button><button className="btn secondary" disabled={locked||loading} onClick={()=>void exportDocument(shown,'XLSX')}>Скачать XLSX</button><button className="btn secondary" disabled={locked||loading} onClick={()=>void exportDocument(shown,'CSV')}>Скачать CSV</button><button className="btn secondary" disabled={locked||loading} onClick={()=>void exportDocument(shown,'PDF')}>Скачать PDF</button><button className="btn secondary" disabled={locked||loading} onClick={()=>void exportDocument(shown,'PRINT')}>Печать</button></section>
   <section className="card"><h2>Итог сметы</h2>{totals(shown)}</section><section className="card"><h2>Материалы и работы</h2>{shown.lines.map(row=><div key={row.id} className="order-line-view"><strong>{row.zone} · {row.label}</strong>{lineResult(row)}<p className="muted">Ставка: {money(row.rate.amount)} за {qty(row.rate.basisQuantityMilli,row.unit)}.</p></div>)}</section></>}
  </>;
  return <><div className="heading"><div><h1>Документы</h1><p className="muted">Сметы материалов и работ</p></div><div className="actions"><button className="btn secondary" disabled={locked||loading} onClick={()=>void refresh()}>Обновить</button><button className="btn" disabled={locked||loading||!list} onClick={newForm}>Новая смета</button></div></div>{alerts}

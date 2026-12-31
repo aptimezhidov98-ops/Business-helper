@@ -11,8 +11,8 @@ const err=(e:unknown)=>e instanceof Error?e.message:'Не удалось пол�
 function metrics(summary:StockSummaryV2,unit:Unit){return <div className="order-metrics"><div><span>Физически</span><strong>{stockQty(summary.physicalMilli,unit)}</strong></div><div><span>В резерве</span><strong>{stockQty(summary.reservedMilli,unit)}</strong></div><div><span>Доступно</span><strong>{stockQty(summary.availableMilli,unit)}</strong></div><div className={summary.shortMilli?'refund':undefined}><span>Не хватает</span><strong>{stockQty(summary.shortMilli,unit)}</strong></div></div>;}
 type Props={store:LocalStore|null;businessId:string;businessName:string;demo:boolean;parentBusy:boolean;isParentBusy:()=>boolean;onInteractionState:(dirty:boolean,busy:boolean)=>void};
 type PurchaseSelection={snapshot:StockDirectorySnapshot;document:PurchaseDocument};
-function downloadPurchase(bytes:Uint8Array,mode:'pdf'|'xlsx'){
- const mime=mode==='pdf'?'application/pdf':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',url=URL.createObjectURL(new Blob([new Uint8Array(bytes).buffer],{type:mime}));
+function downloadPurchase(bytes:Uint8Array|string,mode:'pdf'|'xlsx'|'csv'){
+ const mime=mode==='pdf'?'application/pdf':mode==='csv'?'text/csv;charset=utf-8':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',url=URL.createObjectURL(new Blob([typeof bytes==='string'?bytes:new Uint8Array(bytes).buffer],{type:mime}));
  try{const a=document.createElement('a');a.href=url;a.download='business-helper-purchase.'+mode;a.click();}finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}
 }
 export function StockPanel(props:Props){
@@ -37,16 +37,17 @@ export function StockPanel(props:Props){
   try{const next={snapshot:chosen,document:scopedPurchaseDocument(chosen,businessId,businessName)};purchaseRef.current=next;setPurchase(next);setPurchaseNotice('');setError('');setSuccess('');}
   catch(e){setPurchaseNotice(err(e));}
  }
- async function deliverPurchase(mode:'pdf'|'xlsx'|'print',chosen:PurchaseSelection){
+ async function deliverPurchase(mode:'pdf'|'xlsx'|'csv'|'print',chosen:PurchaseSelection){
   if(!store||!purchaseReady()||purchaseRef.current!==chosen||snapshotRef.current!==chosen.snapshot||exportRef.current||busyRef.current||pendingRef.current)return;
   const request=++purchaseSeq.current;exportRef.current=true;setExporting(true);setPurchaseNotice('');
   const valid=()=>purchaseCurrent()&&request===purchaseSeq.current&&purchaseRef.current===chosen;
   const usable=()=>valid()&&purchaseReady()&&snapshotRef.current===chosen.snapshot&&!busyRef.current&&!pendingRef.current;
   let verifying=false;
   try{
-   let encode:((document:PurchaseDocument)=>Uint8Array)|null=null;
+   let encode:((document:PurchaseDocument)=>Uint8Array|string)|null=null;
    if(mode==='pdf'){const {loadPurchasePdfFont,exportPurchaseDocumentPdf}=await import('./purchase-pdf.ts');const font=await loadPurchasePdfFont();encode=doc=>exportPurchaseDocumentPdf(doc,font);}
    else if(mode==='xlsx'){const {exportPurchaseXlsx}=await import('./directory-xlsx.ts');encode=exportPurchaseXlsx;}
+   else if(mode==='csv'){const {exportPurchaseCsv}=await import('./planning-csv.ts');encode=exportPurchaseCsv;}
    if(!usable())return;
    verifying=true;const observed=await store.readLocalStockDirectory();
    if(!usable())return;
@@ -129,6 +130,7 @@ export function StockPanel(props:Props){
   <section className="card"><pre className="order-document-text" tabIndex={0} aria-label="Текст списка к закупке">{purchase.document.text}</pre><div className="actions">
    <button type="button" className="btn" disabled={exporting} onClick={()=>void deliverPurchase('pdf',purchase)}>Скачать PDF</button>
    <button type="button" className="btn secondary" disabled={exporting} onClick={()=>void deliverPurchase('xlsx',purchase)}>Скачать XLSX</button>
+   <button type="button" className="btn secondary" disabled={exporting} onClick={()=>void deliverPurchase('csv',purchase)}>Скачать CSV</button>
    <button type="button" className="btn secondary" disabled={exporting} onClick={()=>void deliverPurchase('print',purchase)}>Печать</button>
   </div></section></>;
  if(selectedId)return <><div className="heading"><div><h1>{row?.item.name??form?.intent.row.item.name??'Карточка склада'}</h1>{row&&<p className="muted">{UNITS[row.item.unit]} · {row.item.active?'Активная':'Неактивная'} позиция каталога</p>}</div><button className="btn secondary" disabled={locked} onClick={back}>К списку</button></div>{alerts}{loading&&<p role="status">Проверяем актуальные остатки…</p>}

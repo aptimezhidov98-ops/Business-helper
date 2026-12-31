@@ -9,6 +9,8 @@ import {buildPurchaseDocument,purchaseDocumentCurrent,readPurchaseDocument} from
 import {exportPurchaseDocumentPdf} from '../apps/web/src/purchase-pdf.ts';
 import {exportPurchaseXlsx,openDirectoryXlsx} from '../apps/web/src/directory-xlsx.ts';
 import {readPdfText} from './pdf-text.ts';
+import {exportPurchaseCsv} from '../apps/web/src/planning-csv.ts';
+import {parseDirectoryTable} from '../apps/web/src/directory-csv.ts';
 
 test('purchase uses actual combined direct/material approved demand once per ID, net shortage, inactive and unknown/zero costs, leaves orders/stock unchanged',async()=>{
  const f=await purchaseFixture();try{
@@ -41,6 +43,7 @@ test('an empty tracked procurement scope reports only tracked zero, not unknown 
   const before=await s.exportBackup(3),doc=await readPurchaseDocument(s,'empty','QA');assert.equal(doc.trackedCount,0);assert.equal(doc.untrackedCount,1);assert.equal(doc.rows.length,0);
   assert.deepEqual(doc.purchaseTotal,{value:0,known:0,unknownRows:0});assert.match(doc.text,/Потребность вне складского учёта неизвестна/);assert.match(doc.text,/Итоги только по отслеживаемым позициям:/);assert.match(doc.text,/Нет подтверждённой остаточной потребности по отслеживаемым товарам/);
   const xlsx=await openDirectoryXlsx(exportPurchaseXlsx(doc));assert.equal(xlsx.readSheet('Позиции').rows.length,1);assert.ok(xlsx.readSheet('Итоги').rows.some(r=>r[0]==='Потребность вне складского учёта неизвестна.'));
+  const csv=parseDirectoryTable(new TextEncoder().encode(exportPurchaseCsv(doc)),';');assert.deepEqual(csv.find(r=>r[0]==='Оценка к закупке'),['Оценка к закупке','0,00','0,00','0']);assert.ok(csv.some(r=>r[0]==='Потребность вне складского учёта неизвестна.'));assert.ok(csv.some(r=>r[0]==='Нет подтверждённой остаточной потребности по отслеживаемым товарам.'));assert.deepEqual(csv.at(-1)?.slice(0,2),['ID товара','Товар']);
   assert.deepEqual(await s.exportBackup(3),before);await assert.rejects(readPurchaseDocument(s,'other','QA'),/бизнес/i);
  }finally{s.close();}
 });

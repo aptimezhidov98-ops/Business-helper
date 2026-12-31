@@ -764,3 +764,19 @@ test('actual StockPanel purchase preview and PDF/XLSX/print recheck current stoc
   demo=true;render();assert.ok(has('Демонстрационный режим'));assert.ok(!has('Скачать PDF'));
  }finally{for(const item of slots)item.cleanup?.();URL.createObjectURL=originalCreate;URL.revokeObjectURL=originalRevoke;globalThis.fetch=originalFetch;Reflect.deleteProperty(globalThis,'window');Reflect.deleteProperty(globalThis,'document');f.s.close();f.peer.close();}
 });
+
+test('actual purchase CSV fresh scope and backup equality, intake/restore and A→B→A retire old bytes',async()=>{
+ await loadPanel();const f=await purchaseFixture();let name='QA Закупка',demo=false,downloads:Blob[]=[],names:string[]=[],last:Blob|null=null,reads=0,hold=false,release:()=>void=()=>{},gate=Promise.resolve();
+ const proxy:LocalStore={...f.s,readLocalStockDirectory:async()=>{reads++;if(hold)await gate;return f.s.readLocalStockDirectory();}};
+ const oldCreate=URL.createObjectURL,oldRevoke=URL.revokeObjectURL;URL.createObjectURL=value=>{last=value as Blob;return 'blob:qa';};URL.revokeObjectURL=()=>{};Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){},confirm(){return true;}},document:{createElement(){return {href:'',download:'',click(){assert.ok(last);downloads.push(last);names.push(this.download);}};}}});
+ slots=[];parentBusy=false;store=proxy;component=()=>Panel({store,businessId:'biz',businessName:name,demo,parentBusy,isParentBusy:()=>parentBusy,onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ const preview=()=>visible.find(n=>n.type==='pre'&&n.props['aria-label']==='Текст списка к закупке');
+ try{
+  await until(()=>has('Крепёж')&&has('Не хватает'));click(button('Список к закупке'));render();assert.ok(preview());assert.ok(button('Скачать CSV'),'Actual purchase CSV action must exist');
+  const before=await f.s.exportBackup(4),old=button('Скачать CSV'),read0=reads;click(old);click(old);await until(()=>downloads.length===1&&has('CSV сформирован'));assert.equal(reads,read0+1);assert.equal(names[0],'business-helper-purchase.csv');assert.equal(downloads[0].type,'text/csv;charset=utf-8');assert.match(await downloads[0].text(),/"'shared";"Крепёж";"Активная";"шт\.";8;5;3;100,00;800,00;300,00/);assert.deepEqual(await f.s.exportBackup(4),before);
+  await f.intake();click(button('Скачать CSV'));await until(()=>!preview()&&has('Откройте актуальный список'));assert.equal(downloads.length,1);
+  click(button('Список к закупке'));render();assert.match(text(preview()!.props.children),/К закупке: 1 шт\./);click(old);await tick();assert.equal(downloads.length,1);
+  hold=true;gate=new Promise<void>(ok=>{release=ok;});const read1=reads;click(button('Скачать CSV'));await until(()=>reads===read1+1);name='QA Временно';render();name='QA Закупка';render();release();hold=false;await until(()=>has('Крепёж')&&!preview()&&button('Список к закупке').props.disabled===false);assert.equal(downloads.length,1);
+  click(button('Список к закупке'));render();const backup=await f.peer.exportBackup(4);await f.peer.restoreBackup(backup,await f.peer.previewBackup(backup));click(button('Скачать CSV'));await until(()=>!preview()&&has('Остатки не подтверждены'));assert.equal(downloads.length,1);demo=true;render();assert.ok(!has('Скачать CSV'));
+ }finally{release();for(const item of slots)item.cleanup?.();URL.createObjectURL=oldCreate;URL.revokeObjectURL=oldRevoke;Reflect.deleteProperty(globalThis,'window');Reflect.deleteProperty(globalThis,'document');f.s.close();f.peer.close();}
+});
