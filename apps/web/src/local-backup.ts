@@ -1,3 +1,5 @@
+import {CASH_REPORT_FLAVOR,normalizeCashPeriod,projectFinanceCash,type CashPeriod} from './finance-cash.ts';
+import type {FinanceCashObservation} from './finance-document.ts';
 import {normalizePaymentMetadata,type PaymentMetadata} from '../../../packages/domain/src/payment-reference.ts';
 import {CASH_STORE} from './cash-store.ts';
 import {validateCashJournal,assertCashHistory,cashTotals,planCashMovement,cashMovementReceipt,type CashCommand,type CashJournal,type CashMovement} from '../../../packages/domain/src/cash.ts';
@@ -425,6 +427,11 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
  function historicalEstimate(value:FullBackup,id:string,revision:number){
   return costingVersions(value).filter(isEstimateVersion).find(row=>row.snapshot.id===id&&row.snapshot.revision===revision);
  }
+ function financeCashObservation(value:FullBackup,period:CashPeriod):FinanceCashObservation{
+  const w=value.state.workspace;if(!w)throw fail();
+  const orders=(value.orders as RecordEnvelope[]).map(record=>record.events.reduce((prior,event)=>applyOrderCommand(prior,event),createOrder(record.initial))),report=financeReport(w.id,orders);
+  return {reportFlavor:CASH_REPORT_FLAVOR,report,cash:projectFinanceCash(report,orders,value.cashMovements??[],period,MAX_ROWS*2),businessName:w.name,workspaceRevision:value.revision,...(w.documentTemplates?{documentTemplate:documentTemplate(w)}:{})};
+ }
  function currentPlanning(value:FullBackup,expected:PlanningDocument):PlanningDocument{
   const workspace=value.state.workspace;if(!workspace)throw fail();
   const template=workspace.documentTemplates?documentTemplate(workspace):undefined;
@@ -433,6 +440,7 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    if(!estimate)throw new Error('Версия сметы недоступна.');return {kind:'estimate',document:{estimate,businessName:workspace.name,...(template?{template}:{})}};
   }
   if(expected.kind==='finance'){
+   if(expected.document.reportFlavor===CASH_REPORT_FLAVOR){const observed=financeCashObservation(value,expected.document.cash.period);return {kind:'finance',document:buildFinanceDocument(observed.report,observed.businessName,observed.workspaceRevision,observed.documentTemplate,undefined,observed.cash)};}
    const orders=(value.orders as RecordEnvelope[]).map(record=>record.events.reduce((prior,event)=>applyOrderCommand(prior,event),createOrder(record.initial)));
    return {kind:'finance',document:buildFinanceDocument(financeReport(workspace.id,orders),workspace.name,value.revision,template)};
   }
@@ -611,6 +619,10 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    const relevant=new Set([...view.lines.flatMap(row=>row.binding.mode==='tracked'?[row.binding.source.catalogId]:[]),...(view.materials??[]).map(row=>row.catalogId)]);
    finish({businessId:record.businessId,orderId:record.orderId,orderRevision:record.events.length,view,preview,costingSources,componentDemand,...(materialProposal?{materialProposal}:{}),ledgerRevisions:ledgers.filter(l=>relevant.has(l.scope.catalogId)).map(l=>({catalogId:l.scope.catalogId,revision:l.events.length}))});
   }),
+  async readLocalFinanceCashObservation(original:CashPeriod){
+   const period=normalizeCashPeriod(original);
+   return run<FinanceCashObservation>(false,(_tx,current,finish)=>finish(financeCashObservation(current.value,period)));
+  },
   readLocalCashJournal:()=>run<CashJournal>(false,(_tx,current,finish)=>{
    const workspace=current.value.state.workspace;if(!workspace)throw new Error('Сначала создайте бизнес.');
    const rows=current.value.cashMovements??[];finish({businessId:workspace.id,generation:current.generation,revision:rows.length,rows,totals:cashTotals(rows)});

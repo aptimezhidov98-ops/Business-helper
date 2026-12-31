@@ -1,3 +1,4 @@
+import {CASH_REPORT_FLAVOR,financeCashFromRows,type FinanceCashRow,type CashPeriod} from './finance-cash.ts';
 import {documentTemplate,type DocumentTemplate} from '../../../packages/domain/src/document-template.ts';
 import type {Workspace} from '../../../packages/domain/src/workspace.ts';
 import type {EstimateVersion} from './costing-store.ts';
@@ -14,7 +15,7 @@ import type {SavedBase} from './saved-document.ts';
 type EstimateInput={estimate:EstimateSnapshot;businessName:string;template?:DocumentTemplate};
 export type PlanningDocument={kind:'estimate';document:EstimateInput}|{kind:'finance';document:FinanceDocument}|{kind:'purchase';document:PurchaseDocument};
 type EstimateReference={businessName:string;title:string;operationId:string};
-type FinancePayload={businessName:string;title:string;draftCount:number;rows:readonly FinanceRow[]};
+type FinancePayload={businessName:string;title:string;draftCount:number;rows:readonly FinanceRow[]}&({reportFlavor?:never;period?:never;cashRows?:never}|{reportFlavor:typeof CASH_REPORT_FLAVOR;period:CashPeriod;cashRows:readonly FinanceCashRow[]});
 type PurchasePayload={businessName:string;title:string;trackedCount:number;untrackedCount:number;rows:readonly PurchaseRow[]};
 export type SavedPlanningRecord=SavedBase<'estimate',EstimateReference>|SavedBase<'finance',FinancePayload>|SavedBase<'purchase',PurchasePayload>;
 export type SavedEstimateDocument=EstimateInput&{title:string;text:string;branding?:ReturnType<typeof buildEstimateDocument>['branding'];history:DocumentHistory};
@@ -58,7 +59,7 @@ export function createPlanningRecord(input:PlanningDocument,id:string,version:nu
  const base={formatVersion:1 as const,id,...planningIdentity(input),version,note};
  switch(input.kind){
   case 'estimate':{if(!validId(estimateOperationId))throw invalid();return {...base,kind:input.kind,payload:{businessName:input.document.businessName,title:buildEstimateDocument(input.document.estimate,input.document.businessName,input.document.template).title,operationId:estimateOperationId}};}
-  case 'finance':return {...base,kind:input.kind,payload:{businessName:input.document.businessName,title:input.document.title,draftCount:input.document.report.draftCount,rows:input.document.report.rows}};
+  case 'finance':{const d=input.document,common={businessName:d.businessName,title:d.title,draftCount:d.report.draftCount,rows:d.report.rows};const payload:FinancePayload=d.reportFlavor===CASH_REPORT_FLAVOR?{...common,reportFlavor:CASH_REPORT_FLAVOR,period:d.cash.period,cashRows:d.cash.rows}:common;return {...base,kind:input.kind,payload};}
   case 'purchase':return {...base,kind:input.kind,payload:{businessName:input.document.businessName,title:input.document.title,trackedCount:input.document.trackedCount,untrackedCount:input.document.untrackedCount,rows:input.document.rows}};
  }
 }
@@ -76,8 +77,10 @@ export function planningOriginal(row:SavedPlanningRecord,workspace:Workspace,ver
   }
   case 'finance':{
    const p=row.payload;
-   if(row.sourceId!=='finance'||!exact(p,['businessName','title','draftCount','rows'])||!nonnegative(p.draftCount)||!Array.isArray(p.rows)||p.rows.length+p.draftCount>maxRows||!p.rows.every(validFinanceRow)||p.rows.some((r,i)=>i>0&&p.rows[i-1].id>=r.id))throw invalid();
-   const document=buildFinanceDocument(financeReportRows(row.businessId,p.rows,p.draftCount),p.businessName,row.sourceRevision,template,history);if(document.title!==p.title)throw invalid();return {kind:'finance',document};
+   const cash=p.reportFlavor===CASH_REPORT_FLAVOR;
+   if(row.sourceId!=='finance'||!exact(p,['businessName','title','draftCount','rows',...(cash?['reportFlavor','period','cashRows']:[])])||!nonnegative(p.draftCount)||!Array.isArray(p.rows)||p.rows.length+p.draftCount>maxRows||!p.rows.every(validFinanceRow)||p.rows.some((r,i)=>i>0&&p.rows[i-1].id>=r.id))throw invalid();
+   const report=financeReportRows(row.businessId,p.rows,p.draftCount),movement=cash?financeCashFromRows(report,p.period,p.cashRows,maxRows*2):undefined;
+   const document=buildFinanceDocument(report,p.businessName,row.sourceRevision,template,history,movement);if(document.title!==p.title)throw invalid();return {kind:'finance',document};
   }
   case 'purchase':{
    const p=row.payload;

@@ -48,7 +48,7 @@ test('actual history panel renders and exports frozen source and template after 
 });
 
 import {purchaseFixture} from './purchase-fixture.ts';
-import {readFinanceDocument} from '../apps/web/src/finance-document.ts';
+import {readFinanceDocument,documentFromObservation} from '../apps/web/src/finance-document.ts';
 import {readPurchaseDocument} from '../apps/web/src/purchase-document.ts';
 import type {PlanningDocument} from '../apps/web/src/saved-report-document.ts';
 test('central historical list opens all three planning types and exports each real file with saved version markers',async()=>{
@@ -56,11 +56,16 @@ test('central historical list opens all three planning types and exports each re
  const estimate=await f.s.saveLocalEstimate({businessId:'biz',id:'estimate',revision:0,name:'QA Смета',lines:[{id:'m',kind:'material',zone:'Кухня',label:'Плитка',unit:'m2',quantityMilli:2400,reserveBasisPoints:1000,packageQuantityMilli:1500,rate:{amount:150000,basisQuantityMilli:1500}}]},null,'estimate');
  const inputs:PlanningDocument[]=[{kind:'estimate',document:{estimate,businessName:'QA Закупка'}},{kind:'finance',document:await readFinanceDocument(f.s,'biz','QA Закупка')},{kind:'purchase',document:await readPurchaseDocument(f.s,'biz','QA Закупка')}];
  for(const input of inputs)await f.s.saveLocalPlanningDocument(input,'=История QA','hist-'+input.kind);
+ const journal=await f.s.readLocalCashJournal();
+ await f.s.applyLocalCashMovement({businessId:'biz',expectedRevision:journal.revision,generation:journal.generation,opId:'qa-recorded',action:{kind:'income',date:'2027-01-03',amount:70000,account:'Банк',method:'cash',category:'QA',source:'',note:'PRIVATE CASH'}});
+ const recorded=documentFromObservation(await f.s.readLocalFinanceCashObservation({from:'2027-01-03',to:'2027-01-03'}));
+ await f.s.saveLocalPlanningDocument({kind:'finance',document:recorded},'=История QA','hist-recorded');
+ await f.s.applyLocalCashMovement({businessId:'biz',expectedRevision:journal.revision+1,generation:journal.generation,opId:'qa-later',action:{kind:'expense',date:'2027-01-03',amount:10000,account:'Банк',method:'cash',category:'QA',source:'',note:''}});
  await f.intake();const before=await f.s.exportBackup(4);
  const host=fakePrintWindow(),blobs:Blob[]=[],names:string[]=[],oldCreate=URL.createObjectURL,oldRevoke=URL.revokeObjectURL,oldFetch=globalThis.fetch;URL.createObjectURL=value=>{blobs.push(value as Blob);return 'blob:qa';};URL.revokeObjectURL=()=>{};globalThis.fetch=async()=>new Response(await readFile(new URL('../apps/web/src/assets/NotoSans-Regular.ttf',import.meta.url)));
  Object.assign(globalThis,{window:{...host.window,atob:globalThis.atob,btoa:globalThis.btoa},document:{body:{append(){}},createElement(tag:string){assert.equal(tag,'a');return {href:'',download:'',click(){names.push(this.download);},remove(){}};}}});slots=[];component=()=>Panel({store:f.s,businessId:'biz',demo:false,parentBusy:false,isParentBusy:()=>false,onBack(){}});
  try{
-  for(const kind of ['estimate','finance','purchase'] as const){
+  for(const kind of ['estimate','finance','purchase','recorded'] as const){
    await until(()=>visible.some(n=>n.props['aria-label']==='Открыть сохранённую версию hist-'+kind));
    const open=visible.find(n=>n.props['aria-label']==='Открыть сохранённую версию hist-'+kind)!;(open.props.onClick as ()=>void)();
    await until(()=>has('Примечание продавца: =История QA')&&!!button('Скачать PDF'));
@@ -69,15 +74,18 @@ test('central historical list opens all three planning types and exports each re
    click('Скачать XLSX');await until(()=>names.length===start+2&&has('XLSX сформирован'));assert.ok((await openDirectoryXlsx(new Uint8Array(await blobs[start+1].arrayBuffer()))).readSheet('Итоги').rows.some(r=>r[0]==='Примечание продавца'&&r[1]==='=История QA'));
    click('Скачать CSV');await until(()=>names.length===start+3&&has('CSV сформирован'));assert.match(await blobs[start+2].text(),/"'=История QA"/);
    const count=host.frames.length;click('Печать');await until(()=>host.frames.length===count+1&&has('Печать исторического документа'));assert.match(host.text(host.frames[count].target.body),/История QA/);
-   assert.equal(host.frames[count].printCalls,1);click('К списку версий');
+   assert.equal(host.frames[count].printCalls,1);
+   if(kind==='recorded'){assert.match(host.text(host.frames[count].target.body),/700,00 ₽/);assert.doesNotMatch(host.text(host.frames[count].target.body),/PRIVATE CASH/);const archived=await openDirectoryXlsx(new Uint8Array(await blobs[start+1].arrayBuffer()));assert.ok(archived.readSheet('Движения').rows.some(r=>r.includes('qa-recorded')&&r.at(-1)==='700'));assert.ok(!archived.readSheet('Движения').rows.some(r=>r.includes('qa-later')));}
+   click('К списку версий');
   }
-  assert.equal(names.length,9);assert.deepEqual(await f.s.exportBackup(4),before);
+  assert.equal(names.length,12);assert.deepEqual(await f.s.exportBackup(4),before);
  }finally{URL.createObjectURL=oldCreate;URL.revokeObjectURL=oldRevoke;globalThis.fetch=oldFetch;for(const s of slots)s.cleanup?.();Reflect.deleteProperty(globalThis,'window');Reflect.deleteProperty(globalThis,'document');f.s.close();f.peer.close();}
 });
 
 async function loadSaveControl(){const url=new URL('../apps/web/src/PlanningSaveControl.tsx',import.meta.url),{code}=await transformWithOxc(await readFile(url,'utf8'),fileURLToPath(url),{jsx:{runtime:'automatic'}});const hooks=registerHooks({resolve(specifier,ctx,next){return ctx.parentURL===url.href&&specifier==='react'?{url:import.meta.url,shortCircuit:true}:next(specifier,ctx);},load(u,ctx,next){return u===url.href?{format:'module',source:code,shortCircuit:true}:next(u,ctx);}});try{return (await import('../apps/web/src/PlanningSaveControl.tsx')).PlanningSaveControl;}finally{hooks.deregister();}}
-test('real shared planning Save control verifies committed version after lost ack, never writes when reviewing and retires stale callbacks',async()=>{
- const Control=await loadSaveControl(),f=await purchaseFixture(),document=await readFinanceDocument(f.s,'biz','QA Закупка'),input={kind:'finance' as const,document};
+test('real shared planning Save control verifies legacy and recorded versions after lost ack, never writes when reviewing and retires stale callbacks',async()=>{
+ const Control=await loadSaveControl();for(const recorded of [false,true]){
+ const f=await purchaseFixture(),document=recorded?documentFromObservation(await f.s.readLocalFinanceCashObservation({from:null,to:null})):await readFinanceDocument(f.s,'biz','QA Закупка'),input={kind:'finance' as const,document};
  let calls=0,reads=0,operation='',failRead=true,scope='biz',lease=0,selection={};
  const proxy:LocalStore={...f.s,saveLocalPlanningDocument:async(doc,note,id)=>{calls++;operation=id;await f.s.saveLocalPlanningDocument(doc,note,id);throw new Error('QA lost ack');},readLocalSavedDocument:async(id)=>{reads++;assert.equal(id,operation);if(failRead)throw Error('QA read unavailable');return f.s.readLocalSavedDocument(id);}};
  slots=[];component=()=>Control({store:proxy,selection,scope,input,disabled:false,begin(){const token=++lease;return {valid:()=>lease===token,end(){}};}});
@@ -87,4 +95,5 @@ test('real shared planning Save control verifies committed version after lost ac
   failRead=false;click('Проверить сохранение');await until(()=>has('Сохранённая версия 1 подтверждена'));assert.equal(calls,1);assert.equal(reads,2);assert.equal((await f.s.listLocalSavedDocuments()).length,1);assert.ok(button('Сохранить версию')?.props.disabled);
   scope='other';render();render();scope='biz';render();render();stale();await tick();assert.equal(calls,1);assert.equal((await f.s.listLocalSavedDocuments()).length,1);
  }finally{for(const s of slots)s.cleanup?.();f.s.close();f.peer.close();}
+ }
 });

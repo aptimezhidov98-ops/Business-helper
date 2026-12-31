@@ -1,3 +1,4 @@
+import {CASH_REPORT_SCOPE,CASH_REPORT_LIMITS,CASH_ORDERS_SCOPE,CASH_FLOW_HEADERS,cashSummaryCells,cashDetailCells,type CashTableCell} from './finance-cash.ts';
 import {historyFields,type DocumentHistory} from './document-history.ts';
 import type {DocumentTemplate} from '../../../packages/domain/src/document-template.ts';
 import {documentBranding,brandingFields,type DocumentBranding} from './document-branding.ts';
@@ -200,20 +201,23 @@ function financeMoneyCell(value:number|null):ExportCell{
  return decimalCell(raw,'0.00');
 }
 export function exportFinanceXlsx(document:FinanceDocument):Uint8Array{
- const report=document.report;
- if(report.rows.length>=XLSX_MAX_ROWS)throw tooLarge();
+ const report=document.report,cash=document.cash;
+ if(report.rows.length>=XLSX_MAX_ROWS||cash&&cash.rows.length>=XLSX_MAX_ROWS)throw tooLarge();
+ const cashCell=(value:CashTableCell):ExportCell=>typeof value==='string'?stringCell(value):'money'in value?financeMoneyCell(value.money):'count'in value?decimalCell(String(value.count),'0'):stringCell(value.literal);
  const summary:ExportCell[][]=[
-  [stringCell(document.title)],[stringCell('Бизнес'),stringCell(document.businessName)],...brandingCells(document.branding,document.history),[stringCell(FINANCE_DOCUMENT_SCOPE)],[stringCell(FINANCE_DOCUMENT_LIMITS)],
+  [stringCell(document.title)],[stringCell('Бизнес'),stringCell(document.businessName)],...brandingCells(document.branding,document.history),...(cash?[[stringCell(CASH_REPORT_SCOPE)],[stringCell(CASH_REPORT_LIMITS)],...cashSummaryCells(cash).map(row=>row.map(cashCell)),[stringCell(CASH_ORDERS_SCOPE)]]:[[stringCell(FINANCE_DOCUMENT_SCOPE)],[stringCell(FINANCE_DOCUMENT_LIMITS)]]),
   [stringCell('Подтверждённых заказов'),decimalCell(String(report.rows.length),'0')],[stringCell('Черновиков исключено'),decimalCell(String(report.draftCount),'0')],[],
   ['Показатель','Сумма, ₽','Известный итог, ₽','Неизвестных заказов'].map(stringCell),
  ];
  for(const {label,amount} of financeDocumentMetrics(report))summary.push([stringCell(label),financeMoneyCell(amount.value),amount.unknownOrders>0&&amount.unknownOrders===report.rows.length?stringCell('Нет известных значений'):financeMoneyCell(amount.known),decimalCell(String(amount.unknownOrders),'0')]);
  summary.push([stringCell('Маржа рассчитана только по заказам, в которых известны и стоимость выполненного, и расчётная себестоимость.')]);
+ if(summary.length>XLSX_MAX_ROWS)throw tooLarge();
  const rows:ExportCell[][]=[FINANCE_ROW_HEADERS.map(stringCell)];
  for(const row of report.rows)rows.push([stringCell(row.id),stringCell(row.title),stringCell(STATUS_LABEL[row.status]),...financeRowAmounts(row.summary).map(financeMoneyCell)]);
  const book=XLSX.utils.book_new(),totals=XLSX.utils.aoa_to_sheet(summary),orders=XLSX.utils.aoa_to_sheet(rows);
  totals['!cols']=[44,36,26,22].map(wch=>({wch}));orders['!cols']=[20,36,22,...Array(9).fill(22)].map(wch=>({wch}));
  XLSX.utils.book_append_sheet(book,totals,'Итоги');XLSX.utils.book_append_sheet(book,orders,'Заказы');
+ if(cash){const movements=XLSX.utils.aoa_to_sheet([CASH_FLOW_HEADERS.map(stringCell),...cash.rows.map(row=>cashDetailCells(row).map(cashCell))]);movements['!cols']=[18,34,24,20,24,24,24,24,18,22,22].map(wch=>({wch}));XLSX.utils.book_append_sheet(book,movements,'Движения');}
  const bytes=new Uint8Array(XLSX.write(book,{type:'array',bookType:'xlsx',compression:true,bookSST:false}));checkGeneratedXlsxZip(bytes);return bytes;
 }
 

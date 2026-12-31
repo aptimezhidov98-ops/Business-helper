@@ -123,7 +123,7 @@ test('DB14 upgrades add only an empty cash store and retire old writers; stockle
  const f=new IDBFactory(),raw=await oldV14(f,'v14-upgrade',archive!),names=Array.from(raw.objectStoreNames),rows=await rawRows(raw,names);
  await assert.rejects(openLocalStore(f,'v14-upgrade'),/заблокировано/i);raw.close();await new Promise(ok=>setTimeout(ok,0));
  const s=await openLocalStore(f,'v14-upgrade');try{
-  const upgraded=await new Promise<IDBDatabase>((ok,no)=>{const r=f.open('v14-upgrade');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});try{assert.equal(upgraded.version,16);assert.deepEqual(Array.from(upgraded.objectStoreNames).filter(n=>n!=='cash_movements'),names);assert.deepEqual(await rawRows(upgraded,names),rows);assert.deepEqual(await rawRows(upgraded,['cash_movements']),[[]]);}finally{upgraded.close();}
+  const upgraded=await new Promise<IDBDatabase>((ok,no)=>{const r=f.open('v14-upgrade');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});try{assert.equal(upgraded.version,17);assert.deepEqual(Array.from(upgraded.objectStoreNames).filter(n=>n!=='cash_movements'),names);assert.deepEqual(await rawRows(upgraded,names),rows);assert.deepEqual(await rawRows(upgraded,['cash_movements']),[[]]);}finally{upgraded.close();}
   await assert.rejects(new Promise<IDBDatabase>((ok,no)=>{const r=f.open('v14-upgrade',14);r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);}),/version/i);assert.deepEqual(await s.exportBackup(3),archive);
  }finally{s.close();}
  const stockless=await openLocalStore(new IDBFactory(),'v2-cash');try{

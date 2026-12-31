@@ -120,3 +120,29 @@ test('actual FinancePanel branded preview, report CSV and decoded print use one 
   click('Скачать CSV');await until(()=>f.downloads()===2&&has('CSV сформирован'));const raw=await f.blob()!.text();assert.doesNotMatch(raw,/Версия оформления|ИНН новый/);assert.match(raw,/;-80,00/);assert.deepEqual(await f.real.exportBackup(3),changed);
  }finally{host.releaseLogo();f.close();}
 });
+
+test('FinancePanel explicit monetary report uses applied period, retires old preview, preserves old flat CSV and checks peer movement before export',async()=>{
+ const f=await fixture();const preview=()=>visible.find(n=>n.type==='pre'&&n.props['aria-label']==='Текст финансового отчёта');
+ const setDate=(label:string,value:string)=>{const node=visible.find(n=>n.type==='input'&&n.props['aria-label']===label);assert.ok(node);assert.notEqual(node.props.disabled,true);(node.props.onChange as (e:unknown)=>void)({target:{value}});render();};
+ const add=async(opId:string,action:import('../packages/domain/src/cash.ts').CashAction)=>{const j=await f.peer.readLocalCashJournal();return f.peer.applyLocalCashMovement({businessId:'biz',opId,expectedRevision:j.revision,generation:j.generation,action});};
+ const manual=(kind:'income'|'expense',date:string,amount:number)=>({kind,date,amount,account:'Касса',method:'cash' as const,category:'QA',source:'PRIVATE SOURCE',note:'PRIVATE CASH'});
+ try{
+  await f.apply({type:'fulfill_line',lineId:'one',quantityMilli:4000});await f.apply({type:'cancel_all'});await f.apply({type:'refund',amount:10000,payment:{date:'2027-01-03',account:'Банк'}});
+  await add('income',manual('income','2027-01-01',100000));await add('expense',manual('expense','2027-01-02',30000));await add('reverse',{kind:'reverse',date:'2027-01-03',targetId:'expense',note:'PRIVATE CORRECTION'});
+  await until(()=>button('Денежный отчёт')?.props.disabled===false&&metric('Получено')==='500,00 ₽');click('Денежный отчёт');await until(()=>has('Без даты — отдельно, вне периода')&&button('Предпросмотр отчёта')?.props.disabled===false);
+  setDate('Начало периода','2027-01-03');setDate('Конец периода','2027-01-03');assert.equal(button('Предпросмотр отчёта')?.props.disabled,true);click('Применить период');
+  await until(()=>has('2027-01-03 — 2027-01-03')&&has('Итог изменения денежных средств · 200,00 ₽')&&button('Предпросмотр отчёта')?.props.disabled===false);
+  click('Предпросмотр отчёта');render();assert.match(text(preview()!.props.children),/Сторнирование расхода/);
+  const oldPdf=button('Скачать PDF')!.props.onClick as ()=>void;setDate('Конец периода','2027-01-02');assert.equal(preview(),undefined);click('Применить период');render();assert.ok(has('Начало периода не может быть позже конца'));oldPdf();await tick();assert.equal(f.downloads(),0);
+  setDate('Конец периода','2027-01-03');click('Применить период');await until(()=>button('Предпросмотр отчёта')?.props.disabled===false);click('Предпросмотр отчёта');render();const saved=await f.real.exportBackup(3);
+  await add('peer-income',manual('income','2027-01-03',10000));click('Скачать PDF');await until(()=>has('Откройте актуальный предпросмотр')&&!preview());assert.equal(f.downloads(),0);
+  click('Предпросмотр отчёта');render();assert.match(text(preview()!.props.children),/Итог изменения денежных средств · 300,00 ₽/);assert.doesNotMatch(text(preview()!.props.children),/PRIVATE /);
+  click('Печать');await until(()=>f.printedCount()===1&&has('Печать запрошена'));assert.equal(f.printed(),text(preview()!.props.children));
+  click('CSV отчёта');await until(()=>f.downloads()===1&&has('CSV сформирован'));assert.match(await f.blob()!.text(),/2027-01-03/);
+  click('CSV заказов (всё время)');await until(()=>f.downloads()===2&&has('CSV сформирован'));const oldCsv=await f.blob()!.text();assert.doesNotMatch(oldCsv,/2027-01-03|Денежные движения/);assert.match(oldCsv,/;500,00;100,00;400,00;/);
+  const now=await f.real.exportBackup(3);assert.deepEqual(now.orders,saved.orders);assert.deepEqual(now.stockLedgers,saved.stockLedgers);assert.equal(now.cashMovements?.length,(saved.cashMovements?.length??0)+1);
+  click('Отчёт по заказам');await until(()=>button('Денежный отчёт')?.props.disabled===false&&metric('Получено')==='500,00 ₽');click('Предпросмотр отчёта');render();assert.match(text(preview()!.props.children),/Финансовый отчёт по заказам/);assert.doesNotMatch(text(preview()!.props.children),/Сторнирование расхода/);
+  oldPdf();await tick();assert.equal(f.downloads(),2);
+  click('Денежный отчёт');await until(()=>button('Предпросмотр отчёта')?.props.disabled===false);click('Предпросмотр отчёта');render();f.holdFont();const fontReads=f.fontReads();click('Скачать PDF');await until(()=>f.fontReads()>fontReads);f.context('other');render();f.context('biz');render();f.releaseFont();await until(()=>button('Денежный отчёт')?.props.disabled===false&&metric('Получено')==='500,00 ₽');assert.equal(f.downloads(),2);assert.deepEqual(await f.real.exportBackup(3),now);
+ }finally{f.releaseFont();f.close();}
+});

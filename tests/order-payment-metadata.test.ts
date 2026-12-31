@@ -77,25 +77,27 @@ import {createCostingStore} from '../apps/web/src/costing-store.ts';
 import {createSavedDocumentStore} from '../apps/web/src/saved-document.ts';
 import {createCashStore} from '../apps/web/src/cash-store.ts';
 
-test('version 15 upgrade retires incompatible old writers without rewriting legacy order receipts, manual cash or saved finance',async()=>{
- const {s,peer}=await fixture('old-payment-data');let archive:FullBackupV3;
+test('versions 15 and 16 upgrade retires incompatible old writers without rewriting legacy and dated receipts, cash or saved finance',async()=>{
+ for(const version of [15,16]){
+ const {s,peer}=await fixture('old-payment-data-'+version);let archive:FullBackupV3;
  try{
-  const o=await ordinary(s);await s.applyLocalOrder(command(o,'legacy',{type:'receive',amount:50000}));
+  const o=await ordinary(s);await s.applyLocalOrder(command(o,'legacy',{type:'receive',amount:50000,...(version===16?{payment:paid}:{})}));
   await s.applyLocalCashMovement({businessId,opId:'manual',expectedRevision:0,generation:0,action:{kind:'expense',date:'2027-01-02',note:'',amount:1000,account:'Банк',method:'card',category:'Материалы',source:''}});
   await s.saveLocalPlanningDocument({kind:'finance',document:await readFinanceDocument(s,businessId,'QA')},'QA frozen','old-report');
   archive=await s.exportBackup(3);
  }finally{s.close();peer.close();}
- const f=new IDBFactory(),raw=await new Promise<IDBDatabase>((ok,no)=>{const r=f.open('v15-payment',15);r.onupgradeneeded=()=>{
+ const f=new IDBFactory(),raw=await new Promise<IDBDatabase>((ok,no)=>{const r=f.open('old-payment',version);r.onupgradeneeded=()=>{
   const db=r.result,tx=r.transaction!,state=db.createObjectStore('workspace_state');state.put({revision:archive.revision,state:archive.state},'current');for(const j of archive.journal)state.put(j,'journal:'+String(j.revision).padStart(16,'0'));
   createOrderStores(db);createDirectoryStores(db);createStockStore(db);createCostingStore(db);createSavedDocumentStore(db);createCashStore(db);
   for(const [name,rows] of [['orders',archive.orders],['order_operations',archive.orderOperations],['directory_records',archive.directoryRecords],['directory_operations',archive.directoryOperations],['stock_ledgers',archive.stockLedgers],['saved_documents',archive.savedDocuments??[]],['cash_movements',archive.cashMovements??[]]] as const)for(const row of rows)tx.objectStore(name).put(row);
  };r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});
  const names=Array.from(raw.objectStoreNames),dump=(db:IDBDatabase)=>new Promise<unknown[]>((ok,no)=>{const tx=db.transaction(names),requests=names.map(n=>tx.objectStore(n).getAll());tx.oncomplete=()=>ok(requests.map(r=>r.result));tx.onabort=()=>no(tx.error);}),before=await dump(raw);
- await assert.rejects(openLocalStore(f,'v15-payment'),/заблокировано/i);raw.close();await new Promise(ok=>setTimeout(ok,0));
- const upgraded=await openLocalStore(f,'v15-payment');try{
-  const db=await new Promise<IDBDatabase>((ok,no)=>{const r=f.open('v15-payment');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});try{assert.equal(db.version,16);assert.deepEqual(Array.from(db.objectStoreNames),names);assert.deepEqual(await dump(db),before);}finally{db.close();}
-  await assert.rejects(new Promise<IDBDatabase>((ok,no)=>{const r=f.open('v15-payment',15);r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);}),/version/i);assert.deepEqual(await upgraded.exportBackup(3),archive);
+ await assert.rejects(openLocalStore(f,'old-payment'),/заблокировано/i);raw.close();await new Promise(ok=>setTimeout(ok,0));
+ const upgraded=await openLocalStore(f,'old-payment');try{
+  const db=await new Promise<IDBDatabase>((ok,no)=>{const r=f.open('old-payment');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});try{assert.equal(db.version,17);assert.deepEqual(Array.from(db.objectStoreNames),names);assert.deepEqual(await dump(db),before);}finally{db.close();}
+  await assert.rejects(new Promise<IDBDatabase>((ok,no)=>{const r=f.open('old-payment',version);r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);}),/version/i);assert.deepEqual(await upgraded.exportBackup(3),archive);
  }finally{upgraded.close();}
+ }
 });
 
 

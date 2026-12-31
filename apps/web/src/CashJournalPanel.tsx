@@ -3,7 +3,7 @@ import {CASH_METHODS,CashConflictError,planCashMovement,cashMovementReceipt,type
 import {formatMoney,parseMoney} from '../../../packages/domain/src/money.ts';
 import {localOrderDate} from './order-view.ts';
 import type {LocalStore} from './local-store.ts';
-type Props={store:LocalStore|null;businessId:string;parentBusy:boolean;isParentBusy:()=>boolean;onInteractionState?:(dirty:boolean,busy:boolean)=>void;onBack:()=>void};
+type Props={store:LocalStore|null;businessId:string;parentBusy:boolean;isParentBusy:()=>boolean;onInteractionState?:(dirty:boolean,busy:boolean)=>void;onBack:()=>void;backLabel?:string};
 type Form={basis:CashJournal;opId:string;kind:CashAction['kind'];date:string;amount:string;account:string;toAccount:string;method:CashMethod;category:string;source:string;note:string;targetId:string};
 const labels={income:'Доход',expense:'Расход',transfer:'Перевод между счетами',reverse:'Сторнирование'} as const;
 const message=(e:unknown)=>e instanceof Error?e.message:'Движение не подтверждено.';
@@ -75,7 +75,7 @@ export function CashJournalPanel(props:Props){
   accept(null);await load(valid);
  });}
  const locked=parentBusy||busy||!!pending,known=snapshot?.totals,byId=new Map(snapshot?.rows.map(r=>[r.id,r])??[]),reversed=new Set(known?.reversedIds??[]);
- return <><div className="heading"><div><h1>Движения вне заказов</h1><p className="muted">Только записанные здесь доходы, расходы и переводы. Не остаток банковского счёта, не прибыль и не налоговый учёт. Оплаты и возвраты по заказам относятся к отдельному отчёту.</p></div><button className="btn secondary" disabled={locked||!!form} onClick={()=>{if(available()&&!formRef.current&&!pendingRef.current)onBack();}}>К финансам по заказам</button></div>
+ return <><div className="heading"><div><h1>Движения вне заказов</h1><p className="muted">Только записанные здесь доходы, расходы и переводы. Не остаток банковского счёта, не прибыль и не налоговый учёт. Оплаты и возвраты по заказам относятся к отдельному отчёту.</p></div><button className="btn secondary" disabled={locked||!!form} onClick={()=>{if(available()&&!formRef.current&&!pendingRef.current)onBack();}}>{props.backLabel??'К финансам по заказам'}</button></div>
  {error&&<div className="notice error" role="alert">{error}</div>}{notice&&<p role="status">{notice}</p>}{busy&&<p role="status">Проверяем или сохраняем движения…</p>}
  {pending&&!busy&&<section className="card"><h2>Проверьте сохранение</h2><p>Результат не подтверждён. Повтор той же операции не создаёт дубликат.</p><div className="actions"><button className="btn secondary" disabled={parentBusy} onClick={()=>void execute(pending)}>Повторить ту же операцию</button><button className="btn secondary" disabled={parentBusy} onClick={()=>void review(pending)}>Сверить с журналом</button></div></section>}
  <div className="actions"><button className="btn secondary" disabled={locked||!!form} onClick={()=>void refresh()}>Обновить</button>{(['income','expense','transfer'] as const).map(kind=><button key={kind} className="btn" disabled={locked||!!form||!snapshot} onClick={()=>open(kind)}>{kind==='transfer'?'Перевод':'Добавить '+(kind==='income'?'доход':'расход')}</button>)}</div>

@@ -1,3 +1,5 @@
+import type {FinanceCashObservation} from './finance-document.ts';
+import type {CashPeriod} from './finance-cash.ts';
 import type {PaymentMetadata} from '../../../packages/domain/src/payment-reference.ts';
 import {createCashStore} from './cash-store.ts';
 import type {CashCommand,CashJournal,CashMovement} from '../../../packages/domain/src/cash.ts';
@@ -41,7 +43,7 @@ const KEY = 'current';
 const DRAFT_KEY = 'setup_draft';
 const journalKey = (revision: number) => 'journal:' + String(revision).padStart(16,'0');
 // Material confirmations retire v7 writers. No rows or stores are rewritten.
-const DB_VERSION = 16; // Payment references retire v15 writers; existing rows are not rewritten.
+const DB_VERSION = 17; // Recorded cash report history retires v16 writers; no rows are rewritten.
 const initialRecord = (): StateRecord => ({ revision: 0, state: initialState() });
 function validateRecord(value: unknown): StateRecord {
   if (typeof value !== 'object' || value === null || !('revision' in value) || !('state' in value) ||
@@ -80,6 +82,7 @@ export interface LocalStore extends LocalOrderStore,LocalDirectoryStore,LocalSto
   saveLocalPlanningDocument(document:PlanningDocument,note:string,operationId:string):Promise<SavedPlanningRecord>;
   applyLocalStockOpeningImport(plan:StockOpeningPlan):Promise<StockOpeningResult>;
   readLocalCashJournal():Promise<CashJournal>;
+  readLocalFinanceCashObservation(period:CashPeriod):Promise<FinanceCashObservation>;
   applyLocalCashMovement(command:CashCommand):Promise<CashMovement>;
   reviewLocalCashMovement(command:CashCommand):Promise<'committed'|'absent'|'conflict'>;
   reviewLocalStockOpeningImport(plan:StockOpeningPlan):Promise<'committed'|'absent'|'conflict'>;
@@ -295,7 +298,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
     ...orderStore,...directoryStore,completeLocalQuickSale:fullBackup.completeLocalQuickSale,
     previewLocalCostingApplication:fullBackup.previewLocalCostingApplication,applyLocalCostingToCatalog:fullBackup.applyLocalCostingToCatalog,readLocalCatalogCosting:fullBackup.readLocalCatalogCosting,
     saveLocalCosting:fullBackup.saveLocalCosting,readLocalCosting:fullBackup.readLocalCosting,readLocalCostingVersions:fullBackup.readLocalCostingVersions,listLocalCostings:fullBackup.listLocalCostings,saveLocalEstimate:fullBackup.saveLocalEstimate,readLocalEstimateVersions:fullBackup.readLocalEstimateVersions,listLocalEstimates:fullBackup.listLocalEstimates,readLocalEstimateDocumentSnapshot:fullBackup.readLocalEstimateDocumentSnapshot,
-    readLocalStock:fullBackup.readLocalStock,readLocalStockDirectory:fullBackup.readLocalStockDirectory,readLocalOrderStock:fullBackup.readLocalOrderStock,readLocalOrderStockSnapshot:fullBackup.readLocalOrderStockSnapshot,applyLocalStock:fullBackup.applyLocalStock,applyLocalStockOpeningImport:fullBackup.applyLocalStockOpeningImport,readLocalCashJournal:fullBackup.readLocalCashJournal,applyLocalCashMovement:fullBackup.applyLocalCashMovement,reviewLocalCashMovement:fullBackup.reviewLocalCashMovement,reviewLocalStockOpeningImport:fullBackup.reviewLocalStockOpeningImport,applyLocalStockReturn:fullBackup.applyLocalStockReturn,
+    readLocalStock:fullBackup.readLocalStock,readLocalStockDirectory:fullBackup.readLocalStockDirectory,readLocalOrderStock:fullBackup.readLocalOrderStock,readLocalOrderStockSnapshot:fullBackup.readLocalOrderStockSnapshot,applyLocalStock:fullBackup.applyLocalStock,applyLocalStockOpeningImport:fullBackup.applyLocalStockOpeningImport,readLocalCashJournal:fullBackup.readLocalCashJournal,readLocalFinanceCashObservation:fullBackup.readLocalFinanceCashObservation,applyLocalCashMovement:fullBackup.applyLocalCashMovement,reviewLocalCashMovement:fullBackup.reviewLocalCashMovement,reviewLocalStockOpeningImport:fullBackup.reviewLocalStockOpeningImport,applyLocalStockReturn:fullBackup.applyLocalStockReturn,
     saveSetupDraft:saveDraft, readSetupDraft:readDraft, readJournal,
     createFromDraft:(id,expected)=>run(true,current=>createWorkspace(current.state,id,expected.name,expected.profile),validateDraft(expected)),
     readState: () => run(false),
