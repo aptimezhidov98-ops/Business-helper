@@ -62,7 +62,7 @@ test('FinancePanel loses old export authority on refresh/context/restore, never 
  const f=await fixture();try{
   await until(()=>button('Скачать CSV')?.props.disabled===false);const stale=button('Скачать CSV')!;f.busy(true);(stale.props.onClick as ()=>void)();f.busy(false);assert.equal(f.downloads(),0);
   let release:()=>void=()=>{};const gate=new Promise<void>(ok=>{release=ok;});let reads=0;
-  let hold=false;f.setStore({...f.real,listLocalOrders:async()=>{reads++;if(hold)await gate;return f.real.listLocalOrders();}});render();(stale.props.onClick as ()=>void)();assert.equal(f.downloads(),0);await until(()=>button('Скачать CSV')?.props.disabled===false);hold=true;const oldReads=reads;click('Скачать CSV');await until(()=>reads>oldReads);
+  let hold=false;f.setStore({...f.real,readLocalOrderListSnapshot:async()=>{reads++;if(hold)await gate;return f.real.readLocalOrderListSnapshot();}});render();(stale.props.onClick as ()=>void)();assert.equal(f.downloads(),0);await until(()=>button('Скачать CSV')?.props.disabled===false);hold=true;const oldReads=reads;click('Скачать CSV');await until(()=>reads>oldReads);
   f.context('other');render();release();await until(()=>has('Данные отчёта не подтверждены'));assert.equal(button('Скачать CSV')?.props.disabled,true);assert.equal(has('500,00 ₽'),false);assert.equal(f.downloads(),0);
   f.context('other',true);render();const savedReads=reads;await tick();render();assert.equal(reads,savedReads);assert.ok(has('Демонстрационный режим'));assert.equal(f.downloads(),0);
   f.setStore(f.real);f.context('biz');await until(()=>has('500,00 ₽')&&button('Скачать CSV')?.props.disabled===false);
@@ -104,4 +104,18 @@ test('actual FinancePanel preview/PDF/print/XLSX attest same fresh all-time repo
   const backup=await f.peer.exportBackup(3);await f.peer.restoreBackup(backup,await f.peer.previewBackup(backup));
   click('Скачать PDF');await until(()=>has('Данные отчёта не подтверждены')&&!preview());assert.equal(f.downloads(),2);
  }finally{f.close();}
+});
+
+test('actual FinancePanel branded preview, report CSV and decoded print use one current template, retain flat CSV',async()=>{
+ const f=await fixture(),{fakePrintWindow}=await import('./print-window.ts'),{documentLogo,defaultDocumentTemplate,documentTemplateDraft,documentTemplate}=await import('../packages/domain/src/document-template.ts'),host=fakePrintWindow();
+ const base=defaultDocumentTemplate('biz'),empty=documentTemplateDraft(base),draft={...empty,logo:documentLogo('image/png','iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGOQs4n6/5+BAYxAxH8APuIHruq2P/cAAAAASUVORK5CYII='),accent:'#226644',requisites:'ИНН QA',documents:{...empty.documents,finance:{subtitle:'=QA Финансы',extra:'Условия отчёта'}}};
+ Object.assign(globalThis.window,{Image:host.window.Image,document:host.window.document,setTimeout:host.window.setTimeout});const preview=()=>visible.find(n=>n.type==='pre'&&n.props['aria-label']==='Текст финансового отчёта');
+ try{
+  await f.apply({type:'fulfill_line',lineId:'one',quantityMilli:4000});await f.apply({type:'cancel_all'});const v1=documentTemplate((await f.real.saveLocalDocumentTemplate(base,draft)).state.workspace!);f.notify('business-helper-local',{revision:2});await until(()=>metric('Нужно вернуть')==='100,00 ₽'&&button('Предпросмотр отчёта')?.props.disabled===false);
+  click('Предпросмотр отчёта');render();assert.match(text(preview()!.props.children),/Версия оформления: 1/);assert.ok(visible.some(n=>n.type==='img'&&(n.props.src as string).startsWith('data:image/png')));
+  host.holdLogo();click('Печать');await until(()=>host.logoDecodes()===1);await f.peer.saveLocalDocumentTemplate(v1,{...draft,requisites:'ИНН новый'});const changed=await f.real.exportBackup(3);host.releaseLogo();await until(()=>!preview()&&has('Данные изменились'));assert.equal(host.frames.length,0);
+  click('Предпросмотр отчёта');render();assert.match(text(preview()!.props.children),/Версия оформления: 2/);click('Печать');await until(()=>host.frames[0]?.printCalls===1&&has('Печать запрошена'));assert.ok(host.frames[0].target.body.children.some(e=>e.tag==='img'&&e.complete));assert.match(host.text(host.frames[0].target.body),/Расчётная маржа: -80,00 ₽/);
+  click('CSV отчёта');await until(()=>f.downloads()===1&&has('CSV сформирован'));const report=await f.blob()!.text();assert.match(report,/"Версия оформления";2/);assert.match(report,/"'=QA Финансы"/);assert.match(report,/"Расчётная маржа";-80,00;-80,00;0/);
+  click('Скачать CSV');await until(()=>f.downloads()===2&&has('CSV сформирован'));const raw=await f.blob()!.text();assert.doesNotMatch(raw,/Версия оформления|ИНН новый/);assert.match(raw,/;-80,00/);assert.deepEqual(await f.real.exportBackup(3),changed);
+ }finally{host.releaseLogo();f.close();}
 });

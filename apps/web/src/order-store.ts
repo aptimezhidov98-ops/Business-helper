@@ -1,3 +1,4 @@
+import type {DocumentTemplate} from '../../../packages/domain/src/document-template.ts';
 import {initialOrderStage,sameOrderStage,type OrderWorkflow,type OrderStage} from '../../../packages/domain/src/workspace.ts';
 import type {TransactionGuard} from './local-backup.ts';
 import { applyOrderCommand,createOrder,normalizeOrderAction,orderActionFingerprint,normalizedLineInput,type Order,type OrderAction,type OrderCommand,type OrderInput } from '../../../packages/domain/src/orders.ts';
@@ -142,6 +143,8 @@ export function appendOrderEvent(record:RecordEnvelope,event:StoredOrderEvent,re
 type TxContext={
  businessId:string;
  businessName?:string;
+ workspaceRevision?:number;
+ documentTemplate?:DocumentTemplate;
  workflow?:OrderWorkflow;
  transaction:IDBTransaction;
  orders:IDBObjectStore;
@@ -208,13 +211,15 @@ function attestNewSources(ctx:TxContext,previous:Order|null,next:Order,done:()=>
   },()=>{throw new OrderSourceConflictError('client',client.clientId,'unavailable');});
  }else checkCatalog(0);
 }
-export type OrderDocumentSnapshot={readonly businessId:string;readonly businessName:string;readonly order:Order|null};
+export type OrderDocumentSnapshot={readonly businessId:string;readonly businessName:string;readonly documentTemplate?:DocumentTemplate;readonly order:Order|null};
+export type OrderListSnapshot={readonly businessId:string;readonly businessName:string;readonly workspaceRevision:number;readonly documentTemplate?:DocumentTemplate;readonly rows:readonly Order[]};
 export interface LocalOrderStore{
  createLocalOrder(input:OrderInput,opId:string,expectedAutomaticStage?:OrderStage|null):Promise<Order>;
  applyLocalOrder(command:OrderCommand):Promise<Order>;
  readLocalOrder(orderId:string):Promise<Order|null>;
  readLocalOrderDocumentSnapshot(orderId:string):Promise<OrderDocumentSnapshot>;
  listLocalOrders():Promise<Order[]>;
+ readLocalOrderListSnapshot():Promise<OrderListSnapshot>;
 }
 export function createOrderStores(db:IDBDatabase){
  if(!db.objectStoreNames.contains(ORDER_STORE)){
@@ -224,7 +229,7 @@ export function createOrderStores(db:IDBDatabase){
   const s=db.createObjectStore(OPERATION_STORE,{keyPath:['businessId','opId']});s.createIndex(ORDER_INDEX,['businessId','orderId']);s.createIndex(BUSINESS_INDEX,'businessId');
  }
 }
-export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown)=>string|{businessId:string;businessName:string;workflow?:OrderWorkflow},isClosed:()=>boolean,guard?:TransactionGuard,stockAccess?:OrderStockAccess):LocalOrderStore{
+export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown)=>string|{businessId:string;businessName:string;workspaceRevision?:number;workflow?:OrderWorkflow;documentTemplate?:DocumentTemplate},isClosed:()=>boolean,guard?:TransactionGuard,stockAccess?:OrderStockAccess):LocalOrderStore{
  function run<T>(write:boolean,work:(ctx:TxContext,finish:(value:T)=>void)=>void,withStock=false):Promise<T>{
   return new Promise((resolve,reject)=>{
    if(isClosed()){reject(new Error('Локальная база закрыта или обновлена.'));return;}
@@ -245,7 +250,7 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
    const start=()=>read(tx.objectStore(WORKSPACE_STORE).get('current'),raw=>{
     const identity=readWorkspaceIdentity(raw),businessId=typeof identity==='string'?identity:identity.businessId;
     const businessName=typeof identity==='string'?undefined:identity.businessName;
-    work({businessId,businessName,workflow:typeof identity==='string'?undefined:identity.workflow,transaction:tx,orders,operations,read},value=>{result=value;completed=true;});
+    work({businessId,businessName,workspaceRevision:typeof identity==='string'?undefined:identity.workspaceRevision,documentTemplate:typeof identity==='string'?undefined:identity.documentTemplate,workflow:typeof identity==='string'?undefined:identity.workflow,transaction:tx,orders,operations,read},value=>{result=value;completed=true;});
    });
    if(guard)guard(tx,read,start);else start();
   });
@@ -265,6 +270,24 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
     then(envelope(raw,ctx.businessId,orderId,receipts));
    });
   });
+ }
+ function readList(ctx:TxContext,finish:(rows:Order[])=>void){
+   ctx.read(ctx.orders.index(BUSINESS_INDEX).getAll(ctx.businessId),raw=>{
+    ctx.read(ctx.operations.index(BUSINESS_INDEX).getAll(ctx.businessId),receipts=>{
+     const grouped=new Map<string,Receipt[]>();
+     for(const receipt of receipts as Receipt[]){
+      const group=grouped.get(receipt.orderId)??[];
+      group.push(receipt);grouped.set(receipt.orderId,group);
+     }
+     const orders=raw.map(record=>{
+      const orderId=id(record?.orderId),own=grouped.get(orderId)??[];
+      grouped.delete(orderId);
+      return envelope(record,ctx.businessId,orderId,own).order;
+     });
+     if(grouped.size)throw integrityError();
+     finish(orders);
+    });
+   });
  }
  return {
   createLocalOrder:(input,opId,expectedAutomaticStage)=>run<Order>(true,(ctx,finish)=>{
@@ -336,25 +359,13 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
   readLocalOrderDocumentSnapshot:orderId=>run<OrderDocumentSnapshot>(false,(ctx,finish)=>{
    const businessName=ctx.businessName;
    if(typeof businessName!=='string'||!businessName.trim())throw new Error('Название текущего бизнеса не подтверждено.');
-   readEnvelope(ctx,id(orderId),value=>finish({businessId:ctx.businessId,businessName,order:value?.order??null}));
+   readEnvelope(ctx,id(orderId),value=>finish({businessId:ctx.businessId,businessName,...(ctx.documentTemplate?{documentTemplate:ctx.documentTemplate}:{}),order:value?.order??null}));
   }),
-  listLocalOrders:()=>run<Order[]>(false,(ctx,finish)=>{
-   ctx.read(ctx.orders.index(BUSINESS_INDEX).getAll(ctx.businessId),raw=>{
-    ctx.read(ctx.operations.index(BUSINESS_INDEX).getAll(ctx.businessId),receipts=>{
-     const grouped=new Map<string,Receipt[]>();
-     for(const receipt of receipts as Receipt[]){
-      const group=grouped.get(receipt.orderId)??[];
-      group.push(receipt);grouped.set(receipt.orderId,group);
-     }
-     const orders=raw.map(record=>{
-      const orderId=id(record?.orderId),own=grouped.get(orderId)??[];
-      grouped.delete(orderId);
-      return envelope(record,ctx.businessId,orderId,own).order;
-     });
-     if(grouped.size)throw integrityError();
-     finish(orders);
-    });
-   });
+  listLocalOrders:()=>run<Order[]>(false,readList),
+  readLocalOrderListSnapshot:()=>run<OrderListSnapshot>(false,(ctx,finish)=>{
+   const {businessId,businessName,workspaceRevision,documentTemplate}=ctx;
+   if(!businessName||workspaceRevision===undefined||!Number.isSafeInteger(workspaceRevision)||workspaceRevision<0)throw new Error('Рабочее пространство отчёта не подтверждено.');
+   readList(ctx,rows=>finish({businessId,businessName,workspaceRevision,...(documentTemplate?{documentTemplate}:{}),rows}));
   }),
  };
 }

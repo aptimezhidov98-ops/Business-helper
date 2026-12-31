@@ -10,5 +10,5 @@ export function exportOrderDocumentPdf(document:OrderDocument,fontBytes:Uint8Arr
  if(heading!==document.title)throw new Error('Предпросмотр документа не подтверждён.');
  const groups:PdfGroup[]=[{kind:'block',parts:[{text:heading,size:19,accent:true}],gap:3}];
  for(const line of lines)groups.push({kind:'block',parts:[{text:line}],gap:0});
- return renderDocumentPdf(groups,document.title+' — версия '+document.revision,fontBytes,'Скопируйте текст или исправьте символ.');
+ return renderDocumentPdf(groups,document.title+' — версия '+document.revision,fontBytes,'Скопируйте текст или исправьте символ.',document.branding);
 }

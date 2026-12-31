@@ -21,7 +21,7 @@ async function loadApp(){
  if(App)return;
  const modules=registerHooks({
  resolve(specifier,context,next){
-  if(context.parentURL===appURL.href&&['react','./local-store.ts','./OrdersPanel.tsx','./DirectoryPanel.tsx','./StockPanel.tsx','./FinancePanel.tsx','./CalendarPanel.tsx','./CalculatorPanel.tsx','./EstimatePanel.tsx'].includes(specifier))return {url:import.meta.url,shortCircuit:true};
+  if(context.parentURL===appURL.href&&['react','./local-store.ts','./OrdersPanel.tsx','./DirectoryPanel.tsx','./StockPanel.tsx','./FinancePanel.tsx','./CalendarPanel.tsx','./CalculatorPanel.tsx','./EstimatePanel.tsx','./DocumentTemplateSettings.tsx'].includes(specifier))return {url:import.meta.url,shortCircuit:true};
   return next(specifier,context);
  },
  load(url,context,next){return url===appURL.href?{format:'module',source:code,shortCircuit:true}:next(url,context);},
@@ -30,7 +30,7 @@ try{({App}=await import('../apps/web/src/App.tsx'));}finally{modules.deregister(
 }
 export {DraftConflictError};
 export const ORDER_CHANNEL='qa-orders';
-export const OrdersPanel=()=>null,DirectoryPanel=()=>null,StockPanel=()=>null,FinancePanel=()=>null,CalendarPanel=()=>null,CalculatorPanel=()=>null,EstimatePanel=()=>null; // Welcome screen never mounts these.
+export const OrdersPanel=()=>null,DirectoryPanel=()=>null,StockPanel=()=>null,FinancePanel=()=>null,CalendarPanel=()=>null,CalculatorPanel=()=>null,EstimatePanel=()=>null,DocumentTemplateSettings=()=>null; // Welcome screen never mounts these.
 let store:LocalStore;
 export const openLocalStore=async()=>store;
 type Slot={value?:unknown;deps?:readonly unknown[];cleanup?:()=>void};
@@ -151,5 +151,16 @@ test('App repair Documents route uses actual local estimate props and shares syn
   interaction(true,true);click(orders);await tick();render();assert.equal(writes,0);assert.equal(confirmations,0);assert.ok(has('Сначала завершите или проверьте сохранение сметы.'));
   interaction(true,false);click(orders);await tick();render();assert.equal(writes,0);assert.equal(confirmations,1);
   allow=true;click(orders);await until(()=>visible.some(node=>node.type===OrdersPanel));assert.equal(writes,1);assert.equal((await real.readState()).state.workspace?.page,'orders');assert.equal((await real.exportBackup(3)).orders.length,0);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');Reflect.deleteProperty(globalThis,'document');real.close();}
+});
+
+test('actual App settings route delegates explicit template save to the exact local store and updates active workspace',async()=>{
+ await loadApp();const {defaultDocumentTemplate,documentTemplateDraft,documentTemplate}=await import('../packages/domain/src/document-template.ts');const real=await openStore(new IDBFactory(),'app-template');await real.updateState(s=>selectPage(createWorkspace(s,'biz','QA','retail'),'settings'));store=real;
+ slots=[];Object.assign(globalThis,{window:{addEventListener(){},removeEventListener(){}},document:{documentElement:{dataset:{}}}});
+ try{
+  await until(()=>visible.some(n=>n.type===DocumentTemplateSettings));const props=visible.find(n=>n.type===DocumentTemplateSettings)!.props;
+  const base=defaultDocumentTemplate('biz'),draft={...documentTemplateDraft(base),requisites:'QA реквизиты'};
+  const onSave=props.onSave as (a:typeof base,b:typeof draft)=>Promise<boolean>;assert.equal(await onSave(base,draft),true);
+  await until(()=>visible.some(n=>n.type===DocumentTemplateSettings&&(n.props.workspace as import('../packages/domain/src/workspace.ts').Workspace).documentTemplates?.versions.length===1));assert.equal(documentTemplate((await real.readState()).state.workspace!).requisites,'QA реквизиты');
  }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');Reflect.deleteProperty(globalThis,'document');real.close();}
 });

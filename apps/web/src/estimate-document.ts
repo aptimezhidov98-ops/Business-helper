@@ -1,3 +1,5 @@
+import type {DocumentTemplate} from '../../../packages/domain/src/document-template.ts';
+import {documentBranding,brandingLines,attachPrintBranding,type DocumentBranding} from './document-branding.ts';
 import type {EstimateSnapshot,EstimateTotals} from '../../../packages/domain/src/estimate.ts';
 import {formatMoney} from '../../../packages/domain/src/money.ts';
 import type {KnownCost} from '../../../packages/domain/src/costing.ts';
@@ -14,12 +16,12 @@ const plain=(text:string):PdfPart=>({text});
 
 /** The PDF export and browser print use one saved-document content model.
  * Arithmetic and revision data come only from the validated snapshot. */
-export function buildEstimateDocument(s:EstimateSnapshot,businessName:string):{title:string;groups:PdfGroup[]}{
+export function buildEstimateDocument(s:EstimateSnapshot,businessName:string,template?:DocumentTemplate):{title:string;groups:PdfGroup[];branding?:DocumentBranding}{
  if(s.formatVersion!==2||s.kind!=='estimate'||!businessName.trim()||s.lines.length<1||s.lines.length>1000)throw new Error('Смета недоступна для документа.');
- const groups:PdfGroup[]=[];
+ const branding=documentBranding(s.businessId,'estimate',template),groups:PdfGroup[]=[];
  const block=(parts:readonly PdfPart[],gap?:number)=>{groups.push({kind:'block',parts,gap});};
  const section=(title:string)=>{groups.push({kind:'section',title});};
- block([{text:'Смета материалов и работ',size:19,accent:true},{text:s.name,size:14},plain('Исполнитель: '+businessName),plain('Версия '+s.revision+' · Идентификатор: '+s.id),plain('Ориентировочная смета, не официальная проектно-сметная документация. Закупка округляется отдельно по каждой строке.')],4);
+ block([{text:'Смета материалов и работ',size:19,accent:true},{text:s.name,size:14},plain('Исполнитель: '+businessName),plain('Версия '+s.revision+' · Идентификатор: '+s.id),...brandingLines(branding).map(plain),plain('Ориентировочная смета, не официальная проектно-сметная документация. Закупка округляется отдельно по каждой строке.')],4);
  section('Итоги сметы');
  block([{text:'Материалы',accent:true},...totals(s.result.materials).map(plain),{text:'Работы',accent:true},plain('Работы: '+known(s.result.labor.purchase)),plain('Всего по расходу с запасом и работам: '+known(s.result.consumption)),{text:'Итог сметы: закупка + работы — '+known(s.result.purchase),size:13,accent:true}],5);
  section('Материалы и работы по позициям');
@@ -36,13 +38,13 @@ export function buildEstimateDocument(s:EstimateSnapshot,businessName:string):{t
  }
  section('Итоги по зонам');
  for(const zone of s.result.zones)block([{text:zone.zone,accent:true},...totals(zone).map(plain)],3);
- return {title:'Смета — '+s.name+' — версия '+s.revision,groups};
+ return {title:'Смета — '+s.name+' — версия '+s.revision,groups,...(branding?{branding}:{})};
 }
 
 const PRINT_CSS='@page{size:A4;margin:16mm}body{margin:0;color:#182635;background:white;font:11pt/1.4 system-ui,sans-serif}main{width:auto}h1,h2,p{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}h1{font-size:19pt}h2{font-size:14pt;break-after:avoid-page;page-break-after:avoid}h2,.accent{color:#163b67}p.large{font-size:13pt}.print-block{margin:0 0 3mm;break-inside:avoid-page;page-break-inside:avoid}section+ h2{margin-top:4mm}';
 
-export function printEstimateDocument(s:EstimateSnapshot,businessName:string):void{
- const document=buildEstimateDocument(s,businessName);
+export function printEstimateDocument(s:EstimateSnapshot,businessName:string,template?:DocumentTemplate,logo:HTMLImageElement|null=null):void{
+ const document=buildEstimateDocument(s,businessName,template);
  printLocalDocument(document.title,'Печатная смета',PRINT_CSS,target=>{
   const main=target.createElement('main');
   for(const group of document.groups){
@@ -55,6 +57,6 @@ export function printEstimateDocument(s:EstimateSnapshot,businessName:string):vo
    }
    main.append(section);
   }
-  target.body.replaceChildren(main);
+  target.body.replaceChildren(main);attachPrintBranding(target,document.branding,logo);
  });
 }

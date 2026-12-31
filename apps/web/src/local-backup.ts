@@ -1,3 +1,5 @@
+import {assertVerifiedDocumentLogos} from './document-logo-verification.ts';
+import {appendDocumentTemplate,assertDocumentTemplateHistory,documentTemplate,type DocumentTemplate,type DocumentTemplateDraft,type DocumentLogo} from '../../../packages/domain/src/document-template.ts';
 import {quotePrepayment} from '../../../packages/domain/src/prepayment.ts';
 import {initialState,PROFILES,validateSnapshot,type ProfileId,type WorkspaceState} from '../../../packages/domain/src/workspace.ts';
 import {snapshotClient} from '../../../packages/domain/src/clients.ts';
@@ -192,6 +194,7 @@ function compatibleSnapshot(input:Record<string,unknown>&{formatVersion:3|4;stoc
  }
 }
 function checkLegacyLoss(current:FullBackup,incoming:FullBackup):void{
+ assertDocumentTemplateHistory(current.state.workspace?.documentTemplates,incoming.state.workspace?.documentTemplates,true);
  if(current.formatVersion===4&&incoming.formatVersion!==4)throw new Error('Копия не содержит версий расчётов. Нельзя заменить сохранённые расчёты этой копией.');
  if(incoming.formatVersion===2&&current.formatVersion!==2&&current.stockLedgers.length)throw new Error('Копия формата 2 не содержит склада. Нельзя заменить существующий склад этой копией.');
 }
@@ -346,6 +349,13 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    tx.onabort=()=>reject(failure??tx.error??new Error('Восстановление прервано.'));
    readSnapshot(tx,read,current=>{currentGeneration(current.generation,expectedGeneration);work(tx,current,value=>{result=value;completed=true;});});
   });
+ }
+ function saveWorkspace(tx:IDBTransaction,current:CurrentSnapshot,state:WorkspaceState):StateRecord{
+  const old=current.value,revision=old.revision+1,draft=state.workspace?null:old.draft;
+  if(!Number.isSafeInteger(revision)||current.workspaceKeys+(old.revision===0?2:1)>MAX_ROWS)throw tooLarge();
+  const journal={revision,businessId:state.workspace?.id??null};
+  assertSize({...old,state,revision,draft,journal:[...old.journal,journal]});
+  const record={state,revision},store=tx.objectStore(WORKSPACE);store.put(record,CURRENT);store.put(journal,journalKey(revision));if(old.draft&&!draft)store.delete(DRAFT);return record;
  }
  const replacementAccess:DirectoryReplacementBackupAccess={
   stores:STORES,
@@ -523,7 +533,7 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
   readLocalEstimateDocumentSnapshot:(id:string,revision:number)=>run<EstimateDocumentSnapshot>(false,(_tx,current,finish)=>{
    costingId(id);nonNegativeInteger(revision,'Версия сметы');const workspace=current.value.state.workspace;if(!workspace)throw new Error('Сначала создайте бизнес.');
    const estimate=costingVersions(current.value).filter(isEstimateVersion).find(row=>row.snapshot.id===id&&row.snapshot.revision===revision)?.snapshot??null;
-   finish({businessId:workspace.id,businessName:workspace.name,estimate});
+   finish({businessId:workspace.id,businessName:workspace.name,...(workspace.documentTemplates?{documentTemplate:documentTemplate(workspace)}:{}),estimate});
   }),
   readLocalStock:(catalogId:string)=>run<StockLedgerV2|null>(false,(_tx,current,finish)=>{
    if(typeof catalogId!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(catalogId))throw new Error('Некорректный идентификатор склада.');
@@ -532,7 +542,7 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
   }),
   readLocalStockDirectory:()=>run<StockDirectorySnapshot>(false,(_tx,current,finish)=>{
    const workspace=current.value.state.workspace;if(!workspace)throw new Error('Сначала создайте бизнес.');
-   finish({businessId:workspace.id,businessName:workspace.name,workspaceRevision:current.value.revision,rows:stockDirectoryRows(workspace.id,[...catalogMap(current.value.directoryRecords).values()],withStock(current.value).stockLedgers)});
+   finish({businessId:workspace.id,businessName:workspace.name,workspaceRevision:current.value.revision,...(workspace.documentTemplates?{documentTemplate:documentTemplate(workspace)}:{}),rows:stockDirectoryRows(workspace.id,[...catalogMap(current.value.directoryRecords).values()],withStock(current.value).stockLedgers)});
   }),
   readLocalOrderStock:(orderId:string)=>run<OrderStockView|null>(false,(_tx,current,finish)=>{
    const record=stockOrderRecord(current.value,orderId);finish(record?stockView(current.value,record):null);
@@ -591,12 +601,30 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
     fullWithStock({...archive,stockLedgers});tx.objectStore(STOCK_STORE).put(next);finish(next);
    });
   },
-  previewFullBackup:(value:FullBackup)=>run<BackupPreview>(false,(_tx,current,finish)=>{
-   sameBusiness(current.value.state,value.state);checkLegacyLoss(current.value,value);finish({value,revision:current.value.revision,counts:counts(value),currentCounts:counts(current.value),currentToken:JSON.stringify([current.generation,current.value]),sourceToken:JSON.stringify(value)});
+  saveLocalDocumentTemplate:(expected:DocumentTemplate,draft:DocumentTemplateDraft,revision:number,proof:readonly DocumentLogo[])=>run<StateRecord>(true,(tx,current,finish)=>{
+   const old=current.value,workspace=old.state.workspace;if(!workspace)throw new Error('Сначала создайте бизнес.');
+   if(old.revision!==revision)throw new Error('Данные изменились во время проверки оформления. Откройте его заново.');
+   const profile=appendDocumentTemplate(workspace,expected,draft);assertVerifiedDocumentLogos(workspace.documentTemplates,profile,proof);
+   if(profile===workspace.documentTemplates){finish({revision:old.revision,state:old.state});return;}
+   if(!profile)throw fail();
+   // Check the whole projected backup, not just the new template. No
+   // historical data is discarded in order to fit.
+   finish(saveWorkspace(tx,current,validateSnapshot({...old.state,workspace:{...workspace,documentTemplates:profile}})));
   }),
-  restoreFullBackup:async(value:FullBackup,preview:BackupPreview):Promise<StateRecord>=>{
+  restoreSettingsWithDocumentTemplate:(state:WorkspaceState,revision:number,proof:readonly DocumentLogo[])=>run<StateRecord>(true,(tx,current,finish)=>{
+   sameBusiness(current.value.state,state);assertDocumentTemplateHistory(current.value.state.workspace?.documentTemplates,state.workspace?.documentTemplates,true);
+   assertVerifiedDocumentLogos(current.value.state.workspace?.documentTemplates,state.workspace?.documentTemplates,proof);
+   if(current.value.revision!==revision)throw new Error('Данные изменились после предпросмотра. Перепроверьте копию.');
+   finish(saveWorkspace(tx,current,state));
+  }),
+  previewFullBackup:(value:FullBackup,proof:readonly DocumentLogo[])=>run<BackupPreview>(false,(_tx,current,finish)=>{
+   sameBusiness(current.value.state,value.state);checkLegacyLoss(current.value,value);
+   assertVerifiedDocumentLogos(current.value.state.workspace?.documentTemplates,value.state.workspace?.documentTemplates,proof);finish({value,revision:current.value.revision,counts:counts(value),currentCounts:counts(current.value),currentToken:JSON.stringify([current.generation,current.value]),sourceToken:JSON.stringify(value)});
+  }),
+  restoreFullBackup:async(value:FullBackup,preview:BackupPreview,proof:readonly DocumentLogo[]):Promise<StateRecord>=>{
    const committed=await run<{record:StateRecord;generation:number}>(true,(tx,current,finish)=>{
    sameBusiness(current.value.state,value.state);checkLegacyLoss(current.value,value);
+   assertVerifiedDocumentLogos(current.value.state.workspace?.documentTemplates,value.state.workspace?.documentTemplates,proof);
    if(preview.sourceToken!==JSON.stringify(value)||preview.currentToken!==JSON.stringify([current.generation,current.value]))throw new Error('Данные изменились после предпросмотра. Перепроверьте копию.');
    if(current.reserve!==undefined)full(current.reserve); // Never silently overwrite unreadable recovery data.
    const nextRevision=Math.max(current.value.revision,value.revision)+1;

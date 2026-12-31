@@ -1,3 +1,4 @@
+import {logoUrl,prepareDocumentLogo} from './document-branding.ts';
 import {useEffect,useLayoutEffect,useRef,useState,type FormEvent} from 'react';
 import type {LocalStore} from './local-store.ts';
 import {stockSummaryV2,type StockCommand,type StockSummaryV2} from '../../../packages/domain/src/stock.ts';
@@ -44,10 +45,11 @@ export function StockPanel(props:Props){
   const usable=()=>valid()&&purchaseReady()&&snapshotRef.current===chosen.snapshot&&!busyRef.current&&!pendingRef.current;
   let verifying=false;
   try{
-   let encode:((document:PurchaseDocument)=>Uint8Array|string)|null=null;
+   let encode:((document:PurchaseDocument)=>Uint8Array|string)|null=null,logo:HTMLImageElement|null=null;
    if(mode==='pdf'){const {loadPurchasePdfFont,exportPurchaseDocumentPdf}=await import('./purchase-pdf.ts');const font=await loadPurchasePdfFont();encode=doc=>exportPurchaseDocumentPdf(doc,font);}
    else if(mode==='xlsx'){const {exportPurchaseXlsx}=await import('./directory-xlsx.ts');encode=exportPurchaseXlsx;}
    else if(mode==='csv'){const {exportPurchaseCsv}=await import('./planning-csv.ts');encode=exportPurchaseCsv;}
+   if(mode==='print'&&chosen.document.branding?.logo)logo=await prepareDocumentLogo(chosen.document.branding.logo);
    if(!usable())return;
    verifying=true;const observed=await store.readLocalStockDirectory();
    if(!usable())return;
@@ -56,7 +58,7 @@ export function StockPanel(props:Props){
     accept(observed);clearPurchase('Склад или каталог изменились. Откройте актуальный список к закупке.');return;
    }
    verifying=false;
-   if(mode==='print'){printPurchaseDocument(chosen.document);if(valid())setPurchaseNotice('Печать запрошена. Если диалог не открылся, скачайте PDF.');}
+   if(mode==='print'){printPurchaseDocument(chosen.document,logo);if(valid())setPurchaseNotice('Печать запрошена. Если диалог не открылся, скачайте PDF.');}
    else{
     if(!encode)throw new Error('Формат списка недоступен.');
     downloadPurchase(encode(chosen.document),mode);if(valid())setPurchaseNotice(mode.toUpperCase()+' сформирован. Проверьте загрузки браузера.');
@@ -78,10 +80,10 @@ export function StockPanel(props:Props){
  }
  useEffect(()=>{
   mounted.current=true;if(demo)return;
-  const stock='BroadcastChannel'in window?new BroadcastChannel(ORDER_CHANNEL):null,directory='BroadcastChannel'in window?new BroadcastChannel(DIRECTORY_CHANNEL):null;channel.current=stock;
-  if(stock)stock.onmessage=e=>{if(e.data?.businessId===businessId&&e.data.stockChanged!==false)void refresh();};if(directory)directory.onmessage=e=>{if(e.data?.businessId===businessId&&e.data.kind==='catalog')void refresh();};
+  const stock='BroadcastChannel'in window?new BroadcastChannel(ORDER_CHANNEL):null,directory='BroadcastChannel'in window?new BroadcastChannel(DIRECTORY_CHANNEL):null,workspace='BroadcastChannel'in window?new BroadcastChannel('business-helper-local'):null;channel.current=stock;
+  if(stock)stock.onmessage=e=>{if(e.data?.businessId===businessId&&e.data.stockChanged!==false)void refresh();};if(directory)directory.onmessage=e=>{if(e.data?.businessId===businessId&&e.data.kind==='catalog')void refresh();};if(workspace)workspace.onmessage=()=>void refresh();
   const focus=()=>void refresh();window.addEventListener('focus',focus);void refresh();
-  return()=>{mounted.current=false;seq.current++;stock?.close();directory?.close();channel.current=null;window.removeEventListener('focus',focus);};
+  return()=>{mounted.current=false;seq.current++;stock?.close();directory?.close();workspace?.close();channel.current=null;window.removeEventListener('focus',focus);};
  },[store,businessId,businessName,demo]);
  useLayoutEffect(()=>{onInteractionState(!!form||!!pending,busy||!!pending);return()=>onInteractionState(false,false);},[form,pending,busy]);
  useEffect(()=>{const warn=(e:BeforeUnloadEvent)=>{if(form||pendingRef.current||busyRef.current){e.preventDefault();e.returnValue='';}};window.addEventListener('beforeunload',warn);return()=>window.removeEventListener('beforeunload',warn);},[form]);
@@ -127,7 +129,7 @@ export function StockPanel(props:Props){
  const alerts=<>{purchaseNotice&&<p role="status">{purchaseNotice}</p>}{error&&<div className="notice error" role="alert">{error}</div>}{success&&<div className="notice" role="status">{success}</div>}{loadError&&<div className="notice error" role="alert">Остатки не подтверждены. {loadError}<button type="button" className="btn secondary" disabled={locked} onClick={()=>void refresh()}>Повторить загрузку</button></div>}{busy&&<p role="status">Проверяем или сохраняем движение…</p>}{pending&&!busy&&<section className="card"><h2>Проверьте сохранение</h2><p>Результат не подтверждён. Не создавайте новое движение до проверки предыдущего.</p><div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void execute(pending)}>Повторить ту же операцию</button><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void review()}>Сверить с базой</button></div></section>}</>;
  if(purchase&&purchaseRef.current===purchase&&!parentBusy&&snapshotRef.current===purchase.snapshot&&purchase.document.businessId===businessId&&purchase.document.businessName===businessName)return <>
   <div className="heading"><div><h1>{purchase.document.title}</h1><p className="muted">Оценка подтверждённой остаточной потребности и закупки.</p></div><button type="button" className="btn secondary" disabled={exporting} onClick={()=>{if(purchaseRef.current===purchase&&!exportRef.current)clearPurchase();}}>К списку</button></div>{alerts}
-  <section className="card"><pre className="order-document-text" tabIndex={0} aria-label="Текст списка к закупке">{purchase.document.text}</pre><div className="actions">
+  <section className="card">{purchase.document.branding?.accent&&<div aria-hidden="true" style={{height:4,background:purchase.document.branding.accent,marginBottom:8}}/>}{purchase.document.branding?.logo&&<img alt="Логотип документа" src={logoUrl(purchase.document.branding.logo)} style={{maxWidth:160,maxHeight:100,objectFit:'contain'}}/>}<pre className="order-document-text" tabIndex={0} aria-label="Текст списка к закупке">{purchase.document.text}</pre><div className="actions">
    <button type="button" className="btn" disabled={exporting} onClick={()=>void deliverPurchase('pdf',purchase)}>Скачать PDF</button>
    <button type="button" className="btn secondary" disabled={exporting} onClick={()=>void deliverPurchase('xlsx',purchase)}>Скачать XLSX</button>
    <button type="button" className="btn secondary" disabled={exporting} onClick={()=>void deliverPurchase('csv',purchase)}>Скачать CSV</button>

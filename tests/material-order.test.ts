@@ -119,7 +119,7 @@ test('old V7 with a genuinely V1 confirmed recipe and recovery slot upgrades wit
  await assert.rejects(openLocalStore(factory,db),/заблокировано/i);
  raw.close();await new Promise(resolve=>setTimeout(resolve,0));
  const accepted=await openLocalStore(factory,db),upgraded=await new Promise<IDBDatabase>((ok,no)=>{const r=factory.open(db);r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
- assert.equal(upgraded.version,12);assert.deepEqual(Array.from(upgraded.objectStoreNames),names);assert.deepEqual(await snapshot(upgraded),oldRows);upgraded.close();
+ assert.equal(upgraded.version,13);assert.deepEqual(Array.from(upgraded.objectStoreNames),names);assert.deepEqual(await snapshot(upgraded),oldRows);upgraded.close();
  await assert.rejects(new Promise<IDBDatabase>((ok,no)=>{const r=factory.open(db,7);r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)}),/version/i);
  assert.deepEqual(await accepted.readRestoreReserve(),draft);
  const old=(await accepted.readLocalOrder(order.id))!;assert.equal(old.materialPlan,undefined);assert.equal(old.confirmed,true);

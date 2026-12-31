@@ -59,7 +59,7 @@ test('finance observation binds real workspace name and refuses change during re
   await s.updateState(w=>createWorkspace(w,'biz','QA','universal'));const before=await s.exportBackup(3);
   const doc=await readFinanceDocument(s,'biz','QA');assert.match(doc.text,/Подтверждённых заказов: 0/);assert.match(doc.text,/Нет подтверждённых заказов/);assert.deepEqual(await s.exportBackup(3),before);
   await assert.rejects(readFinanceDocument(s,'biz','Другое имя'),/бизнес|название/i);
-  await assert.rejects(readFinanceDocument({...s,listLocalOrders:async()=>{const rows=await s.listLocalOrders();await peer.updateState(w=>({...w,workspace:{...w.workspace!,name:'Новое имя'}}));return rows;}},'biz','QA'),/изменил/i);
+  await assert.rejects(readFinanceDocument({...s,readLocalOrderListSnapshot:async()=>{const snapshot=await s.readLocalOrderListSnapshot();await peer.updateState(w=>({...w,workspace:{...w.workspace!,name:'Новое имя'}}));return snapshot;}},'biz','QA'),/изменил/i);
   assert.match((await readFinanceDocument(s,'biz','Новое имя')).text,/Бизнес: Новое имя/);
  }finally{s.close();peer.close();}
 });

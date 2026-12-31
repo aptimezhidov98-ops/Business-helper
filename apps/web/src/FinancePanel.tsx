@@ -1,9 +1,10 @@
+import {logoUrl,prepareDocumentLogo} from './document-branding.ts';
 import {useLayoutEffect,useRef,useState} from 'react';
 import {formatMoney} from '../../../packages/domain/src/money.ts';
 import type {LocalStore} from './local-store.ts';
 import {ORDER_CHANNEL,STATUS_LABEL} from './order-view.ts';
 import {exportFinanceCsv,type FinanceReport,type KnownAmount} from './finance-view.ts';
-import {readFinanceObservation,documentFromObservation,financeDocumentCurrent,printFinanceDocument,type FinanceDocument,type FinanceObservation} from './finance-document.ts';
+import {readFinanceObservation,documentFromObservation,financeDocumentCurrent,printFinanceDocument,exportFinanceDocumentCsv,type FinanceDocument,type FinanceObservation} from './finance-document.ts';
 
 type Props={store:LocalStore|null;businessId:string;businessName:string;demo:boolean;parentBusy:boolean;isParentBusy:()=>boolean};
 function metric(label:string,value:number|null){return <div><span>{label}</span><strong>{value===null?'Неизвестно':formatMoney(value)}</strong></div>;}
@@ -11,8 +12,8 @@ function knownMetric(label:string,a:KnownAmount,count:number){return <div><span>
 function downloadCsv(report:FinanceReport){const url=URL.createObjectURL(new Blob([exportFinanceCsv(report)],{type:'text/csv;charset=utf-8'}));try{const anchor=document.createElement('a');anchor.href=url;anchor.download='business-helper-order-finance.csv';anchor.click();}finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}}
 type Snapshot={store:LocalStore;observation:FinanceObservation};
 type Preview={snapshot:Snapshot;document:FinanceDocument};
-function downloadDocument(bytes:Uint8Array,mime:string,name:string){
- const url=URL.createObjectURL(new Blob([new Uint8Array(bytes).buffer],{type:mime}));
+function downloadDocument(bytes:Uint8Array|string,mime:string,name:string){
+ const url=URL.createObjectURL(new Blob([typeof bytes==='string'?bytes:new Uint8Array(bytes).buffer],{type:mime}));
  try{const a=document.createElement('a');a.href=url;a.download=name;a.click();}finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}
 }
 export function FinancePanel(props:Props){
@@ -45,16 +46,18 @@ export function FinancePanel(props:Props){
   if(reading.current||selection.current!==chosen)return;
   clearPreview();setNotice('');
  }
- async function deliver(mode:'pdf'|'print'|'xlsx',chosen:Preview){
+ async function deliver(mode:'pdf'|'print'|'xlsx'|'csv',chosen:Preview){
   if(!store||!ready()||reading.current||selection.current!==chosen||snapshotRef.current!==chosen.snapshot)return;
   const request=++sequence.current;reading.current=true;setDelivering(true);setError('');setNotice('');
   const valid=()=>current()&&request===sequence.current;
   const usable=()=>valid()&&ready()&&selection.current===chosen&&snapshotRef.current===chosen.snapshot;
   let verifying=false;
   try{
-   let encode:((document:FinanceDocument)=>Uint8Array)|null=null;
+   let encode:((document:FinanceDocument)=>Uint8Array|string)|null=null,logo:HTMLImageElement|null=null;
    if(mode==='pdf'){const {loadFinancePdfFont,exportFinanceDocumentPdf}=await import('./finance-pdf.ts');const font=await loadFinancePdfFont();encode=doc=>exportFinanceDocumentPdf(doc,font);}
    else if(mode==='xlsx'){const {exportFinanceXlsx}=await import('./directory-xlsx.ts');encode=exportFinanceXlsx;}
+   else if(mode==='csv')encode=exportFinanceDocumentCsv;
+   else if(chosen.document.branding?.logo)logo=await prepareDocumentLogo(chosen.document.branding.logo);
    if(!usable())return;
    verifying=true;const actual=await readFinanceObservation(store,businessId,businessName);
    if(!usable())return;
@@ -62,10 +65,10 @@ export function FinancePanel(props:Props){
     clearPreview();showSnapshot(actual);setNotice('Данные изменились. Откройте актуальный предпросмотр отчёта.');return;
    }
    verifying=false;
-   if(mode==='print'){printFinanceDocument(chosen.document);if(valid())setNotice('Печать запрошена. Если диалог не открылся, скачайте PDF.');}
+   if(mode==='print'){printFinanceDocument(chosen.document,logo);if(valid())setNotice('Печать запрошена. Если диалог не открылся, скачайте PDF.');}
    else{
     if(!encode)throw new Error('Формат отчёта недоступен.');
-    const bytes=encode(chosen.document);downloadDocument(bytes,mode==='pdf'?'application/pdf':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','business-helper-order-finance.'+mode);
+    const bytes=encode(chosen.document);downloadDocument(bytes,mode==='pdf'?'application/pdf':mode==='csv'?'text/csv;charset=utf-8':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',mode==='csv'?'business-helper-finance-report.csv':'business-helper-order-finance.'+mode);
     if(valid())setNotice(mode.toUpperCase()+' сформирован. Проверьте загрузки браузера.');
    }
   }catch(e){if(valid()){
@@ -87,10 +90,10 @@ export function FinancePanel(props:Props){
  const report=shown?.observation.report??null,document=preview?.snapshot===shown&&selection.current===preview?preview.document:null,disabled=parentBusy||loading||delivering;
  return <><div className="heading"><div><h1>Финансы</h1><p className="muted">По сохранённым заказам · за всё время</p></div><div className="actions"><button className="btn secondary" disabled={disabled} onClick={()=>void refresh()}>Обновить</button><button className="btn" disabled={disabled||!report} onClick={()=>{if(shown&&snapshotRef.current===shown)void refresh(true);}}>Скачать CSV</button><button className="btn secondary" disabled={disabled||!shown} onClick={()=>{if(shown)openPreview(shown);}}>Предпросмотр отчёта</button></div></div>
  <section className="card"><p>Управленческий отчёт только по подтверждённым заказам и записанным оплатам. Даты денежных операций не сохраняются, поэтому разбивки по месяцам нет. Это не остаток счёта, налоговый отчёт или чистая прибыль бизнеса.</p><p className="muted">Не включает самостоятельные расходы, списания склада и физические возвраты товара. CSV содержит строки подтверждённых заказов без контактов и заметок; пустая сумма означает неизвестное значение.</p></section>{(loading||parentBusy)&&<p role="status">Читаем актуальные данные отчёта…</p>}{error&&<div className="notice error" role="alert">Данные отчёта не подтверждены. {error}</div>}{notice&&<p role="status">{notice}</p>}
- {document&&preview&&<section className="card"><h2>{document.title}</h2><pre className="order-document-text" tabIndex={0} aria-label="Текст финансового отчёта">{document.text}</pre><div className="actions">
+ {document&&preview&&<section className="card"><h2>{document.title}</h2>{document.branding?.accent&&<div aria-hidden="true" style={{height:4,background:document.branding.accent,marginBottom:8}}/>}{document.branding?.logo&&<img alt="Логотип документа" src={logoUrl(document.branding.logo)} style={{maxWidth:160,maxHeight:100,objectFit:'contain'}}/>}<pre className="order-document-text" tabIndex={0} aria-label="Текст финансового отчёта">{document.text}</pre><div className="actions">
   <button type="button" className="btn" disabled={disabled} onClick={()=>void deliver('pdf',preview)}>Скачать PDF</button>
   <button type="button" className="btn secondary" disabled={disabled} onClick={()=>void deliver('xlsx',preview)}>Скачать XLSX</button>
-  <button type="button" className="btn secondary" disabled={disabled} onClick={()=>void deliver('print',preview)}>Печать</button>
+  <button type="button" className="btn secondary" disabled={disabled} onClick={()=>void deliver('csv',preview)}>CSV отчёта</button><button type="button" className="btn secondary" disabled={disabled} onClick={()=>void deliver('print',preview)}>Печать</button>
   <button type="button" className="btn secondary" disabled={delivering} onClick={()=>closePreview(preview)}>Закрыть</button></div></section>}
  {report&&<><p className="muted">Подтверждённых заказов: {report.rows.length}. Черновиков исключено: {report.draftCount}.</p>
  <section className="card"><h2>Записанные оплаты</h2><div className="order-metrics">{metric('Получено',report.received)}{metric('Возвращено деньгами',report.refunded)}{metric('Получено за вычетом возвратов',report.netReceived)}</div></section>

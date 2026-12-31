@@ -1,3 +1,4 @@
+import {documentBranding,brandingLines,attachPrintBranding,type DocumentBranding} from './document-branding.ts';
 import {formatMoney,lineAmount,nonNegativeInteger,sumIntegers} from '../../../packages/domain/src/money.ts';
 import type {Unit} from '../../../packages/domain/src/orders.ts';
 import {stockQty,type StockDirectorySnapshot} from './stock-view.ts';
@@ -6,7 +7,7 @@ import {printLocalDocument} from './print-document.ts';
 
 export type PurchaseRow={readonly catalogId:string;readonly name:string;readonly active:boolean;readonly unit:Unit;readonly catalogRevision:number;readonly ledgerRevision:number;readonly outstandingMilli:number;readonly reservedMilli:number;readonly shortMilli:number;readonly unitCost:number|null;readonly needCost:number|null;readonly purchaseCost:number|null};
 export type PurchaseAmount={readonly value:number|null;readonly known:number;readonly unknownRows:number};
-export type PurchaseDocument={readonly businessId:string;readonly businessName:string;readonly workspaceRevision:number;readonly rows:readonly PurchaseRow[];readonly trackedCount:number;readonly untrackedCount:number;readonly needTotal:PurchaseAmount;readonly purchaseTotal:PurchaseAmount;readonly title:string;readonly text:string};
+export type PurchaseDocument={readonly businessId:string;readonly businessName:string;readonly workspaceRevision:number;readonly rows:readonly PurchaseRow[];readonly trackedCount:number;readonly untrackedCount:number;readonly needTotal:PurchaseAmount;readonly purchaseTotal:PurchaseAmount;readonly title:string;readonly text:string;readonly branding?:DocumentBranding};
 export const PURCHASE_SCOPE='Только оставшаяся подтверждённая потребность по отслеживаемым товарам и материалам. В резерве — уже обеспеченная часть, к закупке — текущая нехватка. Черновики, ручные и неотслеживаемые позиции не включены.';
 export const PURCHASE_LIMITS='Оценка по текущей расчётной себестоимости каталога, не по цене продажи. Согласованные количества не округляются заново; упаковки, цены поставщика и доставка не рассчитаны. Это список для планирования, не заказ поставщику и не складское движение.';
 const oneLine=(s:string)=>s.replace(/\s+/gu,' ').trim();
@@ -35,7 +36,7 @@ export function buildPurchaseDocument(snapshot:StockDirectorySnapshot):PurchaseD
    outstandingMilli,reservedMilli,shortMilli,unitCost:item.unitCost,needCost:cost(item.unitCost,outstandingMilli),purchaseCost:cost(item.unitCost,shortMilli)});
  }
  const needTotal=subtotal(rows.map(r=>r.needCost)),purchaseTotal=subtotal(rows.map(r=>r.purchaseCost));
- const title='Список к закупке',lines=[title,'Бизнес: '+oneLine(snapshot.businessName),PURCHASE_SCOPE,PURCHASE_LIMITS,
+ const branding=documentBranding(snapshot.businessId,'purchase',snapshot.documentTemplate),title='Список к закупке',lines=[title,'Бизнес: '+oneLine(snapshot.businessName),...brandingLines(branding),PURCHASE_SCOPE,PURCHASE_LIMITS,
   'Товаров со складским учётом: '+trackedCount+'. Товаров без складского учёта: '+untrackedCount+'. Потребность вне складского учёта неизвестна.',
   'Позиций с оставшейся потребностью: '+rows.length+'. Из них с нехваткой: '+rows.filter(r=>r.shortMilli>0).length+'.',
   '', 'Итоги только по отслеживаемым позициям:','Оценка всей оставшейся потребности: '+amountText(needTotal,rows.length),'Оценка к закупке: '+amountText(purchaseTotal,rows.length),'','Позиции:'];
@@ -44,7 +45,7 @@ export function buildPurchaseDocument(snapshot:StockDirectorySnapshot):PurchaseD
  for(const r of rows)lines.push('','Позиция: '+oneLine(r.name)+' · ID: '+r.catalogId+(r.active?'':' · Неактивная'),
   'Остаточная потребность: '+stockQty(r.outstandingMilli,r.unit)+' · В резерве: '+stockQty(r.reservedMilli,r.unit)+' · К закупке: '+stockQty(r.shortMilli,r.unit),
   'Расчётная себестоимость за единицу: '+money(r.unitCost),'Оценка потребности: '+money(r.needCost)+' · Оценка к закупке: '+money(r.purchaseCost));
- return {businessId:snapshot.businessId,businessName:snapshot.businessName,workspaceRevision:snapshot.workspaceRevision,rows,trackedCount,untrackedCount,needTotal,purchaseTotal,title,text:lines.join('\n')};
+ return {businessId:snapshot.businessId,businessName:snapshot.businessName,workspaceRevision:snapshot.workspaceRevision,rows,trackedCount,untrackedCount,needTotal,purchaseTotal,title,text:lines.join('\n'),...(branding?{branding}:{})};
 }
 export function scopedPurchaseDocument(snapshot:StockDirectorySnapshot,businessId:string,businessName:string):PurchaseDocument{
  if(snapshot.businessId!==businessId||snapshot.businessName!==businessName)throw new Error('Бизнес списка к закупке изменился. Обновите склад.');
@@ -54,8 +55,8 @@ export async function readPurchaseDocument(store:Pick<LocalStore,'readLocalStock
  return scopedPurchaseDocument(await store.readLocalStockDirectory(),businessId,businessName);
 }
 export function purchaseDocumentCurrent(previous:PurchaseDocument,actual:PurchaseDocument):boolean{return JSON.stringify(previous)===JSON.stringify(actual);}
-export function printPurchaseDocument(document:PurchaseDocument):void{
+export function printPurchaseDocument(document:PurchaseDocument,logo:HTMLImageElement|null=null):void{
  printLocalDocument(document.title,'Печатный список к закупке','body{margin:18mm;color:#111;background:white;font:14px/1.5 system-ui,sans-serif}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}',target=>{
-  const pre=target.createElement('pre');pre.textContent=document.text;target.body.replaceChildren(pre);
+  const pre=target.createElement('pre');pre.textContent=document.text;target.body.replaceChildren(pre);attachPrintBranding(target,document.branding,logo);
  });
 }

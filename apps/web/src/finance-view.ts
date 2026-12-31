@@ -23,14 +23,14 @@ export function financeReport(businessId:string,orders:readonly Order[]):Finance
 export async function readFinanceReport(store:Pick<LocalStore,'listLocalOrders'|'readState'>,businessId:string):Promise<FinanceReport>{
  return financeReport(businessId,await readScopedOrders(store,businessId));
 }
-function decimal(value:number|null):string{return value===null?'':formatMoney(value).replace(/[ ₽]/g,'').replace('−','-');}
+export function financeCsvDecimal(value:number|null):string{return value===null?'':formatMoney(value).replace(/[ ₽]/g,'').replace('−','-');}
 export const FINANCE_ROW_HEADERS=['ID заказа','Название заказа','Статус','Стоимость, ₽','Получено, ₽','Возвращено деньгами, ₽','Получено за вычетом возвратов, ₽','Осталось получить, ₽','Нужно вернуть, ₽','Стоимость выполненного, ₽','Расчётная себестоимость выполненного, ₽','Расчётная маржа по выполненному, ₽'] as const;
 export function financeRowAmounts(s:OrderSummary){return [s.total,s.received,s.refunded,s.netReceived,s.remainingDue,s.refundDue,s.recognizedRevenue,s.recognizedCost,s.recognizedProfit];}
 export function exportFinanceCsv(report:FinanceReport):string{
  const lines=[FINANCE_ROW_HEADERS.map(value=>safeCell(value)).join(';')];
  for(const row of report.rows){const s=row.summary;
   // Free-form titles and IDs use the existing formula-safe text escaping. Numbers are trusted exact decimal fields, signed or blank as appropriate.
-  lines.push([safeCell(row.id,true),safeCell(row.title),safeCell(STATUS_LABEL[row.status]),...financeRowAmounts(s).map(decimal)].join(';'));
+  lines.push([safeCell(row.id,true),safeCell(row.title),safeCell(STATUS_LABEL[row.status]),...financeRowAmounts(s).map(financeCsvDecimal)].join(';'));
  }
  return '\ufeff'+lines.join('\r\n')+'\r\n';
 }

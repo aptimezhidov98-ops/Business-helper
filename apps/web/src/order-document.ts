@@ -1,3 +1,5 @@
+import type {DocumentTemplate} from '../../../packages/domain/src/document-template.ts';
+import {documentBranding,brandingFields,attachPrintBranding,type DocumentBranding} from './document-branding.ts';
 import {printLocalDocument} from './print-document.ts';
 import {orderSummary,type Order} from '../../../packages/domain/src/orders.ts';
 import {formatMoney,lineAmount,nonNegativeInteger,sumIntegers} from '../../../packages/domain/src/money.ts';
@@ -8,7 +10,7 @@ import {CSV_MAX_BYTES,safeCell} from './directory-csv.ts';
 export type OrderDocumentKind='invoice'|'proposal'|'summary'|'act';
 export type OrderActMode='partial'|'full';
 export type OrderActSelection={readonly mode:OrderActMode;readonly lineIds:readonly string[]};
-export type OrderDocumentContext={readonly businessId:string;readonly businessName:string;readonly demo:boolean};
+export type OrderDocumentContext={readonly businessId:string;readonly businessName:string;readonly demo:boolean;readonly template?:DocumentTemplate};
 /** Only values already exposed by the selected customer document. Monetary
  * values remain integer kopecks and quantities remain integer thousandths. */
 export type OrderDocumentField=
@@ -18,7 +20,7 @@ export type OrderDocumentField=
 export type OrderDocumentPosition={readonly label:string;readonly quantityMilli:number;readonly unit:string;readonly unitPrice:number|null;readonly total:number|null};
 export type OrderDocument={
  readonly kind:OrderDocumentKind;readonly businessId:string;readonly businessName:string;readonly orderId:string;readonly revision:number;
- readonly title:string;readonly text:string;readonly payable:number|null;readonly act?:OrderActSelection;
+ readonly title:string;readonly text:string;readonly payable:number|null;readonly act?:OrderActSelection;readonly branding?:DocumentBranding;
  readonly header:readonly OrderDocumentField[];readonly positions:readonly OrderDocumentPosition[];
  readonly notices:readonly string[];readonly totals:readonly OrderDocumentField[];
 };
@@ -28,8 +30,8 @@ const amount=(value:number|null,unknown='Цена уточняется')=>value=
 const field=(label:string,value:string,format:'text'|'id'='text'):OrderDocumentField=>({label,format,value});
 const money=(label:string,value:number|null,extra:{unknown?:string;suffix?:string}={}):OrderDocumentField=>({label,format:'money',value,...extra});
 const position=(item:Order['lines'][number],qty:number):OrderDocumentPosition=>({label:singleLine(item.label),quantityMilli:qty,unit:UNITS[item.unit],unitPrice:item.unitPrice,total:item.unitPrice===null?null:lineAmount(item.unitPrice,qty)});
-function documentHeader(order:Order,seller:string,recipient:string):OrderDocumentField[]{
- return [field('Номер заказа',order.id,'id'),field('Исполнитель',seller),field('Получатель',recipient),field('Заказ',singleLine(order.title)),{label:'Версия заказа',format:'integer',value:order.revision}];
+function documentHeader(order:Order,seller:string,recipient:string,branding?:DocumentBranding):OrderDocumentField[]{
+ return [field('Номер заказа',order.id,'id'),field('Исполнитель',seller),field('Получатель',recipient),field('Заказ',singleLine(order.title)),{label:'Версия заказа',format:'integer',value:order.revision},...brandingFields(branding).map(f=>typeof f.value==='number'?{label:f.label,format:'integer' as const,value:f.value}:field(f.label,f.value))];
 }
 function fieldText(f:OrderDocumentField):string{
  return (f.label?f.label+': ':'')+(f.format==='money'?amount(f.value,f.unknown)+(f.suffix??''):String(f.value));
@@ -52,7 +54,7 @@ export function orderActLines(order:Order,mode:OrderActMode){
  if(!order.confirmed||order.status==='cancelled')return [];
  return order.lines.filter(item=>item.fulfilledMilli>0&&(mode==='partial'||item.fulfilledMilli===item.quantityMilli&&item.cancelledMilli===0));
 }
-function buildAct(order:Order,seller:string,recipient:string,selection:OrderActSelection|undefined):OrderDocument{
+function buildAct(order:Order,seller:string,recipient:string,selection:OrderActSelection|undefined,branding?:DocumentBranding):OrderDocument{
  if(!selection||!['partial','full'].includes(selection.mode)||!Array.isArray(selection.lineIds)||!selection.lineIds.length)throw new Error('Выберите режим и выполненные позиции для акта.');
  const requested=new Set(selection.lineIds);
  if(requested.size!==selection.lineIds.length)throw new Error('Позиции акта не должны повторяться.');
@@ -64,7 +66,7 @@ function buildAct(order:Order,seller:string,recipient:string,selection:OrderActS
   field('','Подтверждённое выполнение по локальным записям на момент указанной версии заказа. Неисполненные и отменённые количества не включены. Повторный акт может содержать те же работы.'),
   field('','Внутренний расчётный документ. Это не официально утверждённая форма, не подтверждение оплаты и не требование платежа.')];
  return finishDocument({kind:'act',businessId:order.businessId,businessName:seller,orderId:order.id,revision:order.revision,title:'Акт выполненных работ',payable:null,
-  header:[...documentHeader(order,seller,recipient),field('Режим',selection.mode==='full'?'Только полностью выполненные позиции':'Фактически выполненные количества')],positions,notices:[],totals,
+  ...(branding?{branding}:{}),header:[...documentHeader(order,seller,recipient,branding),field('Режим',selection.mode==='full'?'Только полностью выполненные позиции':'Фактически выполненные количества')],positions,notices:[],totals,
   act:{mode:selection.mode,lineIds:items.map(item=>item.id)}});
 }
 
@@ -77,7 +79,8 @@ export function buildOrderDocument(order:Order,context:OrderDocumentContext,kind
  const client=order.clientSnapshot;
  if(client&&(client.businessId!==order.businessId||client.clientId!==order.clientId))throw new Error('Снимок получателя относится к другому бизнесу или заказу.');
  const recipient=client?singleLine(client.name):order.clientId?'Имя не сохранено':'Не указан';
- if(kind==='act')return buildAct(order,seller,recipient,act);
+ const branding=documentBranding(order.businessId,kind,context.template);
+ if(kind==='act')return buildAct(order,seller,recipient,act,branding);
  if(act!==undefined)throw new Error('Выбор работ относится только к акту.');
  const totals=orderSummary(order);
  const payable=order.confirmed&&order.status!=='cancelled'&&totals.total!==null&&totals.refundDue===0?totals.remainingDue:null;
@@ -100,7 +103,7 @@ export function buildOrderDocument(order:Order,context:OrderDocumentContext,kind
  else fields.push(money('Осталось получить по локальным записям',payable));
  fields.push(field('','Расчётный документ по локальным данным. Не кассовый чек и не подтверждение оплаты. Не инициирует банковский платёж.'));
  return finishDocument({kind,businessId:order.businessId,businessName:seller,orderId:order.id,revision:order.revision,title:heading,payable,
-  header:[...documentHeader(order,seller,recipient),field('Статус',STATUS_LABEL[order.status]),field('Срок',order.dueDate??'Не установлен')],positions,notices,totals:fields});
+  ...(branding?{branding}:{}),header:[...documentHeader(order,seller,recipient,branding),field('Статус',STATUS_LABEL[order.status]),field('Срок',order.dueDate??'Не установлен')],positions,notices,totals:fields});
 }
 
 export function orderDocumentCurrent(document:OrderDocument,order:Order,context:OrderDocumentContext):boolean{
@@ -114,7 +117,7 @@ export function orderDocumentCurrent(document:OrderDocument,order:Order,context:
 
 /** A fresh readonly transaction proves both the seller and the order, plus the active UI context. */
 export function orderDocumentObservationCurrent(document:OrderDocument,observed:OrderDocumentSnapshot,context:OrderDocumentContext):boolean{
- return observed.order!==null&&orderDocumentCurrent(document,observed.order,{businessId:observed.businessId,businessName:observed.businessName,demo:false})
+ return observed.order!==null&&orderDocumentCurrent(document,observed.order,{businessId:observed.businessId,businessName:observed.businessName,demo:false,template:observed.documentTemplate})
   &&orderDocumentCurrent(document,observed.order,context);
 }
 
@@ -143,8 +146,8 @@ export function exportOrderDocumentCsv(doc:OrderDocument):string{
 }
 
 /** Print only the selected plain-text document, never the surrounding private order view. */
-export function printOrderDocument(document:OrderDocument):void{
- printLocalDocument(document.title,'Печатный документ заказа','body{margin:18mm;color:#111;background:white;font:14px/1.5 system-ui,sans-serif}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}',target=>{
-  const text=target.createElement('pre');text.textContent=document.text;target.body.replaceChildren(text);
+export function printOrderDocument(document:OrderDocument,logo:HTMLImageElement|null=null):void{
+ printLocalDocument(document.title,'Печатный документ заказа','body{margin:18mm;color:#111;background:white;font:14px/1.5 system-ui,sans-serif}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}'+(document.branding?.accent?'h1{color:'+document.branding.accent+'}':''),target=>{
+  const text=target.createElement('pre');text.textContent=document.text;target.body.replaceChildren(text);attachPrintBranding(target,document.branding,logo);
  });
 }

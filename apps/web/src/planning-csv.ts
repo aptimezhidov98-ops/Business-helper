@@ -1,3 +1,5 @@
+import type {DocumentTemplate} from '../../../packages/domain/src/document-template.ts';
+import {documentBranding,brandingFields,type DocumentBranding} from './document-branding.ts';
 import {formatMoney,nonNegativeInteger} from '../../../packages/domain/src/money.ts';
 import type {EstimateSnapshot,EstimateTotals} from '../../../packages/domain/src/estimate.ts';
 import {formatQuantity,UNITS} from './order-view.ts';
@@ -11,6 +13,7 @@ import {PURCHASE_SCOPE,PURCHASE_LIMITS,type PurchaseDocument,type PurchaseAmount
 const MAX_ROWS=1000; // same position/zone count as existing XLSX sheets
 const text=(...values:string[])=>values.map(value=>safeCell(value));
 const integer=(n:number)=>String(nonNegativeInteger(n));
+const brandingRows=(branding?:DocumentBranding)=>brandingFields(branding).map(field=>[safeCell(field.label),typeof field.value==='number'?integer(field.value):safeCell(field.value)]);
 const qty=(n:number)=>formatQuantity(nonNegativeInteger(n));
 const amount=(n:number|null)=>n===null?safeCell('Неизвестно'):formatMoney(nonNegativeInteger(n)).replace(/[ ₽]/g,'');
 function exactQuantity(value:string){
@@ -24,11 +27,11 @@ function report(rows:readonly string[][]):string{
  if(new TextEncoder().encode(result).byteLength>CSV_MAX_BYTES)throw new Error('CSV превышает допустимый размер 2 МиБ.');return result;
 }
 const totalsRow=(name:string,value:EstimateTotals)=>[safeCell(name),amount(value.consumption.amount),amount(value.consumption.knownSubtotal),amount(value.purchase.amount),amount(value.purchase.knownSubtotal),integer(value.purchase.unknownCount)];
-export function exportEstimateCsv(s:EstimateSnapshot,businessName:string):string{
+export function exportEstimateCsv(s:EstimateSnapshot,businessName:string,template?:DocumentTemplate):string{
  if(s.formatVersion!==2||s.kind!=='estimate'||!businessName.trim()||!s.lines.length)throw new Error('Смета недоступна для экспорта.');
  if(s.lines.length>MAX_ROWS||s.result.zones.length>MAX_ROWS)throw new Error('CSV превышает предел числа строк сметы.');
  const sections=text('Раздел / зона','По расходу с запасом и работам, ₽','Известный подытог расхода, ₽','К закупке и работам, ₽','Известный подытог закупки, ₽','Неизвестных ставок');
- const rows=[text('Смета материалов и работ',s.name),text('Исполнитель',businessName),[safeCell('Идентификатор сметы'),safeCell(s.id,true)],[safeCell('Версия'),integer(s.revision)],
+ const rows=[text('Смета материалов и работ',s.name),text('Исполнитель',businessName),[safeCell('Идентификатор сметы'),safeCell(s.id,true)],[safeCell('Версия'),integer(s.revision)],...brandingRows(documentBranding(s.businessId,'estimate',template)),
   text('Ориентировочная смета, не официальная проектно-сметная документация. Закупка округляется отдельно по каждой строке; суммы и история не изменяются.'),[],sections,
   totalsRow('Материалы',s.result.materials),totalsRow('Работы',s.result.labor),totalsRow('Итог сметы (закупка + работы)',s.result),[],text('Итоги по зонам'),sections,...s.result.zones.map(zone=>totalsRow(zone.zone,zone)),[],
   text('Зона','Вид','Позиция','Ед.','Чистый расход','Запас, %','Расход с запасом','Размер упаковки','Упаковок','К закупке / объём работ','Ставка, ₽','Количество в ставке','По расходу, ₽','К закупке / работы, ₽')];
@@ -38,7 +41,7 @@ export function exportEstimateCsv(s:EstimateSnapshot,businessName:string):string
 export function exportPurchaseCsv(doc:PurchaseDocument):string{
  if(doc.rows.length>MAX_ROWS)throw new Error('CSV превышает предел числа строк закупки.');
  const total=(label:string,a:PurchaseAmount)=>[safeCell(label),amount(a.value),a.unknownRows>0&&a.unknownRows===doc.rows.length?safeCell('Нет известных значений'):amount(a.known),integer(a.unknownRows)];
- const rows=[text(doc.title),text('Бизнес',doc.businessName),text(PURCHASE_SCOPE),text(PURCHASE_LIMITS),
+ const rows=[text(doc.title),text('Бизнес',doc.businessName),...brandingRows(doc.branding),text(PURCHASE_SCOPE),text(PURCHASE_LIMITS),
   [safeCell('Товаров со складским учётом'),integer(doc.trackedCount)],[safeCell('Товаров без складского учёта'),integer(doc.untrackedCount)],text('Потребность вне складского учёта неизвестна.'),
   [safeCell('Позиций с остаточной потребностью'),integer(doc.rows.length)],[safeCell('Позиций с нехваткой'),integer(doc.rows.filter(r=>r.shortMilli>0).length)],[],
   text('Показатель','Оценка, ₽','Известный подытог, ₽','Неизвестных позиций'),total('Оценка всей оставшейся потребности',doc.needTotal),total('Оценка к закупке',doc.purchaseTotal)];

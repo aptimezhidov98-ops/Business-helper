@@ -1,3 +1,4 @@
+import {accentRgb,logoUrl,type DocumentBranding} from './document-branding.ts';
 import {jsPDF} from 'jspdf';
 
 export type PdfPart={text:string;size?:number;accent?:boolean};
@@ -18,7 +19,7 @@ function base64(bytes:Uint8Array){
 }
 /** Shared local A4 renderer. Content comes from the already-validated
  * document formatter, not from HTML, network, or mutable business state. */
-export function renderDocumentPdf(groups:readonly PdfGroup[],pageHeader:string,fontBytes:Uint8Array,unsupportedHint:string):Uint8Array{
+export function renderDocumentPdf(groups:readonly PdfGroup[],pageHeader:string,fontBytes:Uint8Array,unsupportedHint:string,branding?:DocumentBranding):Uint8Array{
  const doc=new jsPDF({orientation:'portrait',unit:'mm',format:'a4',putOnlyUsedFonts:true,compress:false});
  doc.addFileToVFS(FONT,base64(fontBytes));doc.addFont(FONT,'NotoSans','normal');doc.setFont('NotoSans','normal');
  const font=doc.getFont().metadata as {characterToGlyph?:(code:number)=>number};
@@ -31,7 +32,19 @@ export function renderDocumentPdf(groups:readonly PdfGroup[],pageHeader:string,f
   return normalized;
  }
  const width=doc.internal.pageSize.getWidth(),height=doc.internal.pageSize.getHeight(),margin=16,contentWidth=width-2*margin,bottom=height-18;
+ const chosenAccent=accentRgb(branding?.accent);
+ // The selected color is always visible as a decorative bar; light colors
+ // do not make factual text or the canonical heading illegible on white.
+ const luminance=chosenAccent?.reduce((sum,c,i)=>{const s=c/255;return sum+[0.2126,0.7152,0.0722][i]*(s<=0.04045?s/12.92:((s+0.055)/1.055)**2.4);},0)??0;
+ const accent:[number,number,number]=chosenAccent&&1.05/(luminance+0.05)>=4.5?chosenAccent:[22,59,103];
  let y=margin;
+ if(chosenAccent){doc.setFillColor(...chosenAccent);doc.rect(margin,y,contentWidth,1.5,'F');y+=4;}
+ if(branding?.logo){const logo=branding.logo,source=logoUrl(logo);
+  try{const properties=doc.getImageProperties(source);if(properties.width!==logo.width||properties.height!==logo.height)throw new Error('Размер изображения изменился.');
+   const factor=Math.min(48/logo.width,24/logo.height),w=logo.width*factor,h=logo.height*factor;
+   doc.addImage(source,logo.mime==='image/png'?'PNG':'JPEG',margin,y,w,h);y+=h+4;
+  }catch(e){throw new Error('Не удалось вставить локальный логотип в PDF.',{cause:e});}
+ }
  function newPage(){
   doc.addPage();y=margin;doc.setFontSize(10);doc.setTextColor(43,60,78);doc.text(pageHeader,margin,y);y+=7;
  }
@@ -45,7 +58,7 @@ export function renderDocumentPdf(groups:readonly PdfGroup[],pageHeader:string,f
   if(y+required>bottom&&required<=bottom-margin-7)newPage();
   for(const line of lines){
    if(y+line.advance>bottom)newPage();
-   doc.setFontSize(line.size);if(line.accent)doc.setTextColor(22,59,103);else doc.setTextColor(24,38,53);
+   doc.setFontSize(line.size);if(line.accent)doc.setTextColor(...accent);else doc.setTextColor(24,38,53);
    doc.text(line.text,margin,y);y+=line.advance;
   }
   y+=gap;

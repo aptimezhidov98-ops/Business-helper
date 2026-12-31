@@ -1,3 +1,4 @@
+import {prepareDocumentLogo,logoUrl} from './document-branding.ts';
 import {useLayoutEffect,useRef,useState} from 'react';
 import type {Order} from '../../../packages/domain/src/orders.ts';
 import type {LocalStore} from './local-store.ts';
@@ -10,7 +11,7 @@ const kinds:OrderDocumentKind[]=['invoice','proposal','summary','act'];
 type Selection={document:OrderDocument;store:LocalStore;generation:number;rejected:boolean};
 type ActDraft={order:Order;context:OrderDocumentContext;store:LocalStore;generation:number;mode:OrderActMode|null;lineIds:readonly string[]};
 function scopeMatches(draft:Pick<ActDraft,'order'|'context'|'store'>,live:Props){
- return live.store===draft.store&&live.order===draft.order&&live.context.businessId===draft.context.businessId&&live.context.businessName===draft.context.businessName&&live.context.demo===draft.context.demo;
+ return live.store===draft.store&&live.order===draft.order&&live.context.businessId===draft.context.businessId&&live.context.businessName===draft.context.businessName&&live.context.demo===draft.context.demo&&JSON.stringify(live.context.template)===JSON.stringify(draft.context.template);
 }
 
 export function OrderDocuments(props:Props){
@@ -29,7 +30,7 @@ export function OrderDocuments(props:Props){
  useLayoutEffect(()=>{
   generation.current++;
   if(selection.current||draftRef.current)setRejected(true);
- },[store,order,context.businessId,context.businessName,context.demo,disabled]);
+ },[store,order,context.businessId,context.businessName,context.demo,JSON.stringify(context.template),disabled]);
  const current=!rejected&&preview!==null&&selection.current?.document===preview&&selection.current.store===store&&selection.current.generation===generation.current&&orderDocumentCurrent(preview,order,context);
  const available=!context.demo&&store!==null&&!disabled&&!working;
  const draftCurrent=actDraft!==null&&actDraft.generation===generation.current&&scopeMatches(actDraft,props);
@@ -89,10 +90,11 @@ export function OrderDocuments(props:Props){
   workingRef.current=true;setWorking(true);setMessage('');
   let phase:'prepare'|'verify'|'deliver'='prepare';
   try{
-   let encode:((document:OrderDocument)=>Uint8Array|string)|null=null;
+   let encode:((document:OrderDocument)=>Uint8Array|string)|null=null,logo:HTMLImageElement|null=null;
    if(mode==='pdf'){const {exportOrderDocumentPdf,loadOrderPdfFont}=await import('./order-pdf.ts');const font=await loadOrderPdfFont();encode=document=>exportOrderDocumentPdf(document,font);}
    else if(mode==='xlsx'){const {exportOrderDocumentXlsx}=await import('./directory-xlsx.ts');encode=exportOrderDocumentXlsx;}
    else if(mode==='csv')encode=exportOrderDocumentCsv;
+   if(mode==='print'&&doc.branding?.logo)logo=await prepareDocumentLogo(doc.branding.logo);
    if(!selected(doc,store)){canceled(doc);return;}
    // Observe the exact order again after loading the writer, immediately
    // before exposing customer-facing material outside the preview.
@@ -102,7 +104,7 @@ export function OrderDocuments(props:Props){
    if(!orderDocumentObservationCurrent(doc,observed,live.context)){
     reject(doc);
     if(actual?.businessId===live.context.businessId&&actual.id===doc.orderId)live.onObserved(actual);
-    if(observed.businessId!==live.context.businessId||observed.businessName!==live.context.businessName)live.onWorkspaceChanged();
+    if(observed.businessId!==live.context.businessId||observed.businessName!==live.context.businessName||JSON.stringify(observed.documentTemplate)!==JSON.stringify(live.context.template))live.onWorkspaceChanged();
     setMessage('Заказ или название бизнеса изменились. Обновите предпросмотр перед выводом документа.');return;
    }
    phase='deliver';
@@ -112,7 +114,7 @@ export function OrderDocuments(props:Props){
     catch{if(stillShown(doc))setMessage('Не удалось скопировать. Выделите текст документа и скопируйте вручную.');return;}
     if(stillShown(doc))setMessage('Текст скопирован. Сообщение не отправлено.');
    }else if(mode==='print'){
-    printOrderDocument(doc);
+    printOrderDocument(doc,logo);
     if(stillShown(doc))setMessage('Печать запрошена. Если диалог не открылся, скачайте PDF. Документ не отправлен.');
    }else{
     if(!encode)throw new Error('Формат документа недоступен.');
@@ -148,7 +150,7 @@ export function OrderDocuments(props:Props){
   {preview&&<>
    <h3>{preview.title}</h3>
    {!current&&<div className="notice" role="status">Заказ или название бизнеса изменились. Актуальность документа не подтверждена. Откройте его заново.</div>}
-   {current&&<pre className="order-document-text" tabIndex={0} aria-label="Текст документа">{preview.text}</pre>}
+   {current&&<>{preview.branding?.accent&&<div aria-hidden="true" style={{height:4,background:preview.branding.accent,marginBottom:8}}/>}{preview.branding?.logo&&<img alt="Логотип документа" src={logoUrl(preview.branding.logo)} style={{maxWidth:160,maxHeight:100,objectFit:'contain'}}/>}<pre className="order-document-text" tabIndex={0} aria-label="Текст документа">{preview.text}</pre></>}
    <div className="actions">
     {current?<><button type="button" className="btn" disabled={!available} onClick={()=>void deliver('copy')}>{preview.kind==='summary'?'Копировать сводку':'Копировать текст'}</button>
     <button type="button" className="btn secondary" disabled={!available} onClick={()=>void deliver('pdf')}>Скачать PDF</button>

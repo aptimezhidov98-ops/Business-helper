@@ -1,3 +1,4 @@
+import type {DocumentTemplate} from '../../../packages/domain/src/document-template.ts';
 import {calculateCosting,type CostingInput,type CostingLineInput,type CostingSnapshot} from '../../../packages/domain/src/costing.ts';
 import {calculateEstimate,type EstimateInput,type EstimateLineInput,type EstimateSnapshot} from '../../../packages/domain/src/estimate.ts';
 import {samePrepaymentRule} from '../../../packages/domain/src/prepayment.ts';
@@ -7,7 +8,7 @@ import {nonNegativeInteger} from '../../../packages/domain/src/money.ts';
 // One immutable row is both the version and its operation identity. No duplicate head or receipt.
 export const COSTING_STORE='costing_versions';
 export type CostingVersion={readonly opId:string;readonly snapshot:CostingSnapshot};
-export type EstimateDocumentSnapshot={readonly businessId:string;readonly businessName:string;readonly estimate:EstimateSnapshot|null};
+export type EstimateDocumentSnapshot={readonly businessId:string;readonly businessName:string;readonly documentTemplate?:DocumentTemplate;readonly estimate:EstimateSnapshot|null};
 export type EstimateVersion={readonly opId:string;readonly snapshot:EstimateSnapshot};
 export type CalculationSnapshot=CostingSnapshot|EstimateSnapshot;
 export type CalculationVersion={readonly opId:string;readonly snapshot:CalculationSnapshot};

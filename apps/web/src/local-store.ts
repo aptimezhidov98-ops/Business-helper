@@ -1,3 +1,5 @@
+import {assertVerifiedDocumentLogos,verifyNewDocumentLogos} from './document-logo-verification.ts';
+import {appendDocumentTemplate,assertDocumentTemplateHistory,documentTemplate,type DocumentTemplate,type DocumentTemplateDraft} from '../../../packages/domain/src/document-template.ts';
 import { orderWorkflow,createWorkspace, initialState, PROFILES, validateSnapshot, type ProfileId, type WorkspaceState } from '../../../packages/domain/src/workspace.ts';
 
 import { createOrderStores,makeOrderStore,type LocalOrderStore } from './order-store.ts';
@@ -32,7 +34,7 @@ const KEY = 'current';
 const DRAFT_KEY = 'setup_draft';
 const journalKey = (revision: number) => 'journal:' + String(revision).padStart(16,'0');
 // Material confirmations retire v7 writers. No rows or stores are rewritten.
-const DB_VERSION = 12; // Estimate versions are not understood by v11 writers; no rows or stores are rewritten.
+const DB_VERSION = 13; // Document-template history is not understood by v12 writers; no rows or stores are rewritten.
 const initialRecord = (): StateRecord => ({ revision: 0, state: initialState() });
 function validateRecord(value: unknown): StateRecord {
   if (typeof value !== 'object' || value === null || !('revision' in value) || !('state' in value) ||
@@ -66,6 +68,7 @@ export interface LocalStore extends LocalOrderStore,LocalDirectoryStore,LocalSto
   readJournal(): Promise<JournalEntry[]>;
   createFromDraft(id:string,expected:SetupDraft):Promise<StateRecord>;
   readState(): Promise<StateRecord>;
+  saveLocalDocumentTemplate(expected:DocumentTemplate,draft:DocumentTemplateDraft):Promise<StateRecord>;
   updateState(change: (state: WorkspaceState) => WorkspaceState): Promise<StateRecord>;
   replaceState(expectedRevision: number, proposed: WorkspaceState): Promise<StateRecord>;
   exportBackup(): Promise<SettingsBackup>;
@@ -134,7 +137,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
   db.onversionchange = close;
 
   // Critical: report success only after the transaction commits, not when put() succeeds.
-  function run(write: boolean, change?: (value: StateRecord) => WorkspaceState, expectedDraft?:SetupDraft): Promise<StateRecord> {
+  function run(write: boolean, change?: (value: StateRecord) => WorkspaceState, expectedDraft?:SetupDraft,templateRestore=false): Promise<StateRecord> {
     return new Promise((resolve, reject) => {
       if (closed) { reject(new Error('Локальная база закрыта или обновлена. Откройте приложение снова.')); return; }
       const tx = db.transaction(STORE, write ? 'readwrite' : 'readonly');
@@ -150,6 +153,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
         if (!write || !change) { result = current; return; }
         const state = validateSnapshot(change(current));
         if(current.state.workspace&&state.workspace?.id!==current.state.workspace.id)throw new Error('Нельзя заменить идентификатор действующего бизнеса.');
+        assertDocumentTemplateHistory(current.state.workspace?.documentTemplates,state.workspace?.documentTemplates,templateRestore);
         if (current.revision === Number.MAX_SAFE_INTEGER) throw new Error('Достигнут предел версий.');
         result = { revision: current.revision + 1, state };
         // The state, revision journal and removal of a completed setup draft commit together.
@@ -177,7 +181,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
       if (restore && current.state.workspace && current.state.workspace.id !== validated.workspace?.id)
         throw new Error('Резервная копия другого бизнеса. Текущие данные сохранены.');
       return validated;
-    });
+    },undefined,restore);
   }
   function readDraft(): Promise<SetupDraft|null> {
     return new Promise((resolve,reject) => {
@@ -231,7 +235,7 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
   };
   const readWorkspaceId=(raw:unknown)=>readWorkspace(raw).id;
   const fullBackup=makeFullBackupStore(db,()=>closed,()=>generation,value=>{generation=value;});
-  const orderStore=makeOrderStore(db,raw=>{const workspace=readWorkspace(raw);return {businessId:workspace.id,businessName:workspace.name,workflow:orderWorkflow(workspace)};},()=>closed,guard,fullBackup.stockOrderAccess);
+  const orderStore=makeOrderStore(db,raw=>{const record=raw===undefined?initialRecord():validateRecord(raw),workspace=record.state.workspace;if(!workspace)throw new Error('Сначала создайте бизнес.');return {businessId:workspace.id,businessName:workspace.name,workspaceRevision:record.revision,workflow:orderWorkflow(workspace),...(workspace.documentTemplates?{documentTemplate:documentTemplate(workspace)}:{})};},()=>closed,guard,fullBackup.stockOrderAccess);
   const directoryStore=makeDirectoryStore(db,readWorkspaceId,()=>closed,guard,()=>generation,fullBackup.replacementAccess);
   function exportBackup():Promise<SettingsBackup>;
   function exportBackup(version:2):Promise<FullBackupV2>;
@@ -261,6 +265,14 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
     }
     return {formatVersion:1,state:(await run(false)).state};
   }
+  async function verifiedImport(value:LocalBackup){
+    const beforeGeneration=generation,current=await run(false),previous=current.state.workspace?.documentTemplates,next=value.state.workspace?.documentTemplates;
+    if(current.state.workspace&&current.state.workspace.id!==value.state.workspace?.id)throw new Error('Это копия другого бизнеса. Текущие данные сохранены.');
+    assertDocumentTemplateHistory(previous,next,true);
+    const proof=await verifyNewDocumentLogos(previous,next);
+    if(generation!==beforeGeneration)throw new RestoreGenerationError();
+    return proof;
+  }
   return {
     ...orderStore,...directoryStore,completeLocalQuickSale:fullBackup.completeLocalQuickSale,
     previewLocalCostingApplication:fullBackup.previewLocalCostingApplication,applyLocalCostingToCatalog:fullBackup.applyLocalCostingToCatalog,readLocalCatalogCosting:fullBackup.readLocalCatalogCosting,
@@ -269,24 +281,37 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
     saveSetupDraft:saveDraft, readSetupDraft:readDraft, readJournal,
     createFromDraft:(id,expected)=>run(true,current=>createWorkspace(current.state,id,expected.name,expected.profile),validateDraft(expected)),
     readState: () => run(false),
+    saveLocalDocumentTemplate:async (expected,draft)=>{
+      const pinnedTemplate=structuredClone(expected),pinnedDraft=structuredClone(draft),beforeGeneration=generation;
+      const current=await run(false),workspace=current.state.workspace;if(!workspace)throw new Error('Сначала создайте бизнес.');
+      const profile=appendDocumentTemplate(workspace,pinnedTemplate,pinnedDraft),proof=await verifyNewDocumentLogos(workspace.documentTemplates,profile);
+      if(generation!==beforeGeneration)throw new RestoreGenerationError();
+      return fullBackup.saveLocalDocumentTemplate(pinnedTemplate,pinnedDraft,current.revision,proof);
+    },
     updateState: change => run(true, current => change(current.state)),
     replaceState: (expected, proposed) => replace(expected, proposed),
     exportBackup,
     previewBackup:async input=>{
-      const value=validateBackup(input);
-      if(value.formatVersion!==1)return fullBackup.previewFullBackup(value);
+      const validated=validateBackup(input),value=validated.state.workspace?.documentTemplates?structuredClone(validated):validated;
+      const verified=value.state.workspace?.documentTemplates?await verifiedImport(value):null;
+      if(value.formatVersion!==1)return fullBackup.previewFullBackup(value,verified??[]);
       const current=await run(false);
       if(current.state.workspace&&current.state.workspace.id!==value.state.workspace?.id)throw new Error('Это копия другого бизнеса. Текущие данные сохранены.');
+      assertDocumentTemplateHistory(current.state.workspace?.documentTemplates,value.state.workspace?.documentTemplates,true);
+      assertVerifiedDocumentLogos(current.state.workspace?.documentTemplates,value.state.workspace?.documentTemplates,verified??[]);
       return {value,revision:current.revision,counts:null,currentCounts:null,currentToken:null,sourceToken:JSON.stringify(value)};
     },
     restoreBackup: async (input, expected) => {
-      const value=validateBackup(input);
+      const validated=validateBackup(input),value=validated.state.workspace?.documentTemplates?structuredClone(validated):validated;
       if(value.formatVersion!==1){
         if(typeof expected==='number')throw new Error('Сначала проверьте полную копию.');
-        return fullBackup.restoreFullBackup(value,expected);
+        const pinned={...expected},verified=value.state.workspace?.documentTemplates?await verifiedImport(value):null;
+        return fullBackup.restoreFullBackup(value,pinned,verified??[]);
       }
       if(typeof expected!=='number'&&expected.sourceToken!==JSON.stringify(value))throw new Error('Копия изменилась после предпросмотра.');
-      return replace(typeof expected==='number'?expected:expected.revision,value.state,true);
+      const expectedRevision=typeof expected==='number'?expected:expected.revision;
+      if(value.state.workspace?.documentTemplates){const proof=await verifiedImport(value);return fullBackup.restoreSettingsWithDocumentTemplate(value.state,expectedRevision,proof);}
+      return replace(expectedRevision,value.state,true);
     },
     readRestoreReserve:fullBackup.readRestoreReserve,
     close,
