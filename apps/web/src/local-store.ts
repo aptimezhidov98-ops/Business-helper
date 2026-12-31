@@ -1,3 +1,4 @@
+import type {PaymentMetadata} from '../../../packages/domain/src/payment-reference.ts';
 import {createCashStore} from './cash-store.ts';
 import type {CashCommand,CashJournal,CashMovement} from '../../../packages/domain/src/cash.ts';
 import type {StockOpeningPlan,StockOpeningResult} from './stock-opening-import.ts';
@@ -40,7 +41,7 @@ const KEY = 'current';
 const DRAFT_KEY = 'setup_draft';
 const journalKey = (revision: number) => 'journal:' + String(revision).padStart(16,'0');
 // Material confirmations retire v7 writers. No rows or stores are rewritten.
-const DB_VERSION = 15; // Manual cash journal retires v14 writers; existing rows are not rewritten.
+const DB_VERSION = 16; // Payment references retire v15 writers; existing rows are not rewritten.
 const initialRecord = (): StateRecord => ({ revision: 0, state: initialState() });
 function validateRecord(value: unknown): StateRecord {
   if (typeof value !== 'object' || value === null || !('revision' in value) || !('state' in value) ||
@@ -68,7 +69,7 @@ function validateDraft(value: unknown): SetupDraft {
   return { name:value.name,profile:value.profile as ProfileId };
 }
 export interface LocalStore extends LocalOrderStore,LocalDirectoryStore,LocalStockStore,LocalCostingStore {
-  completeLocalQuickSale(input:import('../../../packages/domain/src/orders.ts').OrderInput,opId:string,received:number):Promise<import('../../../packages/domain/src/orders.ts').Order>;
+  completeLocalQuickSale(input:import('../../../packages/domain/src/orders.ts').OrderInput,opId:string,received:number,payment?:PaymentMetadata):Promise<import('../../../packages/domain/src/orders.ts').Order>;
   saveSetupDraft(draft: Partial<SetupDraft>): Promise<void>;
   readSetupDraft(): Promise<SetupDraft | null>;
   readJournal(): Promise<JournalEntry[]>;

@@ -1,9 +1,9 @@
 import {nonNegativeInteger,positiveInteger} from './money.ts';
+import {DEFAULT_CASH_ACCOUNT as DEFAULT_ACCOUNT,cashDate as date,cashLine as line,cashMethod as method,cashAccountName,cashAccountKey as accountKey,type CashMethod} from './payment-reference.ts';
+export {CASH_METHODS,type CashMethod} from './payment-reference.ts';
 
 // These are local, explicitly recorded movements outside orders. They
 // are not a bank balance, a profit calculation or a copy of order payments.
-export const CASH_METHODS={cash:'Наличные',card:'Карта',bank_transfer:'Безналичный перевод',other:'Другое'} as const;
-export type CashMethod=keyof typeof CASH_METHODS;
 type CashBase={readonly date:string;readonly note:string};
 export type CashAction=CashBase&(
  {readonly kind:'income'|'expense';readonly amount:number;readonly account:string;readonly method:CashMethod;readonly category:string;readonly source:string}
@@ -14,27 +14,16 @@ export type CashCommand={readonly businessId:string;readonly opId:string;readonl
 export type CashMovement={readonly formatVersion:1;readonly businessId:string;readonly id:string;readonly revision:number;readonly sourceGeneration:number;readonly action:CashAction};
 export type CashTotals={readonly income:number;readonly expense:number;readonly net:number;readonly transfers:number;readonly accounts:readonly {readonly name:string;readonly net:number}[];readonly reversedIds:readonly string[]};
 export type CashJournal={readonly businessId:string;readonly generation:number;readonly revision:number;readonly rows:readonly CashMovement[];readonly totals:CashTotals};
-const DEFAULT_ACCOUNT='Касса';
 const invalid=()=>new Error('Некорректная запись денежных движений.');
 const tooLarge=()=>new Error('Итог денежных движений превышает допустимый предел.');
 export class CashConflictError extends Error{constructor(){super('Журнал или рабочее пространство изменились. Проверьте актуальные записи.');this.name='CashConflictError';}}
 const exact=(value:unknown,keys:readonly string[]):value is Record<string,unknown>=>typeof value==='object'&&value!==null&&!Array.isArray(value)&&Object.keys(value).length===keys.length&&keys.every(key=>Object.hasOwn(value,key));
 function id(value:unknown):string{if(typeof value!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(value))throw invalid();return value;}
-function date(value:unknown):string{
- if(typeof value!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(value)||value.startsWith('0000'))throw new Error('Укажите фактическую дату движения.');
- const parsed=new Date(value+'T00:00:00.000Z');if(!Number.isFinite(parsed.getTime())||parsed.toISOString().slice(0,10)!==value)throw new Error('Некорректная дата движения.');return value;
-}
-function line(value:unknown,max:number,required:boolean):string{
- if(typeof value!=='string'||/[\u0000-\u001f]/u.test(value)||value.length>max)throw invalid();
- const text=value.trim().replace(/\s+/gu,' ');if(required&&!text)throw invalid();return text;
-}
 function note(value:unknown):string{
  if(typeof value!=='string'||value.length>2000||/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/u.test(value))throw invalid();return value.replace(/\r\n?/g,'\n').trim();
 }
-function method(value:unknown):CashMethod{if(typeof value!=='string'||!Object.hasOwn(CASH_METHODS,value))throw invalid();return value as CashMethod;}
-const accountKey=(s:string)=>s.toLocaleLowerCase('ru-RU');
 function account(value:unknown,aliases:Map<string,string>):string{
- const label=line(value,100,true),key=accountKey(label),existing=aliases.get(key);if(existing)return existing;aliases.set(key,label);return label;
+ const label=cashAccountName(value),key=accountKey(label),existing=aliases.get(key);if(existing)return existing;aliases.set(key,label);return label;
 }
 function aliasMap(rows:readonly CashMovement[]):Map<string,string>{
  const aliases=new Map([[accountKey(DEFAULT_ACCOUNT),DEFAULT_ACCOUNT]]);

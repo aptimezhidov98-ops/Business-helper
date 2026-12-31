@@ -1,3 +1,4 @@
+import {normalizePaymentMetadata,type PaymentMetadata} from './payment-reference.ts';
 import {normalizeOrderStage,type OrderStage} from './workspace.ts';
 import { lineAmount, nonNegativeInteger, positiveInteger, sumIntegers } from './money.ts';
 import type { ClientSnapshot } from './clients.ts';
@@ -19,13 +20,13 @@ export type OrderLineInput = {
 };
 export type OrderLine = Omit<OrderLineInput,'catalogSnapshot'> & {readonly catalogSnapshot?:CatalogLineSnapshot;readonly fulfilledMilli:number;readonly cancelledMilli:number;readonly manufacturedMilli?:number;readonly unmadeCancelledMilli?:number};
 export type OrderStatus='draft'|'confirmed'|'in_progress'|'completed'|'cancelled'|'partially_completed';
-export type PaymentEntry={readonly operationId:string;readonly kind:'received'|'refunded';readonly amount:number};
+export type PaymentEntry={readonly operationId:string;readonly kind:'received'|'refunded';readonly amount:number;readonly payment?:PaymentMetadata};
 export type OrderDetails={readonly title:string;readonly dueDate:string|null;readonly notes:string;readonly clientId:string|null;readonly clientSnapshot?:ClientSnapshot|null};
 type StoredDetails=Omit<OrderDetails,'clientSnapshot'>&{readonly clientSnapshot?:ClientSnapshot};
 export type ArchiveObligations={readonly remainingDue:number|null;readonly refundDue:number|null};
 export type OrderAction=
  | {readonly type:'confirm';readonly materialPlan?:MaterialPlan;readonly prepayment?:PrepaymentConfirmation}
- | {readonly type:'receive'|'refund';readonly amount:number}
+ | {readonly type:'receive'|'refund';readonly amount:number;readonly payment?:PaymentMetadata}
  | {readonly type:'fulfill_line'|'cancel_line'|'manufacture_line';readonly lineId:string;readonly quantityMilli:number;readonly material?:MaterialMovement}
  | {readonly type:'cancel_all';readonly material?:MaterialMovement}
  | {readonly type:'set_price';readonly lineId:string;readonly unitPrice:number|null}
@@ -181,10 +182,11 @@ export function archiveObligations(order:Order):ArchiveObligations|null{
  return remainingDue===0&&refundDue===0?null:{remainingDue,refundDue};
 }
 export function normalizeOrderAction(action:OrderAction):OrderAction{
+ if(action.type!=='receive'&&action.type!=='refund'&&Object.hasOwn(action,'payment'))throw new Error('Реквизиты допустимы только для фактической оплаты или возврата.');
  switch(action.type){
   case 'confirm':return {type:action.type,...(action.materialPlan!==undefined?{materialPlan:normalizeMaterialPlan(action.materialPlan)}:{}),...(action.prepayment!==undefined?{prepayment:normalizePrepaymentConfirmation(action.prepayment)}:{})};
   case 'cancel_all':return {type:action.type,...(action.material!==undefined?{material:normalizeMaterialMovement(action.material)}:{})};
-  case 'receive':case 'refund':return {type:action.type,amount:positiveInteger(action.amount,'Сумма')};
+  case 'receive':case 'refund':return {type:action.type,amount:positiveInteger(action.amount,'Сумма'),...(Object.hasOwn(action,'payment')?{payment:normalizePaymentMetadata(action.payment)}:{})};
   case 'fulfill_line':case 'cancel_line':case 'manufacture_line':return {type:action.type,lineId:checkedId(action.lineId,'позиция'),quantityMilli:positiveInteger(action.quantityMilli,'Количество'),...(action.material!==undefined?{material:normalizeMaterialMovement(action.material)}:{})};
   case 'set_price':return {type:action.type,lineId:checkedId(action.lineId,'позиция'),unitPrice:optionalMoney(action.unitPrice,'Цена')};
   case 'set_archived':{
@@ -204,7 +206,7 @@ function fingerprintNormalized(normalized:OrderAction):string{
  switch(normalized.type){
   case 'confirm':return JSON.stringify([normalized.type,...(normalized.materialPlan===undefined?[]:[normalized.materialPlan]),...(normalized.prepayment===undefined?[]:[['prepayment_v1',normalized.prepayment]])]);
   case 'cancel_all':return JSON.stringify(normalized.material===undefined?[normalized.type]:[normalized.type,normalized.material]);
-  case 'receive':case 'refund':return JSON.stringify([normalized.type,normalized.amount]);
+  case 'receive':case 'refund':return JSON.stringify([normalized.type,normalized.amount,...(normalized.payment?[['payment_v1',normalized.payment]]:[])]);
   case 'fulfill_line':case 'cancel_line':case 'manufacture_line':return JSON.stringify(normalized.material===undefined?[normalized.type,normalized.lineId,normalized.quantityMilli]:[normalized.type,normalized.lineId,normalized.quantityMilli,normalized.material]);
   case 'set_price':return JSON.stringify([normalized.type,normalized.lineId,normalized.unitPrice]);
   case 'set_archived':return JSON.stringify(normalized.acknowledgedObligations===undefined?[normalized.type,normalized.archived]:[normalized.type,normalized.archived,normalized.acknowledgedObligations]);
@@ -240,7 +242,7 @@ export function applyOrderCommand(order:Order,command:OrderCommand):Order{
  const action=normalizeOrderAction(command.action),key=fingerprintNormalized(action);
  const previous=order.operations.find(o=>o.id===opId);
  if(previous){
-  if(previous.fingerprint!==key)throw new Error('Идентификатор операции уже занят другими данными.');
+  if(previous.fingerprint!==key||((action.type==='receive'||action.type==='refund')&&action.payment&&previous.revision!==command.expectedRevision+1))throw new Error('Идентификатор операции уже занят другими данными.');
   return order;
  }
  if(command.expectedRevision!==order.revision)throw new Error('Версия заказа изменилась. Проверьте текущие данные.');
@@ -273,7 +275,7 @@ export function applyOrderCommand(order:Order,command:OrderCommand):Order{
    const amount=positiveInteger(action.amount,'Сумма');
    const limit=action.type==='receive'?s.remainingDue!:s.refundDue!;
    if(amount>limit)throw new Error('Сумма превышает задолженность или обязательство возврата.');
-   payments=[...payments,{operationId:opId,kind:action.type==='receive'?'received':'refunded',amount}];
+   payments=[...payments,{operationId:opId,kind:action.type==='receive'?'received':'refunded',amount,...(action.payment?{payment:action.payment}:{})}];
    break;
   }
   case 'fulfill_line':case 'cancel_line':case 'manufacture_line':

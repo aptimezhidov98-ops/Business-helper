@@ -104,7 +104,7 @@ function sameArchiveValue(value:unknown,wanted:unknown):boolean{
  return value===wanted;
 }
 function archiveEvent(value:unknown):boolean{
- if(!archiveObject(value,['businessId','orderId','opId','expectedRevision','action'],['stock'])||!archiveObject(value.action,['type'],['amount','lineId','quantityMilli','unitPrice','title','dueDate','notes','clientId','clientSnapshot','lines','materialPlan','material','archived','acknowledgedObligations','stage','prepayment']))return false;
+ if(!archiveObject(value,['businessId','orderId','opId','expectedRevision','action'],['stock'])||!archiveObject(value.action,['type'],['amount','lineId','quantityMilli','unitPrice','title','dueDate','notes','clientId','clientSnapshot','lines','materialPlan','material','archived','acknowledgedObligations','stage','prepayment','payment']))return false;
  const normalized=normalizeOrderAction(value.action as OrderAction);
  return sameArchiveValue(value.action,normalized);
 }
@@ -312,7 +312,12 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
     }));
    });
   }),
-  applyLocalOrder:command=>run<Order>(true,(ctx,finish)=>{
+  applyLocalOrder:async original=>{
+   // A submitted receipt/refund keeps its exact operation and references even
+   // if the caller changes an input object while IndexedDB is opening.
+   const payment=original?.action?.type==='receive'||original?.action?.type==='refund',command=payment?structuredClone(original):original;
+   const checkArchive=payment&&Object.hasOwn(command.action,'payment');
+   return run<Order>(true,(ctx,finish)=>{
    if(command.businessId!==ctx.businessId)throw new Error('Операция относится к другому бизнесу.');
    const orderId=id(command.orderId),opId=id(command.opId),action=normalizeOrderAction(command.action);
    if(action.type==='confirm'&&action.prepayment?.kind==='quick_sale')throw new Error('Быстрая продажа выполняется отдельной операцией.');
@@ -329,7 +334,7 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
      const {record,order,scope}=existing,next=applyOrderCommand(order,normalized);
      const v2=action.type==='confirm'?action.materialPlan!==undefined:order.materialPlan!==undefined&&['manufacture_line','fulfill_line','cancel_line','cancel_all'].includes(action.type);
      const hasStockEffect=v2||['fulfill_line','cancel_line','cancel_all'].includes(action.type)&&scope?.some(line=>line.mode==='tracked');
-     if(hasStockEffect&&!stockAccess)throw integrityError();
+     if((hasStockEffect||checkArchive)&&!stockAccess)throw integrityError();
      const withStock=stockAccess&&(action.type==='confirm'||hasStockEffect);
      const needed={record,order,next,scope,command:normalized,receipt,repeated};
      function commit(value:OrderStockCommit|null){
@@ -348,12 +353,13 @@ export function makeOrderStore(db:IDBDatabase,readWorkspaceIdentity:(raw:unknown
      if(next===order)throw integrityError();
      if(action.type==='set_work_stage')attestOrderStage(ctx,action.stage);
      attestNewSources(ctx,order,next,()=>{
-      if(withStock)stockAccess!.coordinate(ctx.transaction,ctx.read,{...needed,receipt:{...receipt,revision:next.revision}},commit);
+      if(withStock||checkArchive)stockAccess!.coordinate(ctx.transaction,ctx.read,{...needed,receipt:{...receipt,revision:next.revision}},commit);
       else commit(appendOrderEvent(record,normalized,{...receipt,revision:next.revision}));
      });
     }));
    });
-  },['confirm','manufacture_line','fulfill_line','cancel_line','cancel_all'].includes(command?.action?.type)),
+  },checkArchive||['confirm','manufacture_line','fulfill_line','cancel_line','cancel_all'].includes(command?.action?.type));
+  },
   readLocalOrder:orderId=>run<Order|null>(false,(ctx,finish)=>readEnvelope(ctx,id(orderId),value=>finish(value?.order??null))),
   // Same readonly workspace/order/receipt transaction: the seller is independently current, not inferred from order revision.
   readLocalOrderDocumentSnapshot:orderId=>run<OrderDocumentSnapshot>(false,(ctx,finish)=>{

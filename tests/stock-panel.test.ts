@@ -379,9 +379,9 @@ test('actual quick sale requires explicit cash choice; partial amount, cancel, f
   const retired=find('form');click(button('Назад'));submit(retired);assert.equal(calls,0);assert.deepEqual(await real.exportBackup(3),before);
   await open();submit(retired);assert.equal(calls,0);
   payment('partial');amount('4,00');submit(find('form'));submit(find('form'));await until(()=>has('Продажа сохранена')&&has('Позиции заказа'));assert.equal(calls,1);
-  click(button('К списку'));await open();payment('full');assert.ok(has('Получено: 10,00 ₽'));submit(find('form'));await until(()=>has('Продажа сохранена')&&has('Позиции заказа'));
-  click(button('К списку'));await open();payment('none');assert.ok(has('Осталось получить: 10,00 ₽'));submit(find('form'));await until(()=>has('Продажа сохранена')&&has('Позиции заказа'));
-  const orders=await real.listLocalOrders();assert.equal(calls,3);assert.equal(orders.length,3);assert.ok(orders.every(o=>o.clientId===null&&o.status==='completed'&&o.lines[0].fulfilledMilli===1000));assert.deepEqual(orders.map(o=>o.payments.reduce((sum,p)=>sum+p.amount,0)).sort((a,b)=>a-b),[0,400,1000]);assert.equal(stockSummary(v1Ledger((await real.readLocalStock('sku'))!)).physicalMilli,2000);
+  click(button('К списку'));await open();payment('full');assert.ok(has('Получено: 10,00 ₽'));change(find('input',p=>p['aria-label']==='Фактическая дата оплаты'),'');render();submit(find('form'));await until(()=>has('Продажа сохранена')&&has('Позиции заказа'));
+  click(button('К списку'));await open();payment('none');assert.ok(has('Осталось получить: 10,00 ₽'));assert.ok(!visible.some(n=>n.props['aria-label']==='Фактическая дата оплаты'));submit(find('form'));await until(()=>has('Продажа сохранена')&&has('Позиции заказа'));
+  const orders=await real.listLocalOrders();assert.equal(calls,3);assert.equal(orders.length,3);assert.ok(orders.every(o=>o.clientId===null&&o.status==='completed'&&o.lines[0].fulfilledMilli===1000));assert.deepEqual(orders.map(o=>o.payments.reduce((sum,p)=>sum+p.amount,0)).sort((a,b)=>a-b),[0,400,1000]);assert.ok(!Object.hasOwn(orders.find(o=>o.payments[0]?.amount===1000)!.payments[0],'payment'));assert.equal(stockSummary(v1Ledger((await real.readLocalStock('sku'))!)).physicalMilli,2000);
  }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
 });
 
@@ -399,10 +399,11 @@ test('quick sale UI shortage is editable, changing quantity clears cash choice; 
   const before=await real.exportBackup(3);submit(find('form'));await until(()=>has('Недостаточно физического резерва')&&!button('Подтвердить продажу').props.disabled);assert.equal(calls.length,1);assert.deepEqual(await real.exportBackup(3),before);
   change(find('input',p=>p.inputMode==='decimal'&&p.value==='2'),'1');render();assert.equal(find('select',p=>p['aria-label']==='Полученная оплата').props.value,'');assert.equal(button('Подтвердить продажу').props.disabled,true);
   change(find('select',p=>p['aria-label']==='Полученная оплата'),'full');render();
+  for(const [tag,label,value] of [['input','Фактическая дата оплаты','2027-01-02'],['select','Способ оплаты','card'],['input','Счёт оплаты','Банк'],['input','Источник оплаты','QA терминал']]){change(find(tag,p=>p['aria-label']===label),value);render();}
   const form=find('form');submit(form);submit(form);await until(()=>has('Проверьте сохранение быстрой продажи')&&has('Повторить ту же операцию'));assert.equal(calls.length,2);assert.equal(interaction.busy,true);
   const saved=await real.exportBackup(3);assert.equal(saved.orders.length,1);assert.equal(stockSummary(v1Ledger((await real.readLocalStock('sku'))!)).physicalMilli,0);
   click(button('Повторить ту же операцию'));await until(()=>has('Продажа сохранена')&&has('Позиции заказа'));
-  assert.equal(calls.length,3);assert.deepEqual(calls[1],calls[2]);assert.deepEqual(await real.exportBackup(3),saved);assert.equal(interaction.busy,false);
+  assert.equal(calls.length,3);assert.deepEqual(calls[1],calls[2]);assert.deepEqual(calls[1][3],{date:'2027-01-02',method:'card',source:'QA терминал',account:'Банк'});assert.deepEqual((await real.listLocalOrders())[0].payments[0].payment,calls[1][3]);assert.ok(has('2027-01-02')&&has('QA терминал')&&has('Банк'));assert.deepEqual(await real.exportBackup(3),saved);assert.equal(interaction.busy,false);
  }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
 });
 
@@ -793,4 +794,30 @@ test('actual StockPanel branded purchase preview and CSV/print pin current brand
   click(button('Список к закупке'));render();assert.match(text(preview()!.props.children),/Версия оформления: 2/);click(button('Печать'));await until(()=>host.frames[0]?.printCalls===1&&has('Печать запрошена'));assert.ok(host.frames[0].target.body.children.some(e=>e.tag==='img'&&e.complete));assert.match(host.text(host.frames[0].target.body),/К закупке: 3 шт\./);
   click(button('Скачать CSV'));await until(()=>downloads===1&&has('CSV сформирован'));const csv=await (blob as unknown as Blob).text();assert.match(csv,/"Версия оформления";2/);assert.match(csv,/"'=QA Закупка"/);assert.match(csv,/"'shared";"Крепёж";"Активная";"шт\.";8;5;3;100,00;800,00;300,00/);assert.deepEqual(await f.s.exportBackup(4),changed);
  }finally{host.releaseLogo();URL.createObjectURL=originalCreate;URL.revokeObjectURL=originalRevoke;for(const s of slots)s.cleanup?.();Reflect.deleteProperty(globalThis,'window');Reflect.deleteProperty(globalThis,'document');f.s.close();f.peer.close();}
+});
+
+
+test('actual order payment and refund forms keep optional factual metadata, exact review and legacy undated history',async()=>{
+ const OrdersPanel=await loadOrdersPanel(),real=await openLocalStore(new IDBFactory(),'payment-metadata-ui');await real.updateState(s=>createWorkspace(s,'biz','QA','universal'));
+ let order=await real.createLocalOrder({businessId:'biz',id:'order',title:'QA Оплата',lines:[{id:'one',label:'QA',unit:'service',quantityMilli:10000,unitPrice:10000,unitCost:10000}]},'create');
+ order=await real.applyLocalOrder({businessId:'biz',orderId:order.id,expectedRevision:order.revision,opId:'confirm',action:{type:'confirm'}});
+ order=await real.applyLocalOrder({businessId:'biz',orderId:order.id,expectedRevision:order.revision,opId:'legacy',action:{type:'receive',amount:10000}});
+ const before=await real.exportBackup(3);let calls:Parameters<LocalStore['applyLocalOrder']>[0][]=[],focus=()=>{};
+ store={...real,applyLocalOrder:async cmd=>{calls.push(structuredClone(cmd));const next=await real.applyLocalOrder(cmd);if(calls.length===1)throw Error('QA lost acknowledgment');return next;}};
+ Object.assign(globalThis,{window:{addEventListener(type:string,handler:()=>void){if(type==='focus')focus=handler;},removeEventListener(){},confirm(){return true;}}});slots=[];parentBusy=false;
+ component=()=>OrdersPanel({store,businessId:'biz',businessName:'QA',demo:false,demoEntries:[],parentBusy:false,isParentBusy:()=>parentBusy,onChanged(){},onWorkspaceChanged(){},onInteractionState:(dirty,busy)=>{interaction={dirty,busy};}});
+ const field=(tag:string,label:string,value:string)=>{change(find(tag,p=>p['aria-label']===label),value);render();};
+ try{
+  await until(()=>has('QA Оплата'));click(button('Подробнее'));await until(()=>has('Дата не указана')&&has('Записать полученную оплату'));
+  click(button('Записать полученную оплату'));render();change(find('input',p=>p.inputMode==='decimal'),'400');render();
+  field('input','Фактическая дата оплаты','2027-02-30');submit(find('form'));await until(()=>has('Некорректная дата'));assert.equal(calls.length,0);
+  field('input','Фактическая дата оплаты','2027-01-02');field('select','Способ оплаты','card');field('input','Счёт оплаты','Банк');field('input','Источник оплаты','QA терминал');
+  const stale=find('form');submit(stale);submit(stale);await until(()=>has('Проверьте сохранение')&&has('Сверить с базой'));assert.equal(calls.length,1);assert.equal(interaction.busy,true);
+  click(button('Сверить с базой'));await until(()=>has('Операция уже была сохранена')&&has('QA терминал'));assert.equal(calls.length,1);assert.equal(interaction.busy,false);assert.deepEqual((await real.readLocalOrder('order'))?.payments[1].payment,{date:'2027-01-02',method:'card',source:'QA терминал',account:'Банк'});
+  order=(await real.readLocalOrder('order'))!;for(const action of [{type:'fulfill_line',lineId:'one',quantityMilli:4000},{type:'cancel_all'}] as const)order=await real.applyLocalOrder({businessId:'biz',orderId:order.id,expectedRevision:order.revision,opId:'peer-'+order.revision,action});
+  focus();await until(()=>has('Записать возврат денег'));
+  click(button('Записать возврат денег'));render();field('input','Фактическая дата оплаты','');field('select','Способ оплаты','bank_transfer');field('input','Источник оплаты','QA возврат');
+  const current=find('form');submit(stale);assert.equal(calls.length,1);submit(current);await until(()=>has('QA возврат')&&has('Счёт не указан'));assert.equal(calls.length,2);
+  const actual=(await real.readLocalOrder('order'))!;assert.deepEqual(actual.payments[2].payment,{method:'bank_transfer',source:'QA возврат'});assert.equal(actual.payments[2].amount,10000);assert.equal((await real.readLocalCashJournal()).revision,0);const after=await real.exportBackup(3);assert.deepEqual(after.stockLedgers,before.stockLedgers);assert.deepEqual(after.cashMovements,before.cashMovements);assert.deepEqual(after.directoryRecords,before.directoryRecords);
+ }finally{for(const item of slots)item.cleanup?.();Reflect.deleteProperty(globalThis,'window');real.close();}
 });

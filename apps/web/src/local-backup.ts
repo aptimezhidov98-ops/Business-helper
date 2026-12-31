@@ -1,3 +1,4 @@
+import {normalizePaymentMetadata,type PaymentMetadata} from '../../../packages/domain/src/payment-reference.ts';
 import {CASH_STORE} from './cash-store.ts';
 import {validateCashJournal,assertCashHistory,cashTotals,planCashMovement,cashMovementReceipt,type CashCommand,type CashJournal,type CashMovement} from '../../../packages/domain/src/cash.ts';
 import {openingImportReceipt,projectStockOpening,stockOpeningPlanDigest,isStockOpeningOperationId,type StockOpeningPlan,type StockOpeningResult} from './stock-opening-import.ts';
@@ -299,7 +300,7 @@ function projectStockEvent({record,order,next:nextOrder,command,receipt}:Omit<Or
  return {...commit,ledgers};
 }
 type QuickSaleProjection={order:Order;record:null}|{order:Order;record:RecordEnvelope;receipts:Receipt[];ledgers:StockLedgerV2[]};
-function projectQuickSale(value:FullBackup,input:OrderInput,opId:string,received:number):QuickSaleProjection{
+function projectQuickSale(value:FullBackup,input:OrderInput,opId:string,received:number,metadata?:PaymentMetadata):QuickSaleProjection{
  const archive=withStock(value),businessId=archive.state.workspace?.id;
  if(input.businessId!==businessId)throw new Error('Продажа относится к другому бизнесу.');
  const {order:initial,record:creation,receipt:created}=prepareOrderCreation(input,opId);
@@ -308,6 +309,8 @@ function projectQuickSale(value:FullBackup,input:OrderInput,opId:string,received
  const total=orderSummary(initial).total;
  if(total===null)throw new Error('Укажите цену каждой позиции быстрой продажи.');
  nonNegativeInteger(received,'Полученная сумма');if(received>total)throw new Error('Полученная сумма превышает стоимость продажи.');
+ if(received===0&&metadata!==undefined)throw new Error('Реквизиты допустимы только для фактически полученной оплаты.');
+ const payment=metadata===undefined?undefined:normalizePaymentMetadata(metadata);
  // Deterministic sub-operation IDs are bounded by the existing ID format.
  // A configured advance is inapplicable to an already completed sale.
  // Keep legacy sub-event bytes when no prepayment rule exists.
@@ -315,7 +318,7 @@ function projectQuickSale(value:FullBackup,input:OrderInput,opId:string,received
  const paymentId=opId+'-qs-pay';
  const actions:{opId:string;action:OrderAction}[]=[{opId:opId+'-qs-confirm',action:{type:'confirm',...(quotePrepayment(initial)?{prepayment:{kind:'quick_sale' as const}}:{})}},
   ...initial.lines.map((l,i)=>({opId:opId+'-qs-line-'+i,action:{type:'fulfill_line' as const,lineId:l.id,quantityMilli:l.quantityMilli}})),
-  ...(received>0?[{opId:paymentId,action:{type:'receive' as const,amount:received}}]:[])];
+  ...(received>0?[{opId:paymentId,action:{type:'receive' as const,amount:received,...(payment?{payment}:{})}}]:[])];
  const commands=actions.map(({opId,action},expectedRevision):OrderCommand=>({businessId:initial.businessId,orderId:initial.id,opId,expectedRevision,action}));
  const receiptsById=new Map((archive.orderOperations as Receipt[]).map(row=>[row.opId,row]));
  const existing=archive.orders.find(row=>obj(row)&&row.orderId===initial.id) as RecordEnvelope|undefined;
@@ -447,9 +450,19 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    // The current snapshot is already validated in both directions. A retry
    // cannot heal or append a missing stock effect; inconsistencies fail closed.
    if(request.repeated){done(null);return;}
+   const {command,record,receipt}=request;
+   if((command.action.type==='receive'||command.action.type==='refund')&&command.action.payment){
+    // New reference fields must fit the exact restorable archive before the
+    // order and receipt commit. A payment never projects a stock effect,
+    // including for an order that has a material plan.
+    const commit=appendOrderEvent(record,command,receipt),archive=withStock(current.value);
+    const orders=archive.orders.map(row=>obj(row)&&row.orderId===record.orderId?commit.record:row);
+    compatibleSnapshot({...archive,orders,orderOperations:[...archive.orderOperations,commit.receipt]});
+    done(commit);return;
+   }
    const archive=withStock(current.value),catalog=catalogMap(archive.directoryRecords);
    const bySku=new Map(archive.stockLedgers.map(ledger=>[ledger.scope.catalogId,ledger]));
-   const {order,command}=request;
+   const {order}=request;
    const confirming=command.action.type==='confirm';
    const scope=confirming?chooseConfirmStockScope(order,catalog,archive.stockLedgers):request.scope;
    const plan=command.action.type==='confirm'?command.action.materialPlan:undefined;
@@ -513,11 +526,11 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
  }
  return {
   replacementAccess,stockOrderAccess,
-  async completeLocalQuickSale(original:OrderInput,opId:string,received:number){
-   const input=structuredClone(original);
+  async completeLocalQuickSale(original:OrderInput,opId:string,received:number,metadata?:PaymentMetadata){
+   const input=structuredClone(original),payment=structuredClone(metadata);
    return run<Order>(true,(tx,current,finish)=>{
     let projection:QuickSaleProjection;
-    try{projection=projectQuickSale(current.value,input,opId,received);}
+    try{projection=projectQuickSale(current.value,input,opId,received,payment);}
     catch(e){if(e instanceof OrderSourceConflictError)throw e;throw new QuickSaleRejectedError(e);}
     if(projection.record){
      tx.objectStore(ORDER_STORE).add(projection.record);

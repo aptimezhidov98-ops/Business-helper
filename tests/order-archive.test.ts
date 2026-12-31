@@ -87,7 +87,7 @@ test('existing V8 blocks incompatible writer; V15 opens byte-equivalent old rows
  await new Promise(resolve=>setTimeout(resolve,0));
  const accepted=await openLocalStore(target,'upgrade');
  try{
-  const raw=await rawAll(target,'upgrade');try{assert.equal(raw.version,15);const currentNames=Array.from(raw.objectStoreNames),currentRows=await snapshot(raw);assert.deepEqual(currentNames.filter(n=>n!=='saved_documents'&&n!=='cash_movements'),names);assert.deepEqual(currentRows.filter((_,i)=>currentNames[i]!=='saved_documents'&&currentNames[i]!=='cash_movements'),rows);assert.deepEqual(currentRows[currentNames.indexOf('saved_documents')],[]);assert.deepEqual(currentRows[currentNames.indexOf('cash_movements')],[]);}finally{raw.close();}
+  const raw=await rawAll(target,'upgrade');try{assert.equal(raw.version,16);const currentNames=Array.from(raw.objectStoreNames),currentRows=await snapshot(raw);assert.deepEqual(currentNames.filter(n=>n!=='saved_documents'&&n!=='cash_movements'),names);assert.deepEqual(currentRows.filter((_,i)=>currentNames[i]!=='saved_documents'&&currentNames[i]!=='cash_movements'),rows);assert.deepEqual(currentRows[currentNames.indexOf('saved_documents')],[]);assert.deepEqual(currentRows[currentNames.indexOf('cash_movements')],[]);}finally{raw.close();}
   await assert.rejects(rawAll(target,'upgrade',8),/version/i);assert.deepEqual(await accepted.exportBackup(3),before);assert.deepEqual(await accepted.readLocalOrder(sale.id),sale);
   const archivedOrder=await accepted.applyLocalOrder(archived(sale,'archive'));assert.equal(archivedOrder.archived,true);
   const rollback=await rawV8(new IDBFactory(),'rollback',before);try{assert.equal(rollback.version,8);assert.deepEqual(await snapshot(rollback),rows);}finally{rollback.close();}

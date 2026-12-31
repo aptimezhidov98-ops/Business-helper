@@ -1,3 +1,4 @@
+import {CASH_METHODS,normalizePaymentMetadata,type CashMethod,type PaymentMetadata} from '../../../packages/domain/src/payment-reference.ts';
 import type {DocumentTemplate} from '../../../packages/domain/src/document-template.ts';
 import { useEffect,useLayoutEffect,useRef,useState,type FormEvent } from 'react';
 import {orderWorkflow,initialOrderStage,sameOrderStage,type OrderWorkflow,type OrderStage,type OrderBoardGrouping} from '../../../packages/domain/src/workspace.ts';
@@ -8,7 +9,7 @@ import {demandQuantityDisplay,type DemandAmount,type DemandSource,type Unresolve
 import {approveMaterialPlan,materialProductionNorm,prepareMaterialMovement} from './material-order.ts';
 import {unmade,ready} from '../../../packages/domain/src/order-material.ts';
 import { formatMoney,parseMoney,parseQuantity } from '../../../packages/domain/src/money.ts';
-import { captureOrderIntent,commandFromIntent,createOrderPreview,displayAmount,filterOrders,formFromOrder,repeatOrderForm,recentCatalogItems,formatQuantity,makeEditConflict,resolveOrderEdit,makeLineForm,makeOrderForm,orderBoard,workflowBoard,workStageCaption,ORDER_STATUSES,STATUS_LABEL,selectOrderClient,clearOrderClient,selectCatalogLine,detachCatalogLine,orderEditAction,captureOrderCreation,affectedCatalogLineIds,type OrderCreationAttempt,ORDER_CHANNEL,UNITS,type LineForm,type OrderFilter,type OrderForm,type OrderIntent,type OrderEditConflict } from './order-view.ts';
+import { captureOrderIntent,commandFromIntent,createOrderPreview,localOrderDate,displayAmount,filterOrders,formFromOrder,repeatOrderForm,recentCatalogItems,formatQuantity,makeEditConflict,resolveOrderEdit,makeLineForm,makeOrderForm,orderBoard,workflowBoard,workStageCaption,ORDER_STATUSES,STATUS_LABEL,selectOrderClient,clearOrderClient,selectCatalogLine,detachCatalogLine,orderEditAction,captureOrderCreation,affectedCatalogLineIds,type OrderCreationAttempt,ORDER_CHANNEL,UNITS,type LineForm,type OrderFilter,type OrderForm,type OrderIntent,type OrderEditConflict } from './order-view.ts';
 import {QuickSaleRejectedError,type LocalStore} from './local-store.ts';
 import { OrderDocuments } from './OrderDocuments.tsx';
 
@@ -20,17 +21,31 @@ import {capturePhysicalReturn,preparePhysicalReturn,stockReceiptStatus,stockRetu
 import type {StockReturnCommand} from './stock-store.ts';
 
 export {ORDER_CHANNEL};
-type ActionForm={kind:'receive'|'refund'|'fulfill_line'|'cancel_line'|'cancel_all'|'set_price'|'manufacture_line'|'confirm_materials'|'confirm_prepayment';lineId?:string;value:string;intent:OrderIntent;materialSnapshot?:OrderStockSnapshot;entries?:Readonly<Record<string,string>>;prepayment?:PrepaymentQuote;prepaymentDue?:string};
+type ActionForm={kind:'receive'|'refund'|'fulfill_line'|'cancel_line'|'cancel_all'|'set_price'|'manufacture_line'|'confirm_materials'|'confirm_prepayment';lineId?:string;value:string;intent:OrderIntent;materialSnapshot?:OrderStockSnapshot;entries?:Readonly<Record<string,string>>;prepayment?:PrepaymentQuote;prepaymentDue?:string;payment?:PaymentDraft};
 type RepeatReview=Omit<ReturnType<typeof repeatOrderForm>,'form'>;
 type PaymentChoice=''|'full'|'partial'|'none';
-type QuickPayment={choice:PaymentChoice;amount:string};
-const emptyPayment=():QuickPayment=>({choice:'',amount:''});
+type PaymentDraft={date:string;method:CashMethod|'';source:string;account:string};
+const emptyPaymentDetails=():PaymentDraft=>({date:localOrderDate(),method:'',source:'',account:''});
+type QuickPayment={choice:PaymentChoice;amount:string;payment:PaymentDraft};
+const emptyPayment=():QuickPayment=>({choice:'',amount:'',payment:emptyPaymentDetails()});
+function paymentMetadata(draft:PaymentDraft):PaymentMetadata|undefined{
+ const fields={...(draft.date?{date:draft.date}:{}),...(draft.method?{method:draft.method}:{}),...(draft.source.trim()?{source:draft.source}:{}),...(draft.account.trim()?{account:draft.account}:{})};
+ return Object.keys(fields).length?normalizePaymentMetadata(fields):undefined;
+}
+function paymentFields(draft:PaymentDraft,disabled:boolean,change:(patch:Partial<PaymentDraft>)=>void){return <>
+ <p className="muted">Уточните реквизиты движения. Дату можно изменить или оставить пустой; пустые поля означают, что сведения не указаны.</p>
+ <label>Фактическая дата оплаты / возврата (необязательно)<input aria-label="Фактическая дата оплаты" type="date" disabled={disabled} value={draft.date} onChange={e=>change({date:e.target.value})}/></label>
+ <label>Способ оплаты<select aria-label="Способ оплаты" value={draft.method} disabled={disabled} onChange={e=>change({method:e.target.value as PaymentDraft['method']})}><option value="">Не указан</option>{Object.entries(CASH_METHODS).map(([v,t])=><option key={v} value={v}>{t}</option>)}</select></label>
+ <label>Счёт (необязательно)<input aria-label="Счёт оплаты" placeholder="Например, Касса" maxLength={100} disabled={disabled} value={draft.account} onChange={e=>change({account:e.target.value})}/></label>
+ <label>Источник / получатель (необязательно)<input aria-label="Источник оплаты" maxLength={200} disabled={disabled} value={draft.source} onChange={e=>change({source:e.target.value})}/></label>
+ </>;}
+function paymentCaption(payment:PaymentMetadata|undefined){return [payment?.date??'Дата не указана',payment?.method?CASH_METHODS[payment.method]:'Способ не указан',payment?.account??'Счёт не указан',...(payment?.source?[payment.source]:[])].join(' · ');}
 function quickReceived(payment:QuickPayment,total:number|null):number|null{
  if(total===null||payment.choice==='')return null;
  if(payment.choice==='none')return 0;if(payment.choice==='full')return total;if(payment.choice!=='partial')return null;
  try{const value=parseMoney(payment.amount);return value>0&&value<total?value:null;}catch{return null;}
 }
-type CreateAttempt=OrderCreationAttempt&{readonly received?:number;readonly automaticStage?:OrderStage|null};
+type CreateAttempt=OrderCreationAttempt&{readonly received?:number;readonly payment?:PaymentMetadata;readonly automaticStage?:OrderStage|null};
 type WorkflowEdit={base:OrderWorkflow;draft:OrderWorkflow};
 type Editing={form:OrderForm;existing:Order|null;detailsOnly:boolean;repeat?:RepeatReview;quick?:QuickPayment;automaticStage?:OrderStage|null};
 function initialStageChanged(edit:Editing,workflow:OrderWorkflow):boolean{
@@ -242,7 +257,7 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
     const stock=await store.readLocalOrderStockSnapshot(actual.id);if(!scopeCurrent())return;if(!stock||stock.orderRevision!==actual.revision)throw new Error('Складские движения и актуальная версия заказа не подтверждены.');
    }
    const op=actual.operations.find(x=>x.id===failedCommand.opId);
-   if(op&&op.fingerprint!==orderActionFingerprint(failedCommand.action))throw new Error('Найдена другая операция с тем же идентификатором.');
+   if(op&&(op.fingerprint!==orderActionFingerprint(failedCommand.action)||((failedCommand.action.type==='receive'||failedCommand.action.type==='refund')&&failedCommand.action.payment&&op.revision!==failedCommand.expectedRevision+1)))throw new Error('Найдена другая операция с тем же идентификатором.');
    if(op){setSuccess('Операция уже была сохранена. Повтор не нужен.');setEditing(null);setEditConflict(null);setActionForm(null);if(['confirm','manufacture_line','fulfill_line','cancel_line','cancel_all'].includes(failedCommand.action.type))notify(true);}
    else{
     setSuccess('Операция не записана. Версия обновлена; проверьте свои поля, прежде чем сохранять.');
@@ -356,7 +371,7 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
   try{
    if(!demo&&!store)throw new Error('Локальные данные недоступны.');
    const quick=attempt.received!==undefined;if(quick&&demo)throw new Error('Быстрая продажа доступна в локальном бизнесе.');
-   const next=demo?createOrder(attempt.input):quick?await store!.completeLocalQuickSale(attempt.input,attempt.opId,attempt.received!):await store!.createLocalOrder(attempt.input,attempt.opId,attempt.automaticStage);
+   const next=demo?createOrder(attempt.input):quick?await store!.completeLocalQuickSale(attempt.input,attempt.opId,attempt.received!,attempt.payment):await store!.createLocalOrder(attempt.input,attempt.opId,attempt.automaticStage);
    if(!scopeCurrent())return;
    upsert(next);setFailedCreate(null);setSourceConflict(null);setSourceConflictLines([]);setEditing(null);setSelectedId(next.id);setSuccess(quick?'Продажа сохранена на устройстве.':demo?'Черновик создан в демо.':'Черновик сохранён на устройстве.');notify(quick);
   }catch(e){if(!scopeCurrent())return;if(e instanceof OrderSourceConflictError)reportSourceConflict(e);else if(e instanceof OrderStageConflictError){setError(e.message);setFailedCreate(null);onWorkspaceChanged();}else if(e instanceof QuickSaleRejectedError){setError(e.message+' Продажа не сохранена. Проверьте данные.');setFailedCreate(null);}else{setError(errorText(e));if(!demo)setFailedCreate(attempt);}pendingRefresh.current=true;}
@@ -374,7 +389,8 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
    }else if(editing.quick){
     const attempt=captureOrderCreation(form,businessId),received=quickReceived(editing.quick,orderSummary(createOrder(attempt.input)).total);
     if(received===null){setError('Укажите подтверждённый способ и сумму полученной оплаты.');return;}
-    await executeCreate({...attempt,received});
+    const payment=received>0?paymentMetadata(editing.quick.payment):undefined;
+    await executeCreate({...attempt,received,...(payment?{payment}:{})});
    }else await executeCreate({...captureOrderCreation(form,businessId),automaticStage:editing.automaticStage});
   }catch(e){setError(errorText(e));}
  }
@@ -449,7 +465,7 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
   const needsStock=kind==='confirm_materials'||!!selected.materialPlan&&['manufacture_line','fulfill_line','cancel_line','cancel_all'].includes(kind);
   if(needsStock&&(!stock||stockRef.current!==stock)){setError('Складские данные изменились. Обновите заказ.');return;}
   const prepayment=kind==='confirm_materials'||kind==='confirm_prepayment'?quotePrepayment(selected):null;
-  setActionForm({kind,value,lineId,intent:captureOrderIntent(selected),...(needsStock?{materialSnapshot:stock!,entries:{}}:{}),...(prepayment?{prepayment,prepaymentDue:''}:{})});setError('');setSuccess('');
+  setActionForm({kind,value,lineId,intent:captureOrderIntent(selected),...(kind==='receive'||kind==='refund'?{payment:emptyPaymentDetails()}:{}),...(needsStock?{materialSnapshot:stock!,entries:{}}:{}),...(prepayment?{prepayment,prepaymentDue:''}:{})});setError('');setSuccess('');
  }
  function confirmSelected(){
   if(!selected||actionFormRef.current||returnForm||editingRef.current||selectedIdRef.current!==selected.id||!formEditable())return;
@@ -480,7 +496,7 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
    if(stalePrepayment)throw new Error('Условия предоплаты изменились. Откройте расчёт заново.');
    let action:OrderAction;
    switch(actionForm.kind){
-    case 'receive':case 'refund':action={type:actionForm.kind,amount:parseMoney(actionForm.value)};break;
+    case 'receive':case 'refund':{const payment=actionForm.payment?paymentMetadata(actionForm.payment):undefined;action={type:actionForm.kind,amount:parseMoney(actionForm.value),...(payment?{payment}:{})};break;}
     case 'manufacture_line':case 'fulfill_line':case 'cancel_line':action={type:actionForm.kind,lineId:actionForm.lineId!,quantityMilli:parseQuantity(actionForm.value)};break;
     case 'cancel_all':action={type:'cancel_all'};break;
     case 'confirm_prepayment':action={type:'confirm'};break;
@@ -588,10 +604,11 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
    <div className="notice"><strong>Итого: {preview?displayAmount(preview.total):'Проверьте позиции'}</strong></div></>}
    {quick&&<fieldset className="order-line-form"><legend>Фактическая оплата</legend>
     <p className="muted">Укажите только уже полученные деньги. Приложение не проводит банковский платёж. Продажа завершит выдачу и спишет учтённые товары; при нехватке ничего не запишется.</p>
-    <label>Полученная оплата<select aria-label="Полученная оплата" value={quick.choice} disabled={locked} onChange={e=>changeQuickPayment({choice:e.target.value as PaymentChoice,amount:''})}><option value="">Выберите вариант</option><option value="full">Получена полностью</option><option value="partial">Получена частично</option><option value="none">Не получена</option></select></label>
+    <label>Полученная оплата<select aria-label="Полученная оплата" value={quick.choice} disabled={locked} onChange={e=>changeQuickPayment({choice:e.target.value as PaymentChoice,amount:'',payment:emptyPaymentDetails()})}><option value="">Выберите вариант</option><option value="full">Получена полностью</option><option value="partial">Получена частично</option><option value="none">Не получена</option></select></label>
     {quick.choice==='partial'&&<label>Фактически получено, ₽<input aria-label="Фактически получено, ₽" value={quick.amount} inputMode="decimal" disabled={locked} onChange={e=>changeQuickPayment({amount:e.target.value})}/></label>}
     {received!==null&&preview?.total!==null&&preview&&<p><strong>Получено: {formatMoney(received)}</strong> · Осталось получить: {formatMoney(preview.total-received)}</p>}
     {quick.choice==='partial'&&received===null&&<p className="muted">Введите фактическую сумму больше нуля и меньше итога продажи.</p>}
+    {received!==null&&received>0&&paymentFields(quick.payment,locked,patch=>changeQuickPayment({payment:{...quick.payment,...patch}}))}
    </fieldset>}
    <button type="submit" className="btn" disabled={locked||!!sourceConflict||unresolvedLegacyClient||repeatReviewNeeded(editing)||initialStageStale||!!quick&&received===null}>{busy?'Сохраняем…':quick?'Подтвердить продажу':editing.existing?'Сохранить изменения':'Сохранить заказ как черновик'}</button>
   </form></section></>;
@@ -629,7 +646,7 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
      {g.suggestedMilli===null?<p className="notice error">Норма превышает допустимое количество. Уточните количество заказа.</p>:g.quantityMilli===null?<label>Предлагаем округление вверх, можно исправить: {UNITS[g.unit]}<input name={'plan-'+g.catalogId} inputMode="decimal" required disabled={locked||staleMaterial} value={entryValue(actionForm,g.catalogId,g.suggestedMilli)} onChange={e=>materialEntry(actionForm,g.catalogId,e.target.value)}/></label>:<p>Потребность к резерву: {stockQty(g.quantityMilli,g.unit)}</p>}{combinedMaterialPreview(actionForm,g.catalogId)}
     </div>)}
     <p className="muted">Материалы без подтверждённой складской связи не резервируются. Прямые товары и материалы используют общий остаток.</p>
-   </>:actionForm.kind==='confirm_prepayment'?null:actionForm.kind==='receive'||actionForm.kind==='refund'?<><p className="muted">Отметь только уже полученные или возвращённые деньги. Приложение не проводит банковский платёж. Сейчас {actionForm.kind==='receive'?'к получению':'к возврату'}: {displayAmount(actionForm.kind==='receive'?s.remainingDue:s.refundDue)}.</p><label>Сумма, ₽<input inputMode="decimal" value={actionForm.value} required disabled={locked} onChange={e=>changeActionValue(actionForm,e.target.value)}/></label></>:actionForm.kind==='cancel_all'?<p>Все невыполненные позиции будут отменены. Уже выполненные и фактические платежи останутся в истории.</p>:<label>{actionForm.kind==='set_price'?'Цена за единицу, ₽':'Количество'}<input name="quantity" inputMode="decimal" value={actionForm.value} required={actionForm.kind!=='set_price'} disabled={locked||staleMaterial} onChange={e=>changeActionValue(actionForm,e.target.value,true)}/></label>}
+   </>:actionForm.kind==='confirm_prepayment'?null:actionForm.kind==='receive'||actionForm.kind==='refund'?<><p className="muted">Отметь только уже полученные или возвращённые деньги. Приложение не проводит банковский платёж. Сейчас {actionForm.kind==='receive'?'к получению':'к возврату'}: {displayAmount(actionForm.kind==='receive'?s.remainingDue:s.refundDue)}.</p><label>Сумма, ₽<input inputMode="decimal" value={actionForm.value} required disabled={locked} onChange={e=>changeActionValue(actionForm,e.target.value)}/></label>{actionForm.payment&&paymentFields(actionForm.payment,locked,patch=>{if(actionEditable(actionForm))setActionForm({...actionForm,payment:{...actionForm.payment!,...patch}});})}</>:actionForm.kind==='cancel_all'?<p>Все невыполненные позиции будут отменены. Уже выполненные и фактические платежи останутся в истории.</p>:<label>{actionForm.kind==='set_price'?'Цена за единицу, ₽':'Количество'}<input name="quantity" inputMode="decimal" value={actionForm.value} required={actionForm.kind!=='set_price'} disabled={locked||staleMaterial} onChange={e=>changeActionValue(actionForm,e.target.value,true)}/></label>}
    {production.length>0&&<div className="notice"><strong>Фактический расход материалов (можно исправить)</strong><p className="muted">Укажите реально использованное количество, даже если оно равно нулю. Норма отдельно от расхода.</p>{production.map(g=><label key={g.catalogId}>{actionForm.materialSnapshot?.view.materials?.find(m=>m.catalogId===g.catalogId)?.name??g.catalogId} · Норма: {shownNorm(g.exact,g.quantityMilli,g.unit)}<input name={'actual-'+g.catalogId} inputMode="decimal" required disabled={locked||staleMaterial} value={entryValue(actionForm,g.catalogId,g.quantityMilli)} onChange={e=>materialEntry(actionForm,g.catalogId,e.target.value)}/></label>)}</div>}
    {actionForm.kind==='fulfill_line'&&actionForm.materialSnapshot&&!production.length&&selected.lines.some(l=>l.id===actionForm.lineId&&l.manufacturedMilli!==undefined)&&<p className="muted">Учёт материалов: уже изготовленная часть выдаётся без повторного списания; неотслеживаемые материалы не списываются автоматически.</p>}
    <div className="actions"><button className="btn" type="submit" disabled={locked||staleMaterial||stalePrepayment||actionForm.intent.expectedRevision!==selected.revision||!!actionForm.materialSnapshot?.materialProposal?.groups.some(g=>g.suggestedMilli===null)}>{busy?'Сохраняем…':actionForm.kind==='confirm_materials'?'Подтвердить норму и заказ':actionForm.kind==='confirm_prepayment'?'Подтвердить условия и заказ':actionForm.kind==='manufacture_line'||production.length>0?'Подтвердить фактический расход':actionForm.kind==='receive'?'Подтвердить запись оплаты':actionForm.kind==='refund'?'Подтвердить возврат денег':actionForm.kind==='cancel_all'||actionForm.kind==='cancel_line'?'Подтвердить отмену':actionForm.kind==='fulfill_line'?'Подтвердить выполнение':'Сохранить цену'}</button><button className="btn secondary" type="button" disabled={locked} onClick={()=>cancelAction(actionForm)}>Отмена</button></div>
@@ -659,7 +676,7 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
   {selected.confirmed&&selected.lines.some(l=>l.quantityMilli>l.fulfilledMilli+l.cancelledMilli)&&<button className="btn secondary danger" disabled={locked||!!actionForm||!!returnForm||!!selected.materialPlan&&!stock} onClick={()=>openAction('cancel_all')}>Отменить остаток заказа</button>}
   </section>
 
-  {selected.payments.length>0&&<section className="card"><h2>История оплат</h2>{selected.payments.map(p=><p key={p.operationId}>{p.kind==='received'?'Получено':'Возвращено'}: <strong>{formatMoney(p.amount)}</strong></p>)}</section>}
+  {selected.payments.length>0&&<section className="card"><h2>История оплат</h2>{selected.payments.map(p=><p key={p.operationId}>{p.kind==='received'?'Получено':'Возвращено'}: <strong>{formatMoney(p.amount)}</strong><br/><span className="muted">{paymentCaption(p.payment)}</span></p>)}</section>}
   </>;
  }
  return <><div className="heading"><div><h1>Заказы</h1><p className="muted">{demo?'Демо-заказы не затрагивают реальный бизнес.':'Локальный журнал заказов и оплат'}</p></div><div className="actions">{orders.length>0&&<button className="btn" disabled={parentBusy||loading||!!loadError||busy} onClick={openNew}>+ Новый заказ</button>}{!demo&&<button className="btn secondary" disabled={parentBusy||loading||!!loadError||busy} onClick={openQuickSale}>+ Быстрая продажа</button>}</div></div>{alerts}

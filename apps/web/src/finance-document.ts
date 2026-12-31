@@ -11,7 +11,7 @@ import {printLocalDocument} from './print-document.ts';
 export type FinanceObservation={readonly report:FinanceReport;readonly businessName:string;readonly workspaceRevision:number;readonly documentTemplate?:DocumentTemplate};
 export type FinanceDocument=Omit<FinanceObservation,'documentTemplate'>&{readonly title:string;readonly text:string;readonly branding?:DocumentBranding;readonly history?:DocumentHistory};
 export const FINANCE_DOCUMENT_SCOPE='За всё время, только подтверждённые заказы и записанные оплаты. Черновики исключены.';
-export const FINANCE_DOCUMENT_LIMITS='Даты денежных операций не сохраняются: разбивки по месяцам нет. Не включает самостоятельные расходы, списания склада и физические возвраты товара. Это не остаток счёта, не налоговый отчёт и не чистая прибыль бизнеса.';
+export const FINANCE_DOCUMENT_LIMITS='Даты денежных операций в этом отчёте не представлены: разбивки по месяцам нет. Не включает самостоятельные расходы, списания склада и физические возвраты товара. Это не остаток счёта, не налоговый отчёт и не чистая прибыль бизнеса.';
 const oneLine=(s:string)=>s.replace(/\s+/gu,' ').trim();
 const money=(n:number|null)=>n===null?'Неизвестно':formatMoney(n).replace('−','-'); // local PDF font lacks U+2212; amounts keep their sign in all document formats.
 const known=(value:number):KnownAmount=>({value,known:value,unknownOrders:0});
