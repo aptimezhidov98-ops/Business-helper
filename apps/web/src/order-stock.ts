@@ -2,7 +2,7 @@ import {stockCivilDay} from '../../../packages/domain/src/stock-lots.ts';
 import {orderActionFingerprint,type Order,type OrderAction,type OrderCommand,type OrderLine,type Unit} from '../../../packages/domain/src/orders.ts';
 import {snapshotCatalogItem,type CatalogItem} from '../../../packages/domain/src/catalog.ts';
 import {materialEffects,materialEffectPins,type MaterialEvidence} from './material-order.ts';
-import {type StockScope,type StockSource,type StockUnit,type StockLedgerV3,type StockReservation,type StockActionV2,type MaterialReservation} from '../../../packages/domain/src/stock.ts';
+import {type StockScope,type StockSource,type StockUnit,type StockLedgerV4,type StockReservation,type StockActionV2,type MaterialReservation} from '../../../packages/domain/src/stock.ts';
 
 // The order's real confirm event owns the immutable scope. Each effect is
 // referenced by the existing order operation ID and its actual ledger revision.
@@ -45,7 +45,7 @@ export function chooseConfirmStockLine(line:OrderLine,catalog:ReadonlyMap<string
  const item=catalog.get(source.catalogId);if(!item)throw invalid();
  return {lineId:line.id,mode:linkedMode(line,item,tracked.has(source.catalogId)),source,observedCatalogRevision:item.revision};
 }
-export function chooseConfirmStockScope(order:Order,catalog:ReadonlyMap<string,CatalogItem>,ledgers:readonly StockLedgerV3[]):StockLineBinding[]{
+export function chooseConfirmStockScope(order:Order,catalog:ReadonlyMap<string,CatalogItem>,ledgers:readonly StockLedgerV4[]):StockLineBinding[]{
  const tracked=new Set(ledgers.map(l=>l.scope.catalogId));
  return [...order.lines].sort((a,b)=>compare(a.id,b.id)).map(line=>chooseConfirmStockLine(line,catalog,tracked));
 }

@@ -9,7 +9,7 @@ import { DIRECTORY_STORES,readValidatedDirectoryEntry } from './directory-store.
 import {STOCK_STORE} from './stock-store.ts';
 import {inspectStockEvent,storedOrderFingerprint,type StoredOrderEvent,type StockLineBinding,type ExpectedStockEffect,type CatalogEvidence} from './order-stock.ts';
 import type {MaterialEvidence} from './material-order.ts';
-import type {StockLedgerV3} from '../../../packages/domain/src/stock.ts';
+import type {StockLedgerV4} from '../../../packages/domain/src/stock.ts';
 
 export const ORDER_STORE='orders';
 export const OPERATION_STORE='order_operations';
@@ -133,7 +133,7 @@ export function validateOrderArchive(businessId:string|null,records:readonly unk
  return {effects,hasScope,orderRevisions:orders};
 }
 
-export type OrderStockCommit={readonly record:RecordEnvelope;readonly receipt:Receipt;readonly ledgers:readonly StockLedgerV3[]};
+export type OrderStockCommit={readonly record:RecordEnvelope;readonly receipt:Receipt;readonly ledgers:readonly StockLedgerV4[]};
 export type OrderStockCoordination={readonly record:RecordEnvelope;readonly order:Order;readonly next:Order;readonly scope:readonly StockLineBinding[]|undefined;readonly command:OrderCommand;readonly receipt:Receipt;readonly repeated:boolean};
 export type OrderStockAccess={readonly stores:readonly string[];coordinate(tx:IDBTransaction,read:TxContext['read'],request:OrderStockCoordination,done:(commit:OrderStockCommit|null)=>void):void};
 export function appendOrderEvent(record:RecordEnvelope,event:StoredOrderEvent,receipt:Receipt):OrderStockCommit{
