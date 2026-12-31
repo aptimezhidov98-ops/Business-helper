@@ -1,18 +1,19 @@
+import {stockCivilDay} from '../../../packages/domain/src/stock-lots.ts';
 import {orderActionFingerprint,type Order,type OrderAction,type OrderCommand,type OrderLine,type Unit} from '../../../packages/domain/src/orders.ts';
 import {snapshotCatalogItem,type CatalogItem} from '../../../packages/domain/src/catalog.ts';
 import {materialEffects,materialEffectPins,type MaterialEvidence} from './material-order.ts';
-import {type StockScope,type StockSource,type StockUnit,type StockLedgerV2,type StockReservation,type StockActionV2,type MaterialReservation} from '../../../packages/domain/src/stock.ts';
+import {type StockScope,type StockSource,type StockUnit,type StockLedgerV3,type StockReservation,type StockActionV2,type MaterialReservation} from '../../../packages/domain/src/stock.ts';
 
 // The order's real confirm event owns the immutable scope. Each effect is
 // referenced by the existing order operation ID and its actual ledger revision.
 export type StockLineBinding={readonly lineId:string;readonly mode:'manual'}|{
  readonly lineId:string;readonly mode:'tracked'|'untracked'|'service'|'non_product'|'unknown';readonly source:StockSource;readonly observedCatalogRevision:number|null;
 };
-export type StockEffectRef={readonly catalogId:string;readonly revision:number};
+export type StockEffectRef={readonly catalogId:string;readonly revision:number;readonly day?:string};
 export type OrderStockMetadata={readonly version:1|2;readonly scope?:readonly StockLineBinding[];readonly effects:readonly StockEffectRef[]};
 export type StoredOrderEvent=OrderCommand&{readonly stock?:OrderStockMetadata};
 export type PlannedStockEffect={readonly scope:StockScope;readonly action:StockActionV2};
-export type ExpectedStockEffect=PlannedStockEffect&{readonly opId:string;readonly revision:number;readonly orderRevision:number};
+export type ExpectedStockEffect=PlannedStockEffect&{readonly opId:string;readonly revision:number;readonly orderRevision:number;readonly day?:string};
 export type OrderStockView={readonly state:'draft'|'legacy'|'confirmed';readonly confirmOpId?:string;readonly confirmRevision?:number;
  readonly lines:readonly {readonly binding:StockLineBinding;readonly reservation:StockReservation|null}[];readonly materials?:readonly {readonly catalogId:string;readonly unit:StockUnit;readonly name:string;readonly reservation:MaterialReservation}[]};
 export type CatalogEvidence=(catalogId:string,revision:number)=>CatalogItem|null;
@@ -44,7 +45,7 @@ export function chooseConfirmStockLine(line:OrderLine,catalog:ReadonlyMap<string
  const item=catalog.get(source.catalogId);if(!item)throw invalid();
  return {lineId:line.id,mode:linkedMode(line,item,tracked.has(source.catalogId)),source,observedCatalogRevision:item.revision};
 }
-export function chooseConfirmStockScope(order:Order,catalog:ReadonlyMap<string,CatalogItem>,ledgers:readonly StockLedgerV2[]):StockLineBinding[]{
+export function chooseConfirmStockScope(order:Order,catalog:ReadonlyMap<string,CatalogItem>,ledgers:readonly StockLedgerV3[]):StockLineBinding[]{
  const tracked=new Set(ledgers.map(l=>l.scope.catalogId));
  return [...order.lines].sort((a,b)=>compare(a.id,b.id)).map(line=>chooseConfirmStockLine(line,catalog,tracked));
 }
@@ -126,10 +127,10 @@ export function inspectStockEvent(order:Order,event:StoredOrderEvent,previousSco
  const refs:StockEffectRef[]=[],effects:ExpectedStockEffect[]=[];
  for(const [i,plan] of planned.entries()){
   const ref:unknown=raw[i];
-  if(!exact(ref,['catalogId','revision'])||ref.catalogId!==plan.scope.catalogId||typeof ref.revision!=='number'||!Number.isSafeInteger(ref.revision)||ref.revision<2||pins&&pins.get(plan.scope.catalogId)!==ref.revision-1)throw invalid();
-  refs.push({catalogId:plan.scope.catalogId,revision:ref.revision});effects.push({...plan,opId:event.opId,revision:ref.revision,orderRevision:order.revision+1});
+  const dated=typeof ref==='object'&&ref!==null&&Object.hasOwn(ref,'day');if(!exact(ref,dated?['catalogId','revision','day']:['catalogId','revision'])||ref.catalogId!==plan.scope.catalogId||typeof ref.revision!=='number'||!Number.isSafeInteger(ref.revision)||ref.revision<2||pins&&pins.get(plan.scope.catalogId)!==ref.revision-1)throw invalid();
+  const date=dated?{day:stockCivilDay(ref.day)}:{};refs.push({catalogId:plan.scope.catalogId,revision:ref.revision,...date});effects.push({...plan,opId:event.opId,revision:ref.revision,orderRevision:order.revision+1,...date});
  }
- return {scope,metadata:{version:v2?2:1,...(event.action.type==='confirm'?{scope}:{}),effects:refs},effects};
+ if(new Set(refs.flatMap(r=>r.day?[r.day]:[])).size>1)throw invalid();return {scope,metadata:{version:v2?2:1,...(event.action.type==='confirm'?{scope}:{}),effects:refs},effects};
 }
 export function storedOrderFingerprint(event:StoredOrderEvent,metadata=event.stock):string{
  const action=orderActionFingerprint(event.action);

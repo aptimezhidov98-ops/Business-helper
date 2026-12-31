@@ -1,5 +1,5 @@
 import {nonNegativeInteger,positiveInteger} from './money.ts';
-import type {StockLedgerV2,StockUnit} from './stock.ts';
+import type {StockLedgerV3,StockUnit} from './stock.ts';
 import type {WorkspaceState} from './workspace.ts';
 
 export type StockMinimum={readonly catalogId:string;readonly minimumMilli:number};
@@ -23,7 +23,7 @@ export function validateStockMinimumCommand(value:unknown):StockMinimumCommand{
  for(const key of ['expectedWorkspaceRevision','expectedGeneration','expectedCatalogRevision','expectedLedgerRevision'])nonNegativeInteger(value[key] as number,'Версия данных');
  minimumQuantity(value.minimumMilli as number,value.unit as StockUnit);return value as StockMinimumCommand;
 }
-export function assertStockMinimumsTracked(values:readonly StockMinimum[]|undefined,ledgers:readonly StockLedgerV2[]):void{
+export function assertStockMinimumsTracked(values:readonly StockMinimum[]|undefined,ledgers:readonly StockLedgerV3[]):void{
  if(!values?.length)return;
  const byId=new Map(ledgers.map(l=>[l.scope.catalogId,l]));
  for(const row of values){const ledger=byId.get(row.catalogId);if(!ledger||!ledger.events.length)throw Error('Минимальный запас требует подтверждённого складского учёта.');minimumQuantity(row.minimumMilli,ledger.scope.unit);}

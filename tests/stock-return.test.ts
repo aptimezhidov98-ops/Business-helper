@@ -7,7 +7,7 @@ import {makeOrderStore} from '../apps/web/src/order-store.ts';
 import {createWorkspace} from '../packages/domain/src/workspace.ts';
 import {snapshotCatalogItem,type CatalogItem,type CatalogInput} from '../packages/domain/src/catalog.ts';
 import {orderSummary,type Order,type OrderAction,type OrderLineInput} from '../packages/domain/src/orders.ts';
-import {applyStockCommand,stockActionFingerprint,stockSummary,type StockAction,type StockLedger,type StockLedgerV2} from '../packages/domain/src/stock.ts';
+import {applyStockCommand,stockActionFingerprint,stockSummary,type StockAction,type StockLedger,type StockLedgerV3} from '../packages/domain/src/stock.ts';
 const DB='stock-return-test',open=(f:IDBFactory)=>openLocalStore(f,DB);
 const sku=(id='sku'):Required<CatalogInput>=>({businessId:'biz',id,name:`QA ${id}`,kind:'product',unit:'piece',active:true,unitCost:null,priceRule:{kind:'manual',unitPrice:10000}});
 const command=(order:Order,opId:string,action:OrderAction)=>({businessId:'biz',orderId:order.id,opId,expectedRevision:order.revision,action});
@@ -18,7 +18,7 @@ const order=(s:LocalStore,id:string,lines:readonly OrderLineInput[])=>s.createLo
 const confirm=(s:LocalStore,o:Order)=>s.applyLocalOrder(command(o,`confirm-${o.id}`,{type:'confirm'}));
 const issue=(s:LocalStore,o:Order,opId:string,qty:number,lineId='line')=>s.applyLocalOrder(command(o,opId,{type:'fulfill_line',lineId,quantityMilli:qty}));
 const ledger=(s:LocalStore,id='sku')=>s.readLocalStock(id).then(value=>v1Ledger(value!));
-const ret=(o:Order,l:StockLedgerV2,opId:string,quantityMilli:number,lineId='line')=>({...l.scope,opId,expectedRevision:l.events.length,expectedOrderRevision:o.revision,orderId:o.id,lineId,quantityMilli});
+const ret=(o:Order,l:StockLedgerV3,opId:string,quantityMilli:number,lineId='line')=>({...l.scope,opId,expectedRevision:l.events.length,expectedOrderRevision:o.revision,orderId:o.id,lineId,quantityMilli});
 async function seed(f=new IDBFactory()){const s=await open(f);await s.updateState(w=>createWorkspace(w,'biz','QA','universal'));const item=await s.createLocalCatalogItem(sku(),'catalog-create');return {s,item};}
 const balance=async(s:LocalStore,id='sku')=>{const x=stockSummary(await ledger(s,id));return [x.physicalMilli,x.reservedMilli,x.availableMilli,x.shortMilli];};
 function rawOpen(f:IDBFactory):Promise<IDBDatabase>{const r=f.open(DB);return new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});}

@@ -1,3 +1,4 @@
+import {stockCivilDay,type StockLotEvidence} from '../../../packages/domain/src/stock-lots.ts';
 import {PURCHASE_PLAN_STORE,normalizeSavePurchaseDraft,planPurchaseDraft,purchaseDraftLatest,purchaseDraftReceipt,purchasePlanSources,planningPurchaseSources,orderedPurchases,nextPurchaseSequence,normalizeConfirmPurchaseOrder,planConfirmPurchase,confirmPurchaseReceipt,normalizePurchaseMovementCommand,planPurchaseMovement,purchaseMovementReceipt,validatePurchasePlanArchive,type PurchasePlanVersion,type PurchaseDraftObservation,type SavePurchaseDraft,type PurchasePlanSnapshot,type ConfirmPurchaseOrder,type OrderedPurchaseSnapshot,type PurchaseMovementCommand} from './purchase-plan-store.ts';
 import type {Supplier} from '../../../packages/domain/src/suppliers.ts';
 import {assertStockMinimumsTracked,preserveStockMinimums,setStockMinimum,validateStockMinimumCommand,type StockMinimumCommand} from '../../../packages/domain/src/stock-minimum.ts';
@@ -19,7 +20,7 @@ import {quotePrepayment} from '../../../packages/domain/src/prepayment.ts';
 import {initialState,PROFILES,validateSnapshot,retainCatalogPins,setCatalogPin,type CatalogPinCommand,type ProfileId,type WorkspaceState} from '../../../packages/domain/src/workspace.ts';
 import {snapshotClient} from '../../../packages/domain/src/clients.ts';
 import {snapshotCatalogItem,type CatalogItem} from '../../../packages/domain/src/catalog.ts';
-import {createStockLedger,applyStockCommandV2,stockSummaryV2,type StockCommand,type StockLedger,type StockLedgerV2,type StockReservation,type MaterialReservation} from '../../../packages/domain/src/stock.ts';
+import {createStockLedger,applyStockCommandV3,stockSummaryV3,stockLedgerExpiryDay,planStockFefo,stockReturnLots,stockPlanningFactsAtV3,type StockBalancePoint,type StockCommandV3,type StockLedger,type StockLedgerV2,type StockLedgerV3,type StockReservation,type MaterialReservation} from '../../../packages/domain/src/stock.ts';
 import {STOCK_STORE,assertManualStockAction,validateStockArchive,type StockReturnCommand} from './stock-store.ts';
 import {COSTING_STORE,costingId,planCostingVersion,planEstimateVersion,isCostingVersion,isEstimateVersion,validateCostingArchive,planCostingApplication,assertAppliedCost,effectiveCostRef,effectiveCostRefs,type CalculationVersion,type EstimateDocumentSnapshot,type CostingApplication,type CostingRef,type CostingApplicationView} from './costing-store.ts';
 import type {EstimateInput,EstimateSnapshot} from '../../../packages/domain/src/estimate.ts';
@@ -40,9 +41,10 @@ export type FullBackupV2={readonly formatVersion:2;readonly state:WorkspaceState
  readonly directoryRecords:unknown[];readonly directoryOperations:unknown[];readonly savedDocuments?:readonly SavedDocument[];readonly cashMovements?:readonly CashMovement[];readonly purchasePlans?:readonly PurchasePlanVersion[]};
 export type FullBackupV3=Omit<FullBackupV2,'formatVersion'>&{readonly formatVersion:3;readonly stockLedgers:readonly StockLedger[]};
 export type FullBackupV4=Omit<FullBackupV3,'formatVersion'|'stockLedgers'>&{readonly formatVersion:4;readonly stockLedgers:readonly StockLedgerV2[];readonly costingVersions:readonly CalculationVersion[]};
-export type FullBackup=FullBackupV2|FullBackupV3|FullBackupV4;
+export type FullBackupV5=Omit<FullBackupV4,'formatVersion'|'stockLedgers'>&{readonly formatVersion:5;readonly stockLedgers:readonly StockLedgerV3[]};
+export type FullBackup=FullBackupV2|FullBackupV3|FullBackupV4|FullBackupV5;
 export type LocalBackup=SettingsBackup|FullBackup;
-export type BackupCounts={readonly orders:number;readonly clients:number;readonly catalog:number;readonly suppliers:number;readonly orderOperations:number;readonly directoryOperations:number;readonly stockLedgers:number;readonly stockEvents:number;readonly costingCalculations:number;readonly costingVersions:number;readonly savedDocuments:number;readonly cashMovements:number;readonly purchasePlans:number;readonly openPurchases:number};
+export type BackupCounts={readonly orders:number;readonly clients:number;readonly catalog:number;readonly suppliers:number;readonly orderOperations:number;readonly directoryOperations:number;readonly stockLedgers:number;readonly stockEvents:number;readonly costingCalculations:number;readonly costingVersions:number;readonly savedDocuments:number;readonly cashMovements:number;readonly purchasePlans:number;readonly openPurchases:number;readonly expiryTracked?:number};
 export type BackupPreview={readonly value:LocalBackup;readonly revision:number;readonly counts:BackupCounts|null;readonly currentCounts:BackupCounts|null;
  readonly currentToken:string|null;readonly sourceToken:string};
 export const FULL_BACKUP_MAX_BYTES=16*1024*1024;
@@ -123,7 +125,7 @@ function catalogMap(records:readonly unknown[]):Map<string,CatalogItem>{
 }
 export function validateBackup(input:unknown):LocalBackup{
  if(exact(input,['formatVersion','state'])&&input.formatVersion===1)return {formatVersion:1,state:validateSnapshot(input.state)};
- if(!obj(input)||(input.formatVersion!==2&&input.formatVersion!==3&&input.formatVersion!==4)||!exact(input,[...(input.formatVersion===4?[...fields,'stockLedgers','costingVersions']:input.formatVersion===3?[...fields,'stockLedgers']:fields),...(Object.hasOwn(input,'savedDocuments')?['savedDocuments']:[]),...(Object.hasOwn(input,'cashMovements')?['cashMovements']:[]),...(Object.hasOwn(input,'purchasePlans')?['purchasePlans']:[])]))throw new Error('Не поддерживается версия резервной копии.');
+ if(!obj(input)||(input.formatVersion!==2&&input.formatVersion!==3&&input.formatVersion!==4&&input.formatVersion!==5)||!exact(input,[...((input.formatVersion===4||input.formatVersion===5)?[...fields,'stockLedgers','costingVersions']:input.formatVersion===3?[...fields,'stockLedgers']:fields),...(Object.hasOwn(input,'savedDocuments')?['savedDocuments']:[]),...(Object.hasOwn(input,'cashMovements')?['cashMovements']:[]),...(Object.hasOwn(input,'purchasePlans')?['purchasePlans']:[])]))throw new Error('Не поддерживается версия резервной копии.');
  assertSize(input);
  const state=validateSnapshot(input.state),businessId=state.workspace?.id??null;
  const cash=validateCashJournal(input.cashMovements,businessId,MAX_ROWS);
@@ -132,10 +134,10 @@ export function validateBackup(input:unknown):LocalBackup{
  const journal=checkedJournal(input.journal,input.revision,businessId);
  const orders=rows(input.orders),orderOperations=rows(input.orderOperations),directoryRecords=rows(input.directoryRecords),directoryOperations=rows(input.directoryOperations);
  const applications:{item:CatalogItem;ref:CostingRef}[]=[];
- const history=validateDirectoryArchive(businessId,directoryRecords,directoryOperations,input.formatVersion===4?(item,ref)=>applications.push({item,ref}):undefined);
+ const history=validateDirectoryArchive(businessId,directoryRecords,directoryOperations,(input.formatVersion===4||input.formatVersion===5)?(item,ref)=>applications.push({item,ref}):undefined);
  const catalogHistory=(id:string,revision:number)=>{const item=history.get(JSON.stringify(['catalog',id,revision]));return item&&'priceRule'in item?item:undefined;};
- const versions=input.formatVersion===4?validateCostingArchive(businessId,rows(input.costingVersions),catalogHistory):[];
- if(input.formatVersion===4){
+ const versions=(input.formatVersion===4||input.formatVersion===5)?validateCostingArchive(businessId,rows(input.costingVersions),catalogHistory):[];
+ if((input.formatVersion===4||input.formatVersion===5)){
   if(applications.length){
    const byVersion=new Map(versions.map(v=>[JSON.stringify([v.snapshot.id,v.snapshot.revision]),v.snapshot]));
    applications.sort((a,b)=>a.item.id<b.item.id?-1:a.item.id>b.item.id?1:a.item.revision-b.item.revision);
@@ -150,10 +152,10 @@ export function validateBackup(input:unknown):LocalBackup{
  }
  const saved=savedDocumentArchive(input.savedDocuments,state.workspace,MAX_ROWS,versions.filter(isEstimateVersion),input.revision as number);
  const rawStock=input.formatVersion===2?[]:rows(input.stockLedgers);
- let stockById:Map<string,StockLedgerV2>|undefined,resolveSources:((order:Order)=>ReturnType<typeof orderSources>)|undefined;
- const evidence=validateOrderArchive(businessId,orders,orderOperations,order=>{checkSources(order,history);saved.observe(order);},(id,revision)=>catalogHistory(id,revision)??null,input.formatVersion===4?(order,plan,scope)=>{
+ let stockById:Map<string,StockLedgerV3>|undefined,resolveSources:((order:Order)=>ReturnType<typeof orderSources>)|undefined;
+ const evidence=validateOrderArchive(businessId,orders,orderOperations,order=>{checkSources(order,history);saved.observe(order);},(id,revision)=>catalogHistory(id,revision)??null,(input.formatVersion===4||input.formatVersion===5)?(order,plan,scope)=>{
   resolveSources??=sourceResolver(directoryOperations,versions);
-  stockById??=new Map((rawStock as StockLedgerV2[]).flatMap(ledger=>ledger?.scope&&Array.isArray(ledger.events)?[[ledger.scope.catalogId,ledger]]:[]));
+  stockById??=new Map((rawStock as StockLedgerV3[]).flatMap(ledger=>ledger?.scope&&Array.isArray(ledger.events)?[[ledger.scope.catalogId,ledger]]:[]));
   const sources=resolveSources(order),observed=new Map<string,CatalogItem>(),pins=new Map(plan.pins.map(p=>[p.catalogId,p]));
   for(const pin of plan.pins){
    const item=catalogHistory(pin.catalogId,pin.catalogVersion);if(!item)throw fail();
@@ -164,12 +166,18 @@ export function validateBackup(input:unknown):LocalBackup{
   checkMaterialPlan(plan,proposal,scope);
  }:undefined);
  const documents=saved.finish(),base={state,revision:input.revision,draft,journal,orders,orderOperations,directoryRecords,directoryOperations,...(documents.length?{savedDocuments:documents}:{}),...(cash.length?{cashMovements:cash}:{})};
- if(input.formatVersion===2){if(Object.hasOwn(input,'purchasePlans'))throw fail();assertStockMinimumsTracked(state.workspace?.stockMinimums,[]);if(evidence.hasScope)throw new Error('Формат 2 не поддерживает новые подтверждения складских связей.');return {formatVersion:2,...base};}
+ if(input.formatVersion===2){if(Object.hasOwn(input,'purchasePlans')||documents.some(doc=>doc.kind==='purchase'&&(doc.payload.asOfDay!==undefined||doc.payload.rows.some(row=>row.expiryDay!==undefined))))throw fail();assertStockMinimumsTracked(state.workspace?.stockMinimums,[]);if(evidence.hasScope)throw new Error('Формат 2 не поддерживает новые подтверждения складских связей.');return {formatVersion:2,...base};}
  const stockLedgers=validateStockArchive(businessId,rawStock,catalogMap(directoryRecords),MAX_ROWS,evidence.effects,evidence.orderRevisions);
  assertStockMinimumsTracked(state.workspace?.stockMinimums,stockLedgers);
  const purchasePlans=validatePurchasePlanArchive(businessId,input.purchasePlans,stockLedgers,catalogHistory,(id,revision)=>{const entry=history.get(JSON.stringify(['supplier',id,revision]));return entry&&'archived'in entry?entry:undefined;},MAX_ROWS);
  const planning=purchasePlans.length?{purchasePlans}:{};
- if(input.formatVersion===4){if(!versions.length&&!stockLedgers.some(l=>l.events.some(e=>e.action.type==='purchase_intake')))throw fail();return {formatVersion:4,...base,...planning,stockLedgers,costingVersions:versions};}
+ // A dated report is verified against the actual historic ledger; stripping dates must not downgrade expiry-era facts into the legacy structural format.
+ const byLedger=new Map(stockLedgers.map(l=>[l.scope.catalogId,l])),activation=new Map(stockLedgers.map(l=>[l.scope.catalogId,l.events.find(e=>e.action.type==='expiry_enable')?.revision])),points=new Map<string,Map<string,StockBalancePoint>>();
+ for(const doc of documents)if(doc.kind==='purchase')for(const row of doc.payload.rows){const enabled=activation.get(row.catalogId),dated=row.expiryDay!==undefined;if(dated!==(enabled!==undefined&&row.ledgerRevision>=enabled))throw fail();if(dated){const point={revision:row.ledgerRevision,day:row.expiryDay},list=points.get(row.catalogId)??new Map();list.set(JSON.stringify([point.revision,point.day]),point);points.set(row.catalogId,list);}}
+ const facts=new Map([...points].map(([id,list])=>[id,stockPlanningFactsAtV3(byLedger.get(id)!,[...list.values()])]));
+ for(const doc of documents)if(doc.kind==='purchase')for(const row of doc.payload.rows)if(row.expiryDay){const fact=facts.get(row.catalogId)?.get(JSON.stringify([row.ledgerRevision,row.expiryDay])),item=catalogHistory(row.catalogId,row.catalogRevision);if(!fact||!item||item.name!==row.name||item.active!==row.active||item.unit!==row.unit||item.unitCost!==row.unitCost||fact.reservedMilli!==row.reservedMilli||fact.shortMilli!==row.shortMilli||fact.outstandingMilli!==row.outstandingMilli)throw fail();}
+ const expiry=stockLedgers.some(l=>l.events.some(e=>e.action.type==='expiry_enable'));if(expiry!==(input.formatVersion===5))throw fail();if(input.formatVersion===5)return {formatVersion:5,...base,...planning,stockLedgers,costingVersions:versions};
+ if(input.formatVersion===4){if(!versions.length&&!stockLedgers.some(l=>l.events.some(e=>e.action.type==='purchase_intake')))throw fail();return {formatVersion:4,...base,...planning,stockLedgers:stockLedgers as StockLedgerV2[],costingVersions:versions};}
  if(stockLedgers.some(ledger=>ledger.events.some(e=>['reserve_v2','material_settle','release_v2','purchase_intake'].includes(e.action.type))))throw fail();
  return {formatVersion:3,...base,...planning,stockLedgers:stockLedgers as StockLedger[]};
 }
@@ -197,17 +205,17 @@ function sourceResolver(directoryOperations:readonly unknown[],versions:readonly
  };
 }
 function full(input:unknown):FullBackup{const value=validateBackup(input);if(value.formatVersion===1)throw fail();return value;}
-type FullWithStock=FullBackupV3|FullBackupV4;
-function fullWithStock(input:unknown):FullWithStock{const value=full(input);if(value.formatVersion===2)throw fail();return value;}
+type FullWithStock=FullBackupV3|FullBackupV4|FullBackupV5;
+function fullWithStock(input:unknown):FullWithStock{const candidate=obj(input)&&Array.isArray(input.stockLedgers)&&input.stockLedgers.some(l=>obj(l)&&Array.isArray(l.events)&&l.events.some(e=>obj(e)&&obj(e.action)&&e.action.type==='expiry_enable'))?{...input,formatVersion:5,costingVersions:input.costingVersions??[]}:input;const value=full(candidate);if(value.formatVersion===2)throw fail();return value;}
 function withStock(value:FullBackup):FullWithStock{return value.formatVersion===2?{...value,formatVersion:3,stockLedgers:[]}:value;}
-function costingVersions(value:FullBackup):readonly CalculationVersion[]{return value.formatVersion===4?value.costingVersions:[];}
+function costingVersions(value:FullBackup):readonly CalculationVersion[]{return value.formatVersion===4||value.formatVersion===5?value.costingVersions:[];}
 /** Only a genuine empty store may use the old envelope when the added
  * V3 field alone crosses the old byte cap, with no newer order scope. Both declared formats retain
  * their original validation and limits; invalid data never triggers fallback. */
 export function hasStockOrderMetadata(records:unknown):boolean{
  return Array.isArray(records)&&records.some(row=>obj(row)&&Array.isArray(row.events)&&row.events.some(event=>obj(event)&&Object.hasOwn(event,'stock')));
 }
-function compatibleSnapshot(input:Record<string,unknown>&{formatVersion:3|4;stockLedgers:readonly unknown[]}):FullBackup{
+function compatibleSnapshot(input:Record<string,unknown>&{formatVersion:3|4|5;stockLedgers:readonly unknown[]}):FullBackup{
  try{return fullWithStock(input);}catch(error){
   if(input.formatVersion!==3||!(error instanceof BackupByteLimitError)||input.stockLedgers.length!==0||Object.keys(input.stockLedgers).length!==0||hasStockOrderMetadata(input.orders))throw error;
   const {stockLedgers:_,...legacy}=input;return full({...legacy,formatVersion:2});
@@ -225,6 +233,7 @@ function checkLegacyLoss(current:FullBackup,incoming:FullBackup):void{
   for(const pin of pins)if(pin.kind==='estimate'&&!equal(prior.get(pin.payload.operationId),next.get(pin.payload.operationId)))throw new Error('Копия изменяет исходную версию сохранённой сметы. Данные не изменены.');
  }
  if(costingVersions(current).length&&!costingVersions(incoming).length)throw new Error('Копия не содержит версий расчётов. Нельзя заменить сохранённые расчёты этой копией.');
+ if(current.formatVersion===5&&incoming.formatVersion!==5)throw new Error('Копия не содержит учёта партий и сроков годности. Текущие данные сохранены.');
  if(incoming.formatVersion===2&&current.formatVersion!==2&&current.stockLedgers.length)throw new Error('Копия формата 2 не содержит склада. Нельзя заменить существующий склад этой копией.');
 }
 /** Validate the exact content that the confirmed replacement batch would
@@ -248,7 +257,7 @@ function validateReplacementProjection(value:FullBackup,projection:DirectoryRepl
 function counts(value:FullBackup):BackupCounts{
  const clients=value.directoryRecords.filter(row=>obj(row)&&row.kind==='client').length,catalog=value.directoryRecords.filter(row=>obj(row)&&row.kind==='catalog').length,suppliers=value.directoryRecords.filter(row=>obj(row)&&row.kind==='supplier').length;
  const stock=value.formatVersion===2?[]:value.stockLedgers,versions=costingVersions(value);
- return {orders:value.orders.length,clients,catalog,suppliers,orderOperations:value.orderOperations.length,directoryOperations:value.directoryOperations.length,stockLedgers:stock.length,stockEvents:stock.reduce((n,ledger)=>n+ledger.events.length,0),costingCalculations:new Set(versions.map(row=>row.snapshot.id)).size,costingVersions:versions.length,savedDocuments:value.savedDocuments?.length??0,cashMovements:value.cashMovements?.length??0,purchasePlans:value.purchasePlans?.length??0,openPurchases:orderedPurchases(value.purchasePlans??[]).filter(p=>p.balances.some(r=>r.remainingMilli>0)).length};
+ return {orders:value.orders.length,clients,catalog,suppliers,orderOperations:value.orderOperations.length,directoryOperations:value.directoryOperations.length,stockLedgers:stock.length,stockEvents:stock.reduce((n,ledger)=>n+ledger.events.length,0),costingCalculations:new Set(versions.map(row=>row.snapshot.id)).size,costingVersions:versions.length,savedDocuments:value.savedDocuments?.length??0,cashMovements:value.cashMovements?.length??0,purchasePlans:value.purchasePlans?.length??0,openPurchases:orderedPurchases(value.purchasePlans??[]).filter(p=>p.balances.some(r=>r.remainingMilli>0)).length,...(value.formatVersion===5?{expiryTracked:value.stockLedgers.filter(l=>!!stockLedgerExpiryDay(l)).length}:{})};
 }
 function sameBusiness(current:WorkspaceState,incoming:WorkspaceState):void{
  if(current.workspace&&current.workspace.id!==incoming.workspace?.id)throw new Error('Это копия другого бизнеса. Текущие данные сохранены.');
@@ -269,12 +278,14 @@ function rawSnapshot(keys:IDBValidKey[],values:unknown[],data:unknown[][]){
  }
  const base={formatVersion:3 as const,state:record.state,revision:record.revision,draft,journal,orders:data[0],orderOperations:data[1],directoryRecords:data[2],directoryOperations:data[3],stockLedgers:data[4],...(data[6].length?{savedDocuments:data[6]}:{}),...(data[7].length?{cashMovements:data[7]}:{}),...(data[8].length?{purchasePlans:data[8]}:{})};
  const purchaseReceipts=data[4].some(l=>obj(l)&&Array.isArray(l.events)&&l.events.some(e=>obj(e)&&obj(e.action)&&e.action.type==='purchase_intake'));
- const value=data[5].length||purchaseReceipts?{...base,formatVersion:4 as const,costingVersions:data[5]}:base;
+ const expiry=data[4].some(l=>obj(l)&&Array.isArray(l.events)&&l.events.some(e=>obj(e)&&obj(e.action)&&e.action.type==='expiry_enable'));
+ const value=expiry?{...base,formatVersion:5 as const,costingVersions:data[5]}:data[5].length||purchaseReceipts?{...base,formatVersion:4 as const,costingVersions:data[5]}:base;
  return {value,reserve,generation,workspaceKeys:keys.length,costingRows:data[5]};
 }
 type RawSnapshot=ReturnType<typeof rawSnapshot>;
-type CurrentSnapshot=Omit<RawSnapshot,'value'>&{value:FullBackup};
-function readSnapshot(tx:IDBTransaction,read:TransactionRead,done:(value:CurrentSnapshot)=>void,onDirectoryFailure?:(raw:RawSnapshot,error:DirectoryIntegrityError)=>void){
+export function localStockCivilDay():string{const d=new Date();return stockCivilDay(String(d.getFullYear()).padStart(4,'0')+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'));}
+ type CurrentSnapshot=Omit<RawSnapshot,'value'>&{value:FullBackup;day:string};
+function readSnapshot(tx:IDBTransaction,read:TransactionRead,done:(value:CurrentSnapshot)=>void,onDirectoryFailure?:(raw:RawSnapshot,error:DirectoryIntegrityError)=>void,day=localStockCivilDay()){
  const data:unknown[][]=[],store=tx.objectStore(WORKSPACE);let keys:IDBValidKey[]=[];let values:unknown[]=[];let pending=2+DATA_STORES.length;
  const finish=()=>{
   if(--pending!==0)return;
@@ -283,7 +294,7 @@ function readSnapshot(tx:IDBTransaction,read:TransactionRead,done:(value:Current
    if(onDirectoryFailure&&error instanceof DirectoryIntegrityError){onDirectoryFailure(raw,error);return;}
    throw error;
   }
-  done({...raw,value});
+  done({...raw,value,day:stockCivilDay(day)});
  };
  read(store.getAllKeys(undefined,MAX_ROWS+1),value=>{keys=value;finish();});
  read(store.getAll(undefined,MAX_ROWS+1),value=>{values=value;finish();});
@@ -291,25 +302,25 @@ function readSnapshot(tx:IDBTransaction,read:TransactionRead,done:(value:Current
 }
 /** Project exactly one existing order event against an in-memory stock map.
  * Callers validate their proposed complete archive before any durable writes. */
-function projectStockEvent({record,order,next:nextOrder,command,receipt}:Omit<OrderStockCoordination,'scope'|'repeated'>,scope:readonly StockLineBinding[]|undefined,bySku:Map<string,StockLedgerV2>):OrderStockCommit{
+function projectStockEvent({record,order,next:nextOrder,command,receipt}:Omit<OrderStockCoordination,'scope'|'repeated'>,scope:readonly StockLineBinding[]|undefined,bySku:Map<string,StockLedgerV3>,day:string):OrderStockCommit{
  const confirming=command.action.type==='confirm',v2=confirming?command.action.materialPlan!==undefined:order.materialPlan!==undefined;
- const ledgers:StockLedgerV2[]=[],refs:{catalogId:string;revision:number}[]=[];
+ const ledgers:StockLedgerV3[]=[],refs:{catalogId:string;revision:number;day?:string}[]=[];
  const pins=v2?materialEffectPins(command):null;
  for(const planned of v2?materialEffects(order,command,scope!,nextOrder):stockActionsFor(order,command.action,scope)){
   const previous=bySku.get(planned.scope.catalogId);if(!previous)throw fail();
   const expected=pins?pins.get(planned.scope.catalogId):previous.events.length;
   if(expected===undefined||expected!==previous.events.length)throw new Error('Версия склада изменилась. Проверьте текущие данные.');
-  const next=applyStockCommandV2(previous,{...planned.scope,opId:command.opId,expectedRevision:expected,action:planned.action});
+  const tracked=!!stockLedgerExpiryDay(previous),action=planned.action,qty=action.type==='fulfill'?action.quantityMilli:action.type==='material_settle'?action.actualMilli:null,lot:StockLotEvidence|undefined=tracked?{day,kind:qty===null?'none':'take',lots:qty===null?[]:planStockFefo(previous,day,qty)}:undefined;const next=applyStockCommandV3(previous,{...planned.scope,opId:command.opId,expectedRevision:expected,action,...(lot?{lot}:{})});
   if(next===previous)throw fail();
-  bySku.set(planned.scope.catalogId,next);ledgers.push(next);refs.push({catalogId:planned.scope.catalogId,revision:next.events.length});
+  bySku.set(planned.scope.catalogId,next);ledgers.push(next);refs.push({catalogId:planned.scope.catalogId,revision:next.events.length,...(lot?{day}:{})});
  }
  const metadata:OrderStockMetadata|undefined=confirming||refs.length||v2?{version:v2?2:1,...(confirming?{scope}:{}),effects:refs}:undefined;
  const event:StoredOrderEvent={...command,...(metadata?{stock:metadata}:{})};
  const commit=appendOrderEvent(record,event,receipt);
  return {...commit,ledgers};
 }
-type QuickSaleProjection={order:Order;record:null}|{order:Order;record:RecordEnvelope;receipts:Receipt[];ledgers:StockLedgerV2[]};
-function projectQuickSale(value:FullBackup,input:OrderInput,opId:string,received:number,metadata?:PaymentMetadata):QuickSaleProjection{
+type QuickSaleProjection={order:Order;record:null}|{order:Order;record:RecordEnvelope;receipts:Receipt[];ledgers:StockLedgerV3[]};
+function projectQuickSale(value:FullBackup,input:OrderInput,opId:string,received:number,metadata:PaymentMetadata|undefined,day:string):QuickSaleProjection{
  const archive=withStock(value),businessId=archive.state.workspace?.id;
  if(input.businessId!==businessId)throw new Error('Продажа относится к другому бизнесу.');
  const {order:initial,record:creation,receipt:created}=prepareOrderCreation(input,opId);
@@ -352,13 +363,13 @@ function projectQuickSale(value:FullBackup,input:OrderInput,opId:string,received
  }
  if(changed.size){const [id,lines]=changed.entries().next().value!;throw new OrderSourceConflictError('catalog',id,'changed',lines);}
  if(initial.lines.some(l=>{const kind=l.catalogSnapshot&&catalog.get(l.catalogSnapshot.catalogId)?.kind;return kind==='recipe'||kind==='kit';})||
-    archive.formatVersion===4&&orderSources(archive,initial).costingSources.length)throw new Error('Рецепт или набор требует подтверждения фактического расхода материалов. Оформите обычный заказ.');
+    (archive.formatVersion===4||archive.formatVersion===5)&&orderSources(archive,initial).costingSources.length)throw new Error('Рецепт или набор требует подтверждения фактического расхода материалов. Оформите обычный заказ.');
  const bySku=new Map(archive.stockLedgers.map(ledger=>[ledger.scope.catalogId,ledger]));
  const scope=chooseConfirmStockScope(initial,catalog,archive.stockLedgers);
  let order=initial,record=creation;const receipts:Receipt[]=[created],affected=new Set<string>();
  for(const command of commands){
   const next=applyOrderCommand(order,command),receipt:Receipt={businessId:order.businessId,opId:command.opId,orderId:order.id,kind:'command',fingerprint:orderActionFingerprint(command.action),revision:next.revision};
-  const commit=projectStockEvent({record,order,next,command,receipt},scope,bySku);
+  const commit=projectStockEvent({record,order,next,command,receipt},scope,bySku,day);
   record=commit.record;receipts.push(commit.receipt);order=next;
   for(const ledger of commit.ledgers)affected.add(ledger.scope.catalogId);
  }
@@ -367,7 +378,7 @@ function projectQuickSale(value:FullBackup,input:OrderInput,opId:string,received
  fullWithStock({...archive,orders:[...archive.orders,record],orderOperations:[...archive.orderOperations,...receipts],stockLedgers:[...bySku.values()]});
  return {order,record,receipts,ledgers:[...affected].map(id=>bySku.get(id)!)};
 }
-export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generation:()=>number,restored:(value:number)=>void){
+export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generation:()=>number,restored:(value:number)=>void,today:()=>string=localStockCivilDay){
  function currentGeneration(raw:number,expected:number){if(raw!==expected)throw new RestoreGenerationError();}
  function interrupted(error:unknown):unknown{return error instanceof DOMException&&['InvalidStateError','TransactionInactiveError','AbortError'].includes(error.name)?new Error('Восстановление прервано.',{cause:error}):error;}
  function run<T>(write:boolean,work:(tx:IDBTransaction,current:CurrentSnapshot,finish:(value:T)=>void)=>void):Promise<T>{
@@ -379,7 +390,7 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    const read:TransactionRead=(request,success)=>{request.onsuccess=()=>{try{success(request.result);}catch(error){failure=interrupted(error);try{tx.abort();}catch{}}};};
    tx.oncomplete=()=>completed?resolve(result):reject(failure??new Error('Копия не подтверждена.'));
    tx.onabort=()=>reject(failure??tx.error??new Error('Восстановление прервано.'));
-   readSnapshot(tx,read,current=>{currentGeneration(current.generation,expectedGeneration);work(tx,current,value=>{result=value;completed=true;});});
+   readSnapshot(tx,read,current=>{currentGeneration(current.generation,expectedGeneration);work(tx,current,value=>{result=value;completed=true;});},undefined,today());
   });
  }
  function saveWorkspace(tx:IDBTransaction,current:CurrentSnapshot,proposed:WorkspaceState):StateRecord{
@@ -413,16 +424,16 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
  function draftObservation(current:CurrentSnapshot):PurchaseDraftObservation{
   const workspace=current.value.state.workspace;if(!workspace)throw Error('Сначала создайте бизнес.');
   const suppliers=current.value.directoryRecords.flatMap(row=>obj(row)&&row.kind==='supplier'?[row.record as Supplier]:[]);
-  const versions=current.value.purchasePlans??[],sources=purchasePlanSources(stockDirectoryRows(workspace.id,[...catalogMap(current.value.directoryRecords).values()],withStock(current.value).stockLedgers,workspace.stockMinimums)),ordered=orderedPurchases(versions);return {businessId:workspace.id,generation:current.generation,sources,planningSources:planningPurchaseSources(sources,ordered),ordered,nextSequence:nextPurchaseSequence(versions),suppliers,latest:purchaseDraftLatest(versions)};
+  const versions=current.value.purchasePlans??[],sources=purchasePlanSources(stockDirectoryRows(workspace.id,[...catalogMap(current.value.directoryRecords).values()],withStock(current.value).stockLedgers,workspace.stockMinimums,current.day)),ordered=orderedPurchases(versions);return {businessId:workspace.id,generation:current.generation,sources,planningSources:planningPurchaseSources(sources,ordered),ordered,nextSequence:nextPurchaseSequence(versions),suppliers,latest:purchaseDraftLatest(versions)};
  }
- function stockView(value:FullBackup,record:RecordEnvelope):OrderStockView{
+ function stockView(value:FullBackup,record:RecordEnvelope,day:string):OrderStockView{
   const orderId=record.orderId;
    const confirmed=record.events.find(event=>event.action.type==='confirm');
    if(!confirmed)return {state:'draft',lines:[]};
    if(!confirmed.stock?.scope)return {state:'legacy',lines:[]};
    const bySku=new Map(withStock(value).stockLedgers.map(ledger=>[ledger.scope.catalogId,ledger]));
    const reservations=new Map<string,Map<string,StockReservation|MaterialReservation>>();
-   const ownReservations=(id:string)=>{let own=reservations.get(id);if(!own){const ledger=bySku.get(id);if(!ledger)throw fail();own=new Map(stockSummaryV2(ledger).reservations.filter(row=>row.orderId===orderId).map(row=>[row.lineId,row]));reservations.set(id,own);}return own;};
+   const ownReservations=(id:string)=>{let own=reservations.get(id);if(!own){const ledger=bySku.get(id);if(!ledger)throw fail();own=new Map(stockSummaryV3(ledger,day).reservations.filter(row=>row.orderId===orderId).map(row=>[row.lineId,row]));reservations.set(id,own);}return own;};
    const lines=confirmed.stock.scope.map(binding=>{
     if(binding.mode!=='tracked')return {binding,reservation:null};
     const ledger=bySku.get(binding.source.catalogId);if(!ledger)throw fail();
@@ -445,7 +456,7 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
   const orders=(value.orders as RecordEnvelope[]).map(record=>record.events.reduce((prior,event)=>applyOrderCommand(prior,event),createOrder(record.initial))),report=financeReport(w.id,orders);
   return {reportFlavor:CASH_REPORT_FLAVOR,report,cash:projectFinanceCash(report,orders,value.cashMovements??[],period,MAX_ROWS*2),businessName:w.name,workspaceRevision:value.revision,...(w.documentTemplates?{documentTemplate:documentTemplate(w)}:{})};
  }
- function currentPlanning(value:FullBackup,expected:PlanningDocument):PlanningDocument{
+ function currentPlanning(value:FullBackup,expected:PlanningDocument,day:string):PlanningDocument{
   const workspace=value.state.workspace;if(!workspace)throw fail();
   const template=workspace.documentTemplates?documentTemplate(workspace):undefined;
   if(expected.kind==='estimate'){
@@ -457,7 +468,7 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    const orders=(value.orders as RecordEnvelope[]).map(record=>record.events.reduce((prior,event)=>applyOrderCommand(prior,event),createOrder(record.initial)));
    return {kind:'finance',document:buildFinanceDocument(financeReport(workspace.id,orders),workspace.name,value.revision,template)};
   }
-  return {kind:'purchase',document:buildPurchaseDocument({businessId:workspace.id,businessName:workspace.name,workspaceRevision:value.revision,...(template?{documentTemplate:template}:{}),rows:stockDirectoryRows(workspace.id,[...catalogMap(value.directoryRecords).values()],withStock(value).stockLedgers)})};
+  return {kind:'purchase',document:buildPurchaseDocument({businessId:workspace.id,businessName:workspace.name,workspaceRevision:value.revision,...(template?{documentTemplate:template}:{}),rows:stockDirectoryRows(workspace.id,[...catalogMap(value.directoryRecords).values()],withStock(value).stockLedgers,[],day)})};
  }
  function stockOrderRecord(value:FullBackup,orderId:string):RecordEnvelope|undefined{
   if(typeof orderId!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(orderId))throw new Error('Некорректный идентификатор заказа.');
@@ -488,12 +499,12 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    const scope=confirming?chooseConfirmStockScope(order,catalog,archive.stockLedgers):request.scope;
    const plan=command.action.type==='confirm'?command.action.materialPlan:undefined;
    if(confirming){
-    const sources=current.value.formatVersion===4?orderSources(current.value,order):{costingSources:[],historical:new Map<string,CatalogItem>()};
+    const sources=(current.value.formatVersion===4||current.value.formatVersion===5)?orderSources(current.value,order):{costingSources:[],historical:new Map<string,CatalogItem>()};
     const proposal=proposeMaterialPlan(order,sources.costingSources,sources.historical,catalog,id=>bySku.get(id)?.events.length??null,()=>null);
     if(proposal&&!plan)throw new Error('Сначала подтвердите норму и резерв материалов.');
     if(plan)checkMaterialPlan(plan,proposal,scope!);
    }
-   const commit=projectStockEvent(request,scope,bySku);
+   const commit=projectStockEvent(request,scope,bySku,current.day);
    const orders=archive.orders.map(row=>obj(row)&&row.orderId===order.id?commit.record:row);
    // Before any order, receipt or ledger write, validate the exact complete
    // proposed archive with the same limits and bidirectional evidence rules.
@@ -529,7 +540,7 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    for(const catalogId of ids)read(tx.objectStore(STOCK_STORE).get([request.order.businessId,catalogId]),ledger=>{
     if(ledger!==undefined)throw error;pending--;proveAbsent();
    });
-  }),
+  },today()),
  };
  async function costingApplication(original:CostingApplication,write:boolean):Promise<CostingApplicationView>{
   const command=structuredClone(original);
@@ -551,7 +562,7 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    const input=structuredClone(original),payment=structuredClone(metadata);
    return run<Order>(true,(tx,current,finish)=>{
     let projection:QuickSaleProjection;
-    try{projection=projectQuickSale(current.value,input,opId,received,payment);}
+    try{projection=projectQuickSale(current.value,input,opId,received,payment,current.day);}
     catch(e){if(e instanceof OrderSourceConflictError)throw e;throw new QuickSaleRejectedError(e);}
     if(projection.record){
      tx.objectStore(ORDER_STORE).add(projection.record);
@@ -605,7 +616,7 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
    const estimate=costingVersions(current.value).filter(isEstimateVersion).find(row=>row.snapshot.id===id&&row.snapshot.revision===revision)?.snapshot??null;
    finish({businessId:workspace.id,businessName:workspace.name,...(workspace.documentTemplates?{documentTemplate:documentTemplate(workspace)}:{}),estimate});
   }),
-  readLocalStock:(catalogId:string)=>run<StockLedgerV2|null>(false,(_tx,current,finish)=>{
+  readLocalStock:(catalogId:string)=>run<StockLedgerV3|null>(false,(_tx,current,finish)=>{
    if(typeof catalogId!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(catalogId))throw new Error('Некорректный идентификатор склада.');
    if(!current.value.state.workspace)throw new Error('Сначала создайте бизнес.');
    finish(withStock(current.value).stockLedgers.find(ledger=>ledger.scope.catalogId===catalogId)??null);
@@ -620,29 +631,30 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
   async reviewLocalPurchaseDraft(original:SavePurchaseDraft){const command=normalizeSavePurchaseDraft(structuredClone(original),MAX_ROWS);return run<'committed'|'absent'|'conflict'>(false,(_tx,current,finish)=>{const businessId=current.value.state.workspace?.id;if(!businessId)throw Error('Сначала создайте бизнес.');finish(purchaseDraftReceipt(current.value.purchasePlans??[],businessId,current.generation,command));});},
   async confirmLocalPurchaseOrder(original:ConfirmPurchaseOrder){const command=normalizeConfirmPurchaseOrder(structuredClone(original));return run<OrderedPurchaseSnapshot>(true,(tx,current,finish)=>{const old=current.value,versions=old.purchasePlans??[],plan=planConfirmPurchase(versions,draftObservation(current),command);if(plan.row.snapshot.state!=='ordered')throw Error('Некорректная операция закупки.');if(!plan.replayed){if(versions.length>=MAX_ROWS)throw tooLarge();compatibleSnapshot({...withStock(old),purchasePlans:[...versions,plan.row]});tx.objectStore(PURCHASE_PLAN_STORE).add(plan.row);}finish(plan.row.snapshot);});},
   async reviewLocalPurchaseOrder(original:ConfirmPurchaseOrder){const command=normalizeConfirmPurchaseOrder(structuredClone(original));return run<'committed'|'absent'|'conflict'>(false,(_tx,current,finish)=>{const businessId=current.value.state.workspace?.id;if(!businessId)throw Error('Сначала создайте бизнес.');finish(confirmPurchaseReceipt(current.value.purchasePlans??[],businessId,current.generation,command));});},
-  async applyLocalPurchaseMovement(original:PurchaseMovementCommand){const command=normalizePurchaseMovementCommand(structuredClone(original));return run<OrderedPurchaseSnapshot>(true,(tx,current,finish)=>{const old=current.value,versions=old.purchasePlans??[],plan=planPurchaseMovement(versions,draftObservation(current),command);if(plan.row.snapshot.state!=='ordered'||!plan.row.snapshot.action)throw Error('Некорректная операция закупки.');if(!plan.replayed){if(versions.length>=MAX_ROWS)throw tooLarge();const archive=withStock(old),purchasePlans=[...versions,plan.row],a=command.action;if(a.type==='receive'){if(isStockOpeningOperationId(command.opId))throw Error('Идентификатор зарезервирован для импорта начальных остатков.');const previous=archive.stockLedgers.find(l=>l.scope.catalogId===a.catalogId);if(!previous)throw fail();const next=applyStockCommandV2(previous,{businessId:command.businessId,catalogId:a.catalogId,unit:a.unit,expectedRevision:a.expectedStockRevision,opId:command.opId,action:{type:'purchase_intake',purchaseId:command.id,quantityMilli:a.quantityMilli}});if(next===previous)throw fail();const stockLedgers=archive.stockLedgers.map(l=>l===previous?next:l);fullWithStock({...archive,formatVersion:4,costingVersions:costingVersions(old),purchasePlans,stockLedgers});tx.objectStore(STOCK_STORE).put(next);}else compatibleSnapshot({...archive,purchasePlans});tx.objectStore(PURCHASE_PLAN_STORE).add(plan.row);}finish(plan.row.snapshot);});},
+  async applyLocalPurchaseMovement(original:PurchaseMovementCommand){const command=normalizePurchaseMovementCommand(structuredClone(original));return run<OrderedPurchaseSnapshot>(true,(tx,current,finish)=>{const old=current.value,versions=old.purchasePlans??[],plan=planPurchaseMovement(versions,draftObservation(current),command);if(plan.row.snapshot.state!=='ordered'||!plan.row.snapshot.action)throw Error('Некорректная операция закупки.');if(!plan.replayed){if(versions.length>=MAX_ROWS)throw tooLarge();const archive=withStock(old),purchasePlans=[...versions,plan.row],a=command.action;if(a.type==='receive'){if(isStockOpeningOperationId(command.opId))throw Error('Идентификатор зарезервирован для импорта начальных остатков.');const previous=archive.stockLedgers.find(l=>l.scope.catalogId===a.catalogId);if(!previous)throw fail();const next=applyStockCommandV3(previous,{businessId:command.businessId,catalogId:a.catalogId,unit:a.unit,expectedRevision:a.expectedStockRevision,opId:command.opId,action:{type:'purchase_intake',purchaseId:command.id,quantityMilli:a.quantityMilli},...(a.lot?{lot:a.lot}:{})});if(next===previous)throw fail();const stockLedgers=archive.stockLedgers.map(l=>l===previous?next:l);fullWithStock({...archive,formatVersion:4,costingVersions:costingVersions(old),purchasePlans,stockLedgers});tx.objectStore(STOCK_STORE).put(next);}else compatibleSnapshot({...archive,purchasePlans});tx.objectStore(PURCHASE_PLAN_STORE).add(plan.row);}finish(plan.row.snapshot);});},
   async reviewLocalPurchaseMovement(original:PurchaseMovementCommand){const command=normalizePurchaseMovementCommand(structuredClone(original));return run<'committed'|'absent'|'conflict'>(false,(_tx,current,finish)=>{const businessId=current.value.state.workspace?.id;if(!businessId)throw Error('Сначала создайте бизнес.');finish(purchaseMovementReceipt(current.value.purchasePlans??[],businessId,current.generation,command));});},
   readLocalStockDirectory:()=>run<ObservedStockDirectory>(false,(_tx,current,finish)=>{
    const workspace=current.value.state.workspace;if(!workspace)throw new Error('Сначала создайте бизнес.');
-   finish({businessId:workspace.id,businessName:workspace.name,workspaceRevision:current.value.revision,generation:current.generation,...(workspace.documentTemplates?{documentTemplate:documentTemplate(workspace)}:{}),rows:stockDirectoryRows(workspace.id,[...catalogMap(current.value.directoryRecords).values()],withStock(current.value).stockLedgers,workspace.stockMinimums)});
+   finish({businessId:workspace.id,businessName:workspace.name,workspaceRevision:current.value.revision,generation:current.generation,...(workspace.documentTemplates?{documentTemplate:documentTemplate(workspace)}:{}),rows:stockDirectoryRows(workspace.id,[...catalogMap(current.value.directoryRecords).values()],withStock(current.value).stockLedgers,workspace.stockMinimums,current.day),asOfDay:current.day});
   }),
   readLocalOrderStock:(orderId:string)=>run<OrderStockView|null>(false,(_tx,current,finish)=>{
-   const record=stockOrderRecord(current.value,orderId);finish(record?stockView(current.value,record):null);
+   const record=stockOrderRecord(current.value,orderId);finish(record?stockView(current.value,record,current.day):null);
   }),
   readLocalOrderStockSnapshot:(orderId:string)=>run<OrderStockSnapshot|null>(false,(_tx,current,finish)=>{
    const record=stockOrderRecord(current.value,orderId);if(!record){finish(null);return;}
-   const value=current.value,view=stockView(value,record),ledgers=withStock(value).stockLedgers;
-   let preview:OrderStockSnapshot['preview']=[],costingSources:OrderCostingSource[]=[],componentDemand:OrderStockSnapshot['componentDemand']=null,materialProposal:MaterialProposal|null=null;
-   if(view.state==='draft'||value.formatVersion===4){
+   const value=current.value,view=stockView(value,record,current.day),ledgers=withStock(value).stockLedgers;
+   let preview:OrderStockSnapshot['preview']=[],costingSources:OrderCostingSource[]=[],componentDemand:OrderStockSnapshot['componentDemand']=null,materialProposal:MaterialProposal|null=null,draftRelevant:string[]=[];
+   if(view.state==='draft'||(value.formatVersion===4||value.formatVersion===5)){
     const order=record.events.reduce((previous,event)=>applyOrderCommand(previous,event),createOrder(record.initial)),sources=orderSources(value,order);
     costingSources=sources.costingSources;
-    if(view.state==='draft'){const catalog=catalogMap(value.directoryRecords),available=stockAvailability(ledgers);
-     preview=draftStockPreview(order,catalog,ledgers,available);componentDemand=draftComponentDemand(order,costingSources,sources.historical,catalog,available);
+    if(view.state==='draft'){const catalog=catalogMap(value.directoryRecords),available=stockAvailability(ledgers,current.day);
+     preview=draftStockPreview(order,catalog,ledgers,available);const trackedLines=new Set(preview.filter(p=>p.mode==='tracked').map(p=>p.lineId));draftRelevant=order.lines.flatMap(line=>line.catalogSnapshot&&trackedLines.has(line.id)?[line.catalogSnapshot.catalogId]:[]);componentDemand=draftComponentDemand(order,costingSources,sources.historical,catalog,available);
      const revisions=new Map(ledgers.map(l=>[l.scope.catalogId,l.events.length]));materialProposal=proposeMaterialPlan(order,costingSources,sources.historical,catalog,id=>revisions.get(id)??null,available,componentDemand);
     }
    }
-   const relevant=new Set([...view.lines.flatMap(row=>row.binding.mode==='tracked'?[row.binding.source.catalogId]:[]),...(view.materials??[]).map(row=>row.catalogId)]);
-   finish({businessId:record.businessId,orderId:record.orderId,orderRevision:record.events.length,view,preview,costingSources,componentDemand,...(materialProposal?{materialProposal}:{}),ledgerRevisions:ledgers.filter(l=>relevant.has(l.scope.catalogId)).map(l=>({catalogId:l.scope.catalogId,revision:l.events.length}))});
+   const expiryReturns=view.lines.flatMap(row=>{if(row.binding.mode!=='tracked'||!row.reservation||row.reservation.fulfilledMilli<=row.reservation.returnedMilli)return [];const ledger=ledgers.find(l=>row.binding.mode==='tracked'&&l.scope.catalogId===row.binding.source.catalogId);const options=ledger&&stockReturnLots(ledger,record.orderId,row.binding.lineId);return options?[{lineId:row.binding.lineId,day:current.day,...options}]:[];});
+   const relevant=new Set([...view.lines.flatMap(row=>row.binding.mode==='tracked'?[row.binding.source.catalogId]:[]),...(view.materials??[]).map(row=>row.catalogId)]);const expiryRelevant=new Set([...relevant,...draftRelevant,...(componentDemand?.groups??[]).map(r=>r.catalogId)]);
+   finish({businessId:record.businessId,orderId:record.orderId,orderRevision:record.events.length,view,preview,costingSources,componentDemand,...(ledgers.some(l=>expiryRelevant.has(l.scope.catalogId)&&stockLedgerExpiryDay(l))?{expiryDay:current.day}:{}),...(expiryReturns.length?{expiryReturns}:{}),...(materialProposal?{materialProposal}:{}),ledgerRevisions:ledgers.filter(l=>relevant.has(l.scope.catalogId)).map(l=>({catalogId:l.scope.catalogId,revision:l.events.length}))});
   }),
   async readLocalFinanceCashObservation(original:CashPeriod){
    const period=normalizeCashPeriod(original);
@@ -679,18 +691,19 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
     finish(projection.result);
    });
   },
-  applyLocalStock:async(original:StockCommand)=>{
+  applyLocalStock:async(original:StockCommandV3)=>{
    const command=structuredClone(original);
-   return run<StockLedgerV2>(true,(tx,current,finish)=>{
+   return run<StockLedgerV3>(true,(tx,current,finish)=>{
     if(!command||command.businessId!==current.value.state.workspace?.id)throw new Error('Операция склада относится к другому бизнесу.');
     assertManualStockAction(command.action);
     const item=catalogMap(current.value.directoryRecords).get(command.catalogId);
     if(!item)throw new Error('Товар склада не найден в каталоге.');
     const archive=withStock(current.value);
     const previous=archive.stockLedgers.find(ledger=>ledger.scope.catalogId===command.catalogId);
-    const next=applyStockCommandV2(previous??createStockLedger(item),command);
+    const next=applyStockCommandV3(previous??createStockLedger(item),command);
     // Exact replay is a no-op, including no rewrite of the recovery slot.
     if(previous===next){finish(next);return;}
+    if((command.action.type==='expiry_enable'?command.action.day:command.lot?.day)!==undefined&&(command.action.type==='expiry_enable'?command.action.day:command.lot?.day)!==current.day)throw Error('Дата складского снимка изменилась.');
     // New manual events may not create import receipts. Previously
     // recorded exact manual/stock receipts remain replayable read-only.
     if(isStockOpeningOperationId(command.opId))throw new Error('Идентификатор зарезервирован для импорта начальных остатков.');
@@ -701,8 +714,8 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
   },
   applyLocalStockReturn:async(original:StockReturnCommand)=>{
    const command=structuredClone(original);
-   return run<StockLedgerV2>(true,(tx,current,finish)=>{
-    if(!exact(command,['businessId','catalogId','unit','opId','expectedRevision','expectedOrderRevision','orderId','lineId','quantityMilli']))throw new Error('Некорректная операция физического возврата.');
+   return run<StockLedgerV3>(true,(tx,current,finish)=>{
+    if(!exact(command,['businessId','catalogId','unit','opId','expectedRevision','expectedOrderRevision','orderId','lineId','quantityMilli',...(Object.hasOwn(command,'lot')?['lot']:[])]))throw new Error('Некорректная операция физического возврата.');
     if(command.businessId!==current.value.state.workspace?.id)throw new Error('Операция склада относится к другому бизнесу.');
     const archive=withStock(current.value),record=archive.orders.find(row=>obj(row)&&row.orderId===command.orderId) as RecordEnvelope|undefined;
     const binding=record?.events.find(event=>event.action.type==='confirm')?.stock?.scope?.find(line=>line.lineId===command.lineId);
@@ -711,9 +724,10 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
     const previous=archive.stockLedgers.find(ledger=>ledger.scope.catalogId===command.catalogId);if(!previous)throw fail();
     // Current full history has already proven all order movements. The pure
     // reducer checks the original operation fingerprint and cumulative bound.
-    const next=applyStockCommandV2(previous,{businessId:command.businessId,catalogId:command.catalogId,unit:command.unit,opId:command.opId,expectedRevision:command.expectedRevision,
-     action:{type:'return',orderId:command.orderId,lineId:command.lineId,quantityMilli:command.quantityMilli,orderRevision:command.expectedOrderRevision}});
+    const next=applyStockCommandV3(previous,{businessId:command.businessId,catalogId:command.catalogId,unit:command.unit,opId:command.opId,expectedRevision:command.expectedRevision,
+     action:{type:'return',orderId:command.orderId,lineId:command.lineId,quantityMilli:command.quantityMilli,orderRevision:command.expectedOrderRevision},...(command.lot?{lot:command.lot}:{})});
     if(next===previous){finish(next);return;}
+    if(command.lot&&command.lot.day!==current.day)throw Error('Дата складского снимка изменилась.');
     if(command.expectedOrderRevision!==record.events.length)throw new Error('Версия заказа изменилась. Проверьте текущие данные.');
     const stockLedgers=archive.stockLedgers.map(ledger=>ledger===previous?next:ledger);
     // Physical return is an authoritative stock event, never an order or
@@ -746,7 +760,7 @@ export function makeFullBackupStore(db:IDBDatabase,isClosed:()=>boolean,generati
      if(!isSavedPlanningRecord(existing)||existing.note!==sellerNote||!equalSavedValue(expected,planningOriginal(existing,workspace,existing.kind==='estimate'?historicalEstimate(old,existing.sourceId,existing.sourceRevision):undefined,MAX_ROWS)))throw new Error('Идентификатор сохранения уже занят другим документом или примечанием.');
      finish(existing);return;
     }
-    const actual=currentPlanning(old,expected);if(!equalSavedValue(expected,actual))throw new Error('Данные или оформление изменились. Откройте актуальный документ перед сохранением.');
+    const actual=currentPlanning(old,expected,current.day);if(!equalSavedValue(expected,actual))throw new Error('Данные или оформление изменились. Откройте актуальный документ перед сохранением.');
     if(rows.length>=MAX_ROWS)throw tooLarge();const row=createPlanningRecord(actual,id,nextSavedDocumentVersion(rows,actual.kind,identity.sourceId),sellerNote,actual.kind==='estimate'?historicalEstimate(old,identity.sourceId,identity.sourceRevision)?.opId:undefined);
     compatibleSnapshot({...withStock(old),savedDocuments:sortedSavedDocuments([...rows,row])});tx.objectStore(SAVED_DOCUMENT_STORE).add(row);finish(row);
    });

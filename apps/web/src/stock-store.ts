@@ -1,50 +1,51 @@
-import {stockSummaryV2,stockActionFingerprintV2,type StockAction,type StockActionV2,type StockCommand,type StockLedgerV2,type StockScope} from '../../../packages/domain/src/stock.ts';
+import type {StockLotEvidence} from '../../../packages/domain/src/stock-lots.ts';
+import {stockSummaryV3,stockLedgerExpiryDay,stockCommandFingerprintV3,type StockActionV3,type StockCommandV3,type StockLedgerV3,type StockScope} from '../../../packages/domain/src/stock.ts';
 import type {CatalogItem} from '../../../packages/domain/src/catalog.ts';
 import type {ExpectedStockEffect,OrderStockView} from './order-stock.ts';
 import type {ObservedStockDirectory,OrderStockSnapshot} from './stock-view.ts';
 
 // One durable event ledger per explicit SKU. No stored balance or extra receipt table.
 export const STOCK_STORE='stock_ledgers';
-export type StockReturnCommand=StockScope&{readonly opId:string;readonly expectedRevision:number;readonly expectedOrderRevision:number;readonly orderId:string;readonly lineId:string;readonly quantityMilli:number};
+export type StockReturnCommand=StockScope&{readonly opId:string;readonly expectedRevision:number;readonly expectedOrderRevision:number;readonly orderId:string;readonly lineId:string;readonly quantityMilli:number;readonly lot?:StockLotEvidence};
 export interface LocalStockStore{
- readLocalStock(catalogId:string):Promise<StockLedgerV2|null>;
+ readLocalStock(catalogId:string):Promise<StockLedgerV3|null>;
  readLocalStockDirectory():Promise<ObservedStockDirectory>;
  readLocalOrderStockSnapshot(orderId:string):Promise<OrderStockSnapshot|null>;
  readLocalOrderStock(orderId:string):Promise<OrderStockView|null>;
- applyLocalStock(command:StockCommand):Promise<StockLedgerV2>;
- applyLocalStockReturn(command:StockReturnCommand):Promise<StockLedgerV2>;
+ applyLocalStock(command:StockCommandV3):Promise<StockLedgerV3>;
+ applyLocalStockReturn(command:StockReturnCommand):Promise<StockLedgerV3>;
 }
 export function createStockStore(db:IDBDatabase):void{
  if(!db.objectStoreNames.contains(STOCK_STORE))db.createObjectStore(STOCK_STORE,{keyPath:['scope.businessId','scope.catalogId']});
 }
-function manual(action:StockActionV2):boolean{return !!action&&['opening','intake','adjust','writeoff'].includes(action.type);}
-export function assertManualStockAction(action:StockAction):void{
+function manual(action:StockActionV3):boolean{return !!action&&['opening','intake','adjust','writeoff','expiry_enable'].includes(action.type);}
+export function assertManualStockAction(action:StockActionV3):void{
  if(!manual(action))throw new Error('Складские операции заказа недоступны через ручное движение.');
 }
-function assertCatalog(ledger:StockLedgerV2,item:CatalogItem|null):void{
+function assertCatalog(ledger:StockLedgerV3,item:CatalogItem|null):void{
  if(!item||item.kind!=='product'||item.id!==ledger.scope.catalogId||item.businessId!==ledger.scope.businessId||item.unit!==ledger.scope.unit)
   throw new Error('Склад привязан к виду товара, бизнесу и единице измерения. Изменение несовместимо со складом.');
 }
 /** Replay the pure domain as the only source of physical quantities. */
-function validateStockLedgerV2(raw:unknown,item:CatalogItem|null):StockLedgerV2{
- const ledger=raw as StockLedgerV2;
- stockSummaryV2(ledger);assertCatalog(ledger,item);
+function validateStockLedgerV3(raw:unknown,item:CatalogItem|null):StockLedgerV3{
+ const ledger=raw as StockLedgerV3;
+ stockSummaryV3(ledger,stockLedgerExpiryDay(ledger));assertCatalog(ledger,item);
  return ledger;
 }
-export function validateStockArchive(businessId:string|null,rows:readonly unknown[],catalog:ReadonlyMap<string,CatalogItem>,maxRows:number,effects:readonly ExpectedStockEffect[],orderRevisions:ReadonlyMap<string,number>):StockLedgerV2[]{
+export function validateStockArchive(businessId:string|null,rows:readonly unknown[],catalog:ReadonlyMap<string,CatalogItem>,maxRows:number,effects:readonly ExpectedStockEffect[],orderRevisions:ReadonlyMap<string,number>):StockLedgerV3[]{
  const key=(scope:{businessId:string;catalogId:string},opId:string)=>JSON.stringify([scope.businessId,scope.catalogId,opId]);
  const expected=new Map<string,ExpectedStockEffect>();
  for(const effect of effects){const id=key(effect.scope,effect.opId);if(expected.has(id))throw new Error('Складская операция заказа повторяется.');expected.set(id,effect);}
- const seen=new Set<string>(),returns=new Set<string>(),result:StockLedgerV2[]=[];let eventCount=0;
+ const seen=new Set<string>(),returns=new Set<string>(),result:StockLedgerV3[]=[];let eventCount=0;
  const lineKey=(orderId:string,lineId:string)=>JSON.stringify([orderId,lineId]);
  const invalid=()=>new Error('История склада и подтверждения заказа не согласованы.');
  for(let index=0;index<rows.length;index++){
   if(!Object.hasOwn(rows,index))throw new Error('История склада не согласована.');
-  const ledger=rows[index] as StockLedgerV2;
+  const ledger=rows[index] as StockLedgerV3;
   if(!ledger||!Array.isArray(ledger.events)||!ledger.scope||ledger.scope.businessId!==businessId||seen.has(ledger.scope.catalogId))throw new Error('История склада не согласована.');
   eventCount+=ledger.events.length;
   if(eventCount>maxRows)throw new Error('Копия превышает локальный предел количества складских операций.');
-  const validated=validateStockLedgerV2(ledger,catalog.get(ledger.scope.catalogId)??null);
+  const validated=validateStockLedgerV3(ledger,catalog.get(ledger.scope.catalogId)??null);
   const lastOrderRevision=new Map<string,number>(),issued=new Set<string>();
   // Each durable reservation attests the then-current catalogue revision
   // for this SKU. Only this ledger orders those observations; a later
@@ -63,7 +64,7 @@ export function validateStockArchive(businessId:string|null,rows:readonly unknow
     returns.add(event.opId);lastOrderRevision.set(action.orderId,pin);continue;
    }
    const id=key(validated.scope,event.opId),effect=expected.get(id);
-   if(!effect||effect.scope.unit!==validated.scope.unit||effect.revision!==event.revision||event.fingerprint!==stockActionFingerprintV2(effect.scope,effect.opId,effect.action)||effect.orderRevision<=previous)throw invalid();
+   if(!effect||effect.scope.unit!==validated.scope.unit||effect.revision!==event.revision||effect.day!==event.lot?.day||event.fingerprint!==stockCommandFingerprintV3(effect.scope,{...effect.scope,opId:effect.opId,expectedRevision:event.revision-1,action:effect.action,...(event.lot?{lot:event.lot}:{})})||effect.orderRevision<=previous)throw invalid();
    if(action.type==='reserve'||action.type==='reserve_v2'){
     const revision=action.lines[0].source.catalogVersion;
     if((observedCatalogRevision!==null&&revision<observedCatalogRevision)||action.lines.some(line=>line.source.catalogVersion!==revision))throw invalid();
@@ -80,5 +81,5 @@ export function validateStockArchive(businessId:string|null,rows:readonly unknow
 }
 export function assertStockCatalogChange(raw:unknown,current:CatalogItem|null,next:CatalogItem):void{
  if(raw===undefined)return;
- assertCatalog(validateStockLedgerV2(raw,current),next);
+ assertCatalog(validateStockLedgerV3(raw,current),next);
 }

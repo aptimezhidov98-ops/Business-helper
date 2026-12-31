@@ -1,3 +1,5 @@
+import {watchStockCivilDay,lotFormEvidence,existingLotField,renderLotFields,type LotField} from './lot-form.ts';
+import {lotTotal} from '../../../packages/domain/src/stock-lots.ts';
 import {CASH_METHODS,normalizePaymentMetadata,type CashMethod,type PaymentMetadata} from '../../../packages/domain/src/payment-reference.ts';
 import type {DocumentTemplate} from '../../../packages/domain/src/document-template.ts';
 import { useEffect,useLayoutEffect,useRef,useState,type FormEvent } from 'react';
@@ -132,7 +134,8 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
   const current=typeof next==='function'?next(actionFormRef.current):next;
   actionFormRef.current=current;setActionFormState(current);
  }
- const [returnForm,setReturnForm]=useState<{intent:PhysicalReturnIntent;value:string}|null>(null),[failedReturn,setFailedReturn]=useState<StockReturnCommand|null>(null);
+ const [returnForm,setReturnFormState]=useState<{intent:PhysicalReturnIntent;value:string;lots?:LotField[]}|null>(null),[failedReturn,setFailedReturn]=useState<StockReturnCommand|null>(null);
+ const returnFormRef=useRef<typeof returnForm>(null);function setReturnForm(next:typeof returnForm){returnFormRef.current=next;setReturnFormState(next);}
  const [expandedCosting,setExpandedCosting]=useState<string|null>(null),[expandedDemand,setExpandedDemand]=useState<string|null>(null);
  const snapshotStore=useRef<LocalStore|null>(null);
  const returnPending=useRef<StockReturnCommand|null>(null),stockRef=useRef<OrderStockSnapshot|null>(null),stockSeq=useRef(0);
@@ -209,9 +212,9 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
   if(!editing?.repeat)void refreshSources();const focus=()=>void refreshSources();window.addEventListener('focus',focus);
   return()=>{choiceSeq.current++;bc?.close();window.removeEventListener('focus',focus);};
  },[editingSources,store,businessId,demo]);
- useLayoutEffect(()=>{onInteractionState(Boolean(workflowEditor||editing||actionForm||returnForm||failedCommand||failedCreate||failedReturn||editConflict),busy||Boolean(failedCommand||failedCreate||failedReturn));return()=>onInteractionState(false,false);},[workflowEditor,editing,actionForm,returnForm,failedCommand,failedCreate,failedReturn,editConflict,busy]);
+ useLayoutEffect(()=>{onInteractionState(Boolean(workflowEditor||editing||actionForm||returnFormRef.current||failedCommand||failedCreate||failedReturn||editConflict),busy||Boolean(failedCommand||failedCreate||failedReturn));return()=>onInteractionState(false,false);},[workflowEditor,editing,actionForm,returnForm,failedCommand,failedCreate,failedReturn,editConflict,busy]);
  useEffect(()=>{
-  const warn=(event:BeforeUnloadEvent)=>{if(workflowEditor||editing||actionForm||returnForm||busyRef.current||returnPending.current||failedCommand||failedCreate||editConflict){event.preventDefault();event.returnValue='';}};
+  const warn=(event:BeforeUnloadEvent)=>{if(workflowEditor||editing||actionForm||returnFormRef.current||busyRef.current||returnPending.current||failedCommand||failedCreate||editConflict){event.preventDefault();event.returnValue='';}};
   window.addEventListener('beforeunload',warn);return()=>window.removeEventListener('beforeunload',warn);
  },[workflowEditor,editing,actionForm,returnForm,failedCommand,failedCreate,editConflict]);
  function notify(stockChanged=false){
@@ -232,7 +235,7 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
   setError(error.message+' Заказ не изменён. Обновите справочник, явно выберите источник заново или отвяжите его.');
  }
  async function runCommand(command:OrderCommand,retry=false):Promise<boolean>{
-  if((retry?failedCommandRef.current!==command:failedCommandRef.current!==null)||failedCreateRef.current||returnPending.current||returnForm||!begin())return false;
+  if((retry?failedCommandRef.current!==command:failedCommandRef.current!==null)||failedCreateRef.current||returnPending.current||returnFormRef.current||!begin())return false;
   try{
    let next:Order;
    if(demo){
@@ -283,7 +286,7 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
  function formEditable(){return idleEditable()&&!workflowEditorRef.current;}
  function workflowEditable(edit:WorkflowEdit){return idleEditable()&&workflowEditorRef.current===edit;}
  function openWorkflowEditor(){
-  if(!onSaveWorkflow||!formEditable()||selectedIdRef.current||editingRef.current||actionFormRef.current||returnForm)return;
+  if(!onSaveWorkflow||!formEditable()||selectedIdRef.current||editingRef.current||actionFormRef.current||returnFormRef.current)return;
   setWorkflowEditor({base:structuredClone(workflow),draft:structuredClone(workflow)});setError('');setSuccess('');
  }
  function changeWorkflow(edit:WorkflowEdit,draft:OrderWorkflow){if(workflowEditable(edit))setWorkflowEditor({...edit,draft});}
@@ -309,14 +312,14 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
   if(!demo)setChoices(loaded?{...loaded,clientError:'',catalogError:'',pinError:loaded.pins?'':'Закрепления недоступны.',loading:false,sequence:choiceSeq.current}:{clients:null,catalog:null,clientError:'',catalogError:'',pins:null,pinError:'',loading:true,sequence:choiceSeq.current});
  }
  function startEditing(edit:Editing){
-  if(!formEditable()||returnForm||actionFormRef.current||editingRef.current)return;
+  if(!formEditable()||returnFormRef.current||actionFormRef.current||editingRef.current)return;
   showEditing(edit);
  }
  function openNew(){startEditing({...initialStageForm(makeOrderForm(),workflow),existing:null,detailsOnly:false});}
  function openQuickSale(){if(!demo)startEditing({form:makeOrderForm(),existing:null,detailsOnly:false,quick:emptyPayment()});}
  function openEdit(order:Order,detailsOnly:boolean){startEditing({form:formFromOrder(order),existing:order,detailsOnly});}
  async function openRepeat(order:Order){
-  if(!formEditable()||returnForm||actionFormRef.current||editingRef.current||selectedIdRef.current!==order.id||!begin())return;
+  if(!formEditable()||returnFormRef.current||actionFormRef.current||editingRef.current||selectedIdRef.current!==order.id||!begin())return;
   try{
    if(!demo&&!store)throw new Error('Локальные данные недоступны.');
    const [current,clients,catalog,pins]=demo?[order,demoEntries.filter((entry):entry is Client=>'phone'in entry),demoEntries.filter((entry):entry is CatalogItem=>'priceRule'in entry),null]:await Promise.all([store!.readLocalOrder(order.id),store!.listLocalClients(),store!.listLocalCatalogItems(),store!.readState().then(row=>pinBasis(row,businessId)).catch(()=>null)]);
@@ -327,7 +330,7 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
   }catch(e){if(scopeCurrent()){setError(errorText(e));pendingRefresh.current=true;}}
   finally{end();}
  }
- function openOrder(o:Order){if(!formEditable()||returnForm||actionFormRef.current||editingRef.current)return;invalidateStock();setSelectedId(o.id);setError('');setSuccess('');setFailedCommand(null);setFailedCreate(null);setSourceConflict(null);setSourceConflictLines([]);setActionForm(null);}
+ function openOrder(o:Order){if(!formEditable()||returnFormRef.current||actionFormRef.current||editingRef.current)return;invalidateStock();setSelectedId(o.id);setError('');setSuccess('');setFailedCommand(null);setFailedCreate(null);setSourceConflict(null);setSourceConflictLines([]);setActionForm(null);}
  function discardEdit(){if(editing&&editEditable(editing)&&window.confirm('Уйти без сохранения введённых данных?')){setEditing(null);setSourceConflict(null);setSourceConflictLines([]);setEditConflict(null);setError('');}}
  function changeField<K extends keyof OrderForm>(key:K,value:OrderForm[K]){
   if(!editing||!editEditable(editing))return;
@@ -385,7 +388,7 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
   if(editing?.quick&&editEditable(editing))setEditing({...editing,quick:{...editing.quick,...patch}});
  }
  async function executeCreate(attempt:CreateAttempt,retry=false){
-  if((retry?failedCreateRef.current!==attempt:failedCreateRef.current!==null)||returnPending.current||returnForm||!begin())return;
+  if((retry?failedCreateRef.current!==attempt:failedCreateRef.current!==null)||returnPending.current||returnFormRef.current||!begin())return;
   try{
    if(!demo&&!store)throw new Error('Локальные данные недоступны.');
    const quick=attempt.received!==undefined;if(quick&&demo)throw new Error('Быстрая продажа доступна в локальном бизнесе.');
@@ -415,14 +418,14 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
  const selected=orders.find(o=>o.id===selectedId)??null;
  const selectedPrepayment=selected?(selected.confirmed?selected.prepayment??null:quotePrepayment(selected)):null;
  function assignWorkStage(id:string){
-  if(!selected||!formEditable()||editingRef.current||actionFormRef.current||returnForm||selectedIdRef.current!==selected.id||!['draft','confirmed','in_progress'].includes(selected.status))return;
+  if(!selected||!formEditable()||editingRef.current||actionFormRef.current||returnFormRef.current||selectedIdRef.current!==selected.id||!['draft','confirmed','in_progress'].includes(selected.status))return;
   const stage=id?workflow.stages.find(row=>row.id===id):null;if(id&&!stage)return;
   if((stage??null)===null&&!selected.workStage||stage&&selected.workStage?.id===stage.id&&selected.workStage.name===stage.name)return;
   void runCommand(commandFor(selected,{type:'set_work_stage',stage:stage??null}));
  }
 
  function changeArchive(value:boolean){
-  if(!selected||!formEditable()||editingRef.current||actionFormRef.current||returnForm||selectedIdRef.current!==selected.id)return;
+  if(!selected||!formEditable()||editingRef.current||actionFormRef.current||returnFormRef.current||selectedIdRef.current!==selected.id)return;
   if(value?!canArchiveOrder(selected):!selected.archived)return;
   const obligations=value?archiveObligations(selected):null;
   if(obligations&&!window.confirm(archivedBalance(selected)+' Архив не удаляет задолженность, оплату или возврат. Переместить заказ в архив?'))return;
@@ -445,15 +448,15 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
   }
   const bc=!selected.confirmed&&'BroadcastChannel'in window?new BroadcastChannel(DIRECTORY_CHANNEL):null;
   if(bc)bc.onmessage=e=>{if(e.data?.businessId===businessId&&e.data.kind==='catalog')void loadStock();};
-  void loadStock();return()=>{stockSeq.current++;stockRef.current=null;bc?.close();};
+  const stopDay=watchStockCivilDay(()=>void loadStock());void loadStock();return()=>{stopDay();stockSeq.current++;stockRef.current=null;bc?.close();};
  },[scope,listCurrent,selectedId,selected?.revision,editingSources,stockEpoch]);
  const stock=!demo&&store&&snapshotStore.current===store&&selected&&stockSnapshot?.businessId===businessId&&stockSnapshot.orderId===selected.id&&stockSnapshot.orderRevision===selected.revision?stockSnapshot:null;
  const costingByLine=new Map(stock?.costingSources.map(row=>[row.lineId,row.snapshot]));
  function openPhysicalReturn(lineId:string){
-  if(!selected||!formEditable()||actionFormRef.current||returnForm||editingRef.current||selectedIdRef.current!==selected.id||!stockRef.current)return;
-  try{const intent=capturePhysicalReturn(selected,stockRef.current,lineId,crypto.randomUUID());setReturnForm({intent,value:formatQuantity(intent.maxMilli)});setError('');setSuccess('');}catch(e){setError(errorText(e));}
+  if(!selected||!formEditable()||actionFormRef.current||returnFormRef.current||editingRef.current||selectedIdRef.current!==selected.id||!stockRef.current||snapshotStore.current!==store)return;
+  try{const intent=capturePhysicalReturn(selected,stockRef.current,lineId,crypto.randomUUID());setReturnForm({intent,value:formatQuantity(intent.maxMilli),...(intent.expiry?{lots:[...intent.expiry.lots.map(l=>existingLotField(l,'0')),...(intent.expiry.legacyMilli?[existingLotField({id:intent.command.opId,expiresOn:null,quantityMilli:intent.expiry.legacyMilli},'0')]:[])]}:{})});setError('');setSuccess('');}catch(e){setError(errorText(e));}
  }
- function clearPhysicalReturn(){returnPending.current=null;setFailedReturn(null);setReturnForm(null);}
+ function clearPhysicalReturn(retain=false){returnPending.current=null;setFailedReturn(null);if(!retain)setReturnForm(null);}
  async function runPhysicalReturn(command:StockReturnCommand){
   if(failedCommandRef.current||failedCreateRef.current||returnPending.current&&returnPending.current!==command||!begin())return;
   returnPending.current=command;setFailedReturn(command);
@@ -466,27 +469,34 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
  async function reviewPhysicalReturn(){
   const command=returnPending.current;if(!command||!store||!begin())return;
   try{
-   const ledger=await store.readLocalStock(command.catalogId),status=stockReceiptStatus(ledger,stockReturnReceiptCommand(command));if(!scopeCurrent())return;clearPhysicalReturn();
-   if(status==='committed'){setSuccess('Физический возврат уже был сохранён. Повтор не нужен.');notify(true);}else if(status==='absent')setSuccess('Возврат не записан. Проверьте актуальные данные и откройте действие заново.');else setError('Этот идентификатор занят другой операцией. Проверьте склад.');
+   const ledger=await store.readLocalStock(command.catalogId),status=stockReceiptStatus(ledger,stockReturnReceiptCommand(command));if(!scopeCurrent())return;const retained=status!=='committed'&&!!returnFormRef.current?.lots;clearPhysicalReturn(retained);if(retained&&status==='conflict'&&returnFormRef.current){const old=returnFormRef.current,opId=crypto.randomUUID();setReturnForm({...old,intent:{...old.intent,command:{...old.intent.command,opId}},lots:old.lots!.map(l=>l.id===old.intent.command.opId?{...l,id:opId}:l)});}
+   if(status==='committed'){setSuccess('Физический возврат уже был сохранён. Повтор не нужен.');notify(true);}else if(status==='absent')setSuccess(retained?'Возврат не записан. Введённые партии сохранены в форме.':'Возврат не записан. Проверьте актуальные данные и откройте действие заново.');else setError(retained?'Этот идентификатор занят другой операцией. Введённые партии сохранены; проверьте склад.':'Этот идентификатор занят другой операцией. Проверьте склад.');
   }catch(e){if(scopeCurrent())setError(errorText(e));}
   finally{if(scopeCurrent()){pendingRefresh.current=true;end();}}
  }
+ function rebasePhysicalReturn(base:NonNullable<typeof returnForm>){
+  if(!base.lots||returnFormRef.current!==base||!selected||!formEditable()||!stockRef.current||selectedIdRef.current!==selected.id||!window.confirm('Проверили актуальную выдачу и хотите сохранить введённые партии возврата в обновлённой форме?'))return;
+  try{const intent=capturePhysicalReturn(selected,stockRef.current,base.intent.command.lineId,crypto.randomUUID());if(!intent.expiry)throw Error('Учёт партий изменился. Откройте актуальный возврат заново.');
+   const latest=new Map(intent.expiry.lots.map(l=>[l.id,l]));if(intent.expiry.legacyMilli)latest.set(intent.command.opId,{id:intent.command.opId,expiresOn:null,quantityMilli:intent.expiry.legacyMilli});
+   const lots:LotField[]=base.lots.map(l=>{const id=l.id===base.intent.command.opId?intent.command.opId:l.id,actual=latest.get(id);latest.delete(id);return {...l,id,limit:actual?.quantityMilli??0};});for(const l of latest.values())lots.push(existingLotField(l,'0'));
+   setReturnForm({...base,intent,lots});setError('');setSuccess('');}catch(e){setError(errorText(e));}
+ }
  function submitPhysicalReturn(event:FormEvent){
-  event.preventDefault();if(!returnForm||!selected||!formEditable())return;
-  try{if(selected.revision!==returnForm.intent.command.expectedOrderRevision)throw new Error('Заказ изменился. Откройте возврат заново.');void runPhysicalReturn(preparePhysicalReturn(returnForm.intent,stockRef.current,returnForm.value));}catch(e){setError(errorText(e));}
+  event.preventDefault();if(!returnForm||returnFormRef.current!==returnForm||!selected||!formEditable())return;
+  try{if(selected.revision!==returnForm.intent.command.expectedOrderRevision)throw new Error('Заказ изменился. Откройте возврат заново.');const lot=returnForm.lots&&returnForm.intent.expiry?lotFormEvidence(returnForm.lots,returnForm.intent.command.unit,returnForm.intent.expiry.day,'take'):undefined;const evidence=lot?{...lot,kind:'add' as const}:undefined;void runPhysicalReturn(preparePhysicalReturn(returnForm.intent,stockRef.current,lot?formatQuantity(lotTotal(lot.lots)):returnForm.value,evidence));}catch(e){setError(errorText(e));}
  }
 
  const viewOrders=filterOrders(orders,filter,search);
  const actionLabels:Record<ActionForm['kind'],string>={receive:'Записать полученную оплату',refund:'Записать возврат денег',fulfill_line:'Отметить выполненное количество',cancel_line:'Отменить часть позиции',cancel_all:'Отменить оставшиеся позиции',set_price:'Уточнить согласованную цену',manufacture_line:'Отметить изготовление',confirm_materials:'Подтвердить норму и резерв материалов',confirm_prepayment:'Подтвердить условия предоплаты'};
  function openAction(kind:ActionForm['kind'],value='',lineId?:string){
-  if(!selected||actionFormRef.current||returnForm||editingRef.current||selectedIdRef.current!==selected.id||!formEditable())return;
+  if(!selected||actionFormRef.current||returnFormRef.current||editingRef.current||selectedIdRef.current!==selected.id||!formEditable())return;
   const needsStock=kind==='confirm_materials'||!!selected.materialPlan&&['manufacture_line','fulfill_line','cancel_line','cancel_all'].includes(kind);
   if(needsStock&&(!stock||stockRef.current!==stock)){setError('Складские данные изменились. Обновите заказ.');return;}
   const prepayment=kind==='confirm_materials'||kind==='confirm_prepayment'?quotePrepayment(selected):null;
   setActionForm({kind,value,lineId,intent:captureOrderIntent(selected),...(kind==='receive'||kind==='refund'?{payment:emptyPaymentDetails()}:{}),...(needsStock?{materialSnapshot:stock!,entries:{}}:{}),...(prepayment?{prepayment,prepaymentDue:''}:{})});setError('');setSuccess('');
  }
  function confirmSelected(){
-  if(!selected||actionFormRef.current||returnForm||editingRef.current||selectedIdRef.current!==selected.id||!formEditable())return;
+  if(!selected||actionFormRef.current||returnFormRef.current||editingRef.current||selectedIdRef.current!==selected.id||!formEditable())return;
   if(stock?.materialProposal)openAction('confirm_materials');else if(!stockLoading){if(selectedPrepayment)openAction('confirm_prepayment');else void runCommand(commandFor(selected,{type:'confirm'}));}
  }
  function productionRows(form:ActionForm){
@@ -550,7 +560,7 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
  if(!listCurrent)return <><div className="heading"><h1>Заказы</h1></div>{activeScope.current===scope&&!loading&&loadError?<div className="notice error" role="alert">{loadError}<button className="btn secondary" onClick={()=>void refresh()}>Повторить загрузку</button></div>:<p role="status">Загружаем заказы…</p>}</>;
  const affectedPositions=editing?.form.lines.flatMap((line,index)=>sourceConflictLines.includes(line.id)?[`${index+1}: ${line.catalogSnapshot?.name??line.label}`]:[])??[];
  const sourceConflictCaption=sourceConflict?.sourceKind==='client'?`Клиент: ${editing?.form.clientSnapshot?.name??'выбранная запись'}`:affectedPositions.length?`Позиции: ${affectedPositions.join(', ')}`:'';
- const alerts=<>{error&&<div className="notice error" role="alert">{error}</div>}{success&&<div className="notice" role="status">{success}</div>}{sourceConflict&&<div className="notice"><strong>Источник требует проверки</strong>{sourceConflictCaption&&<p>{sourceConflictCaption}</p>}<p>Обновление списка не меняет выбранный снимок и согласованную цену. Выберите источник заново или явно отвяжите его.</p><button type="button" className="btn secondary" disabled={parentBusy||busy||choices.loading} onClick={()=>void refreshSources()}>Обновить справочники</button></div>}{failedCommand&&<section className="card"><h2>Проверьте сохранение</h2><p className="muted">Не отправляйте новую операцию, пока не проверена предыдущая.</p><div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void runCommand(failedCommand,true)}>Повторить ту же операцию</button>{!demo&&<button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void reviewFailed()}>Сверить с базой</button>}</div></section>}{failedCreate&&<section className="card"><h2>{failedCreate.received!==undefined?'Проверьте сохранение быстрой продажи':'Проверьте создание заказа'}</h2><p className="muted">Результат не подтверждён. Повтор с теми же данными не создаст второй заказ.</p><button type="button" className="btn secondary" disabled={parentBusy||busy} onClick={()=>void executeCreate(failedCreate,true)}>Повторить ту же операцию</button></section>}{failedReturn&&busy&&<p role="status">Проверяем или сохраняем физический возврат…</p>}{failedReturn&&!busy&&<section className="card"><h2>Проверьте физический возврат</h2><p>Результат записи склада не подтверждён. Не создавайте другой возврат до проверки.</p><div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void runPhysicalReturn(failedReturn)}>Повторить тот же физический возврат</button><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void reviewPhysicalReturn()}>Сверить возврат с базой</button></div></section>}</>;
+ const alerts=<>{error&&<div className="notice error" role="alert">{error}</div>}{success&&<div className="notice" role="status">{success}</div>}{sourceConflict&&<div className="notice"><strong>Источник требует проверки</strong>{sourceConflictCaption&&<p>{sourceConflictCaption}</p>}<p>Обновление списка не меняет выбранный снимок и согласованную цену. Выберите источник заново или явно отвяжите его.</p><button type="button" className="btn secondary" disabled={parentBusy||busy||choices.loading} onClick={()=>void refreshSources()}>Обновить справочники</button></div>}{failedCommand&&<section className="card"><h2>Проверьте сохранение</h2><p className="muted">Не отправляйте новую операцию, пока не проверена предыдущая.</p><div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void runCommand(failedCommand,true)}>Повторить ту же операцию</button>{!demo&&<button className="btn secondary" disabled={parentBusy||busy} onClick={()=>void reviewFailed()}>Сверить с базой</button>}</div></section>}{failedCreate&&<section className="card"><h2>{failedCreate.received!==undefined?'Проверьте сохранение быстрой продажи':'Проверьте создание заказа'}</h2><p className="muted">Результат не подтверждён. Повтор с теми же данными не создаст второй заказ.</p><button type="button" className="btn secondary" disabled={parentBusy||busy} onClick={()=>void executeCreate(failedCreate,true)}>Повторить ту же операцию</button></section>}{failedReturn&&busy&&<p role="status">Проверяем или сохраняем физический возврат…</p>}{failedReturn&&!busy&&<section className="card"><h2>Проверьте физический возврат</h2><p>Результат записи склада не подтверждён. Не создавайте другой возврат до проверки.</p><div className="actions"><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>{if(returnPending.current===failedReturn)void runPhysicalReturn(failedReturn);}}>Повторить тот же физический возврат</button><button className="btn secondary" disabled={parentBusy||busy} onClick={()=>{if(returnPending.current===failedReturn)void reviewPhysicalReturn();}}>Сверить возврат с базой</button></div></section>}</>;
  const locked=parentBusy||busy||!!failedCommand||!!failedCreate||!!failedReturn;
 
  if(workflowEditor){
@@ -635,7 +645,7 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
  }
  if(selected){
   const s=orderSummary(selected);
-  return <><div className="heading"><div><p className="eyebrow">{STATUS_LABEL[selected.status]}{selected.archived?' · Архив':''}</p><h1>{selected.title}</h1><p className="muted">{selected.dueDate?'Срок: '+selected.dueDate:'Срок не установлен'}</p>{selected.clientId!==null&&<p className="muted">Клиент: {clientCaption(selected)}</p>}</div><button className="btn secondary" disabled={locked} onClick={()=>{if(!formEditable()||editingRef.current||selectedIdRef.current!==selected.id)return;if((actionFormRef.current||returnForm)&&!window.confirm('Отменить заполненное действие?'))return;invalidateStock();setSelectedId(null);setActionForm(null);setReturnForm(null);}}>К списку</button></div>{alerts}
+  return <><div className="heading"><div><p className="eyebrow">{STATUS_LABEL[selected.status]}{selected.archived?' · Архив':''}</p><h1>{selected.title}</h1><p className="muted">{selected.dueDate?'Срок: '+selected.dueDate:'Срок не установлен'}</p>{selected.clientId!==null&&<p className="muted">Клиент: {clientCaption(selected)}</p>}</div><button className="btn secondary" disabled={locked} onClick={()=>{if(!formEditable()||editingRef.current||selectedIdRef.current!==selected.id||returnFormRef.current!==returnForm||actionFormRef.current!==actionForm)return;if((actionFormRef.current||returnFormRef.current)&&!window.confirm('Отменить заполненное действие?'))return;invalidateStock();setSelectedId(null);setActionForm(null);setReturnForm(null);}}>К списку</button></div>{alerts}
   <section className="card"><h2>Расчёты</h2><div className="order-metrics"><div><span>{selected.confirmed?'Стоимость':'Предварительная стоимость'}</span><strong>{displayAmount(s.total)}</strong></div>{selected.confirmed&&<><div><span>Получено</span><strong>{formatMoney(s.received)}</strong></div><div><span>Возвращено</span><strong>{formatMoney(s.refunded)}</strong></div><div><span>Осталось получить</span><strong>{s.remainingDue===null?'Неизвестно':formatMoney(s.remainingDue)}</strong></div>{s.refundDue!==null&&s.refundDue>0&&<div className="refund"><span>Нужно вернуть</span><strong>{formatMoney(s.refundDue)}</strong></div>}<div><span>Прибыль по выполненному</span><strong>{!selected.lines.some(l=>l.fulfilledMilli>0)?'Нет выполнения':s.recognizedProfit===null?'Неизвестна':formatMoney(s.recognizedProfit)}</strong></div></>}</div>
   {selectedPrepayment&&<div className="notice"><strong>{selected.confirmed?'Согласованная предоплата':'Предоплата по сохранённым условиям'}: {selectedPrepayment.amount===null?'Не определена: уточните цену':formatMoney(selectedPrepayment.amount)}</strong>
    <p className="muted">{selected.confirmed?'Условие на момент подтверждения. Не пересчитывается задним числом.':'Условия на момент выбора клиента и позиций. Чтобы обновить их, перевыберите карточки в черновике.'} Это не запись об оплате.</p>
@@ -672,14 +682,14 @@ export function OrdersPanel({store,businessId,businessName,documentTemplate,work
    <div className="actions"><button className="btn" type="submit" disabled={locked||staleMaterial||stalePrepayment||actionForm.intent.expectedRevision!==selected.revision||!!actionForm.materialSnapshot?.materialProposal?.groups.some(g=>g.suggestedMilli===null)}>{busy?'Сохраняем…':actionForm.kind==='confirm_materials'?'Подтвердить норму и заказ':actionForm.kind==='confirm_prepayment'?'Подтвердить условия и заказ':actionForm.kind==='manufacture_line'||production.length>0?'Подтвердить фактический расход':actionForm.kind==='receive'?'Подтвердить запись оплаты':actionForm.kind==='refund'?'Подтвердить возврат денег':actionForm.kind==='cancel_all'||actionForm.kind==='cancel_line'?'Подтвердить отмену':actionForm.kind==='fulfill_line'?'Подтвердить выполнение':'Сохранить цену'}</button><button className="btn secondary" type="button" disabled={locked} onClick={()=>cancelAction(actionForm)}>Отмена</button></div>
   </form></section>}
   {returnForm&&<section className="card order-action" ref={actionRef}><h2 tabIndex={-1}>Физический возврат товара</h2><p><strong>{selected.lines.find(l=>l.id===returnForm.intent.command.lineId)?.label}</strong> · Можно вернуть до {stockQty(returnForm.intent.maxMilli,returnForm.intent.command.unit)}.</p><p className="muted">Отметьте только фактически принятый обратно товар. Запись увеличит складской остаток, но не изменит оплату, задолженность или статус заказа.</p>
-  {!stockLoading&&!stockReturnCurrent(returnForm.intent,stock)&&<div className="notice error" role="alert">Заказ или склад изменился. Откройте возврат заново.</div>}
-  <form className="form" onSubmit={submitPhysicalReturn}><label>Количество возврата, {UNITS[returnForm.intent.command.unit]}<input inputMode="decimal" required disabled={locked} value={returnForm.value} onChange={e=>{if(formEditable())setReturnForm({...returnForm,value:e.target.value});}}/></label><div className="actions"><button className="btn" type="submit" disabled={locked||stockLoading||!stockReturnCurrent(returnForm.intent,stock)}>Подтвердить физический возврат</button><button className="btn secondary" type="button" disabled={locked} onClick={()=>{if(formEditable())setReturnForm(null);}}>Отмена</button></div></form></section>}
+  {!stockLoading&&!stockReturnCurrent(returnForm.intent,stock)&&<div className="notice error" role="alert">Заказ или склад изменился. {returnForm.lots?'Введённые партии сохранены; проверьте актуальные данные.':'Откройте возврат заново.'}{returnForm.lots&&stock&&<button type="button" disabled={locked||stockLoading} onClick={()=>rebasePhysicalReturn(returnForm)}>Обновить исходные данные партий</button>}</div>}
+  <form className="form" onSubmit={submitPhysicalReturn}>{returnForm.lots?<>{renderLotFields(returnForm.lots,next=>{if(formEditable()&&returnFormRef.current===returnForm)setReturnForm({...returnForm,lots:next});},locked,false)}</>:<label>Количество возврата, {UNITS[returnForm.intent.command.unit]}<input inputMode="decimal" required disabled={locked} value={returnForm.value} onChange={e=>{if(formEditable()&&returnFormRef.current===returnForm)setReturnForm({...returnForm,value:e.target.value});}}/></label>}<div className="actions"><button className="btn" type="submit" disabled={locked||stockLoading||!stockReturnCurrent(returnForm.intent,stock)}>Подтвердить физический возврат</button><button className="btn secondary" type="button" disabled={locked} onClick={()=>{if(formEditable()&&returnFormRef.current===returnForm)setReturnForm(null);}}>Отмена</button></div></form></section>}
   <OrderDocuments key={selected.id} order={selected} context={{businessId,businessName,demo,template:documentTemplate}} store={store} disabled={locked||!!actionForm||!!returnForm||!!loadError||loading} isParentBusy={isParentBusy} onObserved={upsert} onWorkspaceChanged={onWorkspaceChanged}/>
   {selected.notes&&<section className="card"><h2>Комментарий</h2><p>{selected.notes}</p></section>}
   {stock?.componentDemand?.hasRecipes&&demandView(stock.componentDemand,selected.id+'@'+selected.revision,expandedDemand,key=>{if(scopeCurrent())setExpandedDemand(expandedDemand===key?null:key);})}
   {stock?.view.materials&&<section className="card"><h2>Резерв материалов</h2><p className="muted">Общая потребность заказа; расход отражает только подтверждённое изготовление.</p>{stock.view.materials.map(({catalogId,name,unit,reservation:r})=><div key={catalogId} className="order-line-view"><strong>{name}</strong><p>Подтверждённая норма: {stockQty(r.plannedMilli,unit)} · В резерве: {stockQty(r.reservedMilli,unit)} · Нехватка: {stockQty(r.shortMilli,unit)}</p><p>Фактический расход: {stockQty(r.consumedMilli,unit)} · Закрыто нормы: {stockQty(r.closedMilli,unit)} · Отменено нормы: {stockQty(r.cancelledMilli,unit)}</p></div>)}{!stock.view.materials.length&&<p>Нет отслеживаемых материалов для этого заказа.</p>}</section>}
   <section className="card"><h2>Позиции заказа</h2>
-   {demo?<p className="muted">Складской учёт в демо не применяется.</p>:stockLoading?<p role="status">Проверяем склад и сохранённые источники расчётов…</p>:!stock?<div className="notice" role="status">Складские данные не подтверждены. Источники расчётов также не проверены. {stockError}<button className="btn secondary" disabled={locked} onClick={()=>void refresh()}>Обновить заказ и склад</button></div>:stock.view.state==='legacy'?<p className="muted">Историческое подтверждение: складская связь неизвестна. Резерв не рассчитан.</p>:stock.view.state==='draft'?<><p className="muted">Предварительный расчёт склада; фактический резерв определяется при подтверждении.</p>{stock.componentDemand?.hasRecipes&&<p className="muted">Прямые позиции ниже рассчитаны отдельно; окончательный резерв распределится из общего остатка вместе с материалами.</p>}{!stock.componentDemand?.hasRecipes&&stock.componentDemand?.unresolved.some(row=>row.reason==='manual_order')&&<p className="muted">Для ручных позиций нормы материалов не определены.</p>}{stock.preview.some(l=>(l.shortMilli??0)>0)&&<p className="notice">Есть нехватка. Подтверждение возможно; недостающее количество останется нехваткой.</p>}</>:null}
+   {stock?.expiryDay&&<p className="muted">Сроки годности проверены на {stock.expiryDay}. Для резерва и выдачи учитываются только годные партии; расходуются сначала партии с ближайшим сроком.</p>}{demo?<p className="muted">Складской учёт в демо не применяется.</p>:stockLoading?<p role="status">Проверяем склад и сохранённые источники расчётов…</p>:!stock?<div className="notice" role="status">Складские данные не подтверждены. Источники расчётов также не проверены. {stockError}<button className="btn secondary" disabled={locked} onClick={()=>void refresh()}>Обновить заказ и склад</button></div>:stock.view.state==='legacy'?<p className="muted">Историческое подтверждение: складская связь неизвестна. Резерв не рассчитан.</p>:stock.view.state==='draft'?<><p className="muted">Предварительный расчёт склада; фактический резерв определяется при подтверждении.</p>{stock.componentDemand?.hasRecipes&&<p className="muted">Прямые позиции ниже рассчитаны отдельно; окончательный резерв распределится из общего остатка вместе с материалами.</p>}{!stock.componentDemand?.hasRecipes&&stock.componentDemand?.unresolved.some(row=>row.reason==='manual_order')&&<p className="muted">Для ручных позиций нормы материалов не определены.</p>}{stock.preview.some(l=>(l.shortMilli??0)>0)&&<p className="notice">Есть нехватка. Подтверждение возможно; недостающее количество останется нехваткой.</p>}</>:null}
    {selected.lines.map(l=>{
    const remaining=l.quantityMilli-l.fulfilledMilli-l.cancelledMilli;
    const preview=stock?.view.state==='draft'?stock.preview.find(row=>row.lineId===l.id):undefined;

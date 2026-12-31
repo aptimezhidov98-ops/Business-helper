@@ -1,3 +1,4 @@
+import {stockCivilDay} from '../../../packages/domain/src/stock-lots.ts';
 import {CASH_REPORT_FLAVOR,financeCashFromRows,type FinanceCashRow,type CashPeriod} from './finance-cash.ts';
 import {documentTemplate,type DocumentTemplate} from '../../../packages/domain/src/document-template.ts';
 import type {Workspace} from '../../../packages/domain/src/workspace.ts';
@@ -16,7 +17,7 @@ type EstimateInput={estimate:EstimateSnapshot;businessName:string;template?:Docu
 export type PlanningDocument={kind:'estimate';document:EstimateInput}|{kind:'finance';document:FinanceDocument}|{kind:'purchase';document:PurchaseDocument};
 type EstimateReference={businessName:string;title:string;operationId:string};
 type FinancePayload={businessName:string;title:string;draftCount:number;rows:readonly FinanceRow[]}&({reportFlavor?:never;period?:never;cashRows?:never}|{reportFlavor:typeof CASH_REPORT_FLAVOR;period:CashPeriod;cashRows:readonly FinanceCashRow[]});
-type PurchasePayload={businessName:string;title:string;trackedCount:number;untrackedCount:number;rows:readonly PurchaseRow[]};
+type PurchasePayload={businessName:string;title:string;trackedCount:number;untrackedCount:number;rows:readonly PurchaseRow[];asOfDay?:string};
 export type SavedPlanningRecord=SavedBase<'estimate',EstimateReference>|SavedBase<'finance',FinancePayload>|SavedBase<'purchase',PurchasePayload>;
 export type SavedEstimateDocument=EstimateInput&{title:string;text:string;branding?:ReturnType<typeof buildEstimateDocument>['branding'];history:DocumentHistory};
 export type SavedPlanningView={record:SavedPlanningRecord;document:SavedEstimateDocument|FinanceDocument|PurchaseDocument};
@@ -43,7 +44,7 @@ function validFinanceRow(raw:unknown):raw is FinanceRow{
  return s.remainingDue===(s.total===null?null:Math.max(s.total-net,0))&&s.refundDue===(s.total===null?null:Math.max(net-s.total,0))&&s.recognizedProfit===(s.recognizedRevenue===null||s.recognizedCost===null?null:s.recognizedRevenue-s.recognizedCost);
 }
 function validPurchaseRow(raw:unknown):raw is PurchaseRow{
- if(!exact(raw,purchaseKeys)||!validId(raw.catalogId)||!label(raw.name)||typeof raw.active!=='boolean'||typeof raw.unit!=='string'||!['piece','kg','g','liter','meter'].includes(raw.unit)||!Object.hasOwn(UNITS,raw.unit)||!nonnegative(raw.catalogRevision)||!nonnegative(raw.ledgerRevision)||!nonnegative(raw.outstandingMilli)||raw.outstandingMilli===0||!nonnegative(raw.reservedMilli)||!nonnegative(raw.shortMilli)||!maybeAmount(raw.unitCost))return false;
+ const dated=typeof raw==='object'&&raw!==null&&Object.hasOwn(raw,'expiryDay');if(dated)stockCivilDay((raw as {expiryDay:unknown}).expiryDay);if(!exact(raw,dated?[...purchaseKeys,'expiryDay']:purchaseKeys)||!validId(raw.catalogId)||!label(raw.name)||typeof raw.active!=='boolean'||typeof raw.unit!=='string'||!['piece','kg','g','liter','meter'].includes(raw.unit)||!Object.hasOwn(UNITS,raw.unit)||!nonnegative(raw.catalogRevision)||!nonnegative(raw.ledgerRevision)||!nonnegative(raw.outstandingMilli)||raw.outstandingMilli===0||!nonnegative(raw.reservedMilli)||!nonnegative(raw.shortMilli)||!maybeAmount(raw.unitCost))return false;
  // The stock domain only admits whole pieces, including reservations.
  if(raw.unit==='piece'&&(raw.outstandingMilli%1000!==0||raw.reservedMilli%1000!==0||raw.shortMilli%1000!==0))return false;
  return raw.outstandingMilli===sumIntegers([raw.reservedMilli,raw.shortMilli])&&raw.needCost===purchaseCost(raw.unitCost,raw.outstandingMilli)&&raw.purchaseCost===purchaseCost(raw.unitCost,raw.shortMilli);
@@ -60,7 +61,7 @@ export function createPlanningRecord(input:PlanningDocument,id:string,version:nu
  switch(input.kind){
   case 'estimate':{if(!validId(estimateOperationId))throw invalid();return {...base,kind:input.kind,payload:{businessName:input.document.businessName,title:buildEstimateDocument(input.document.estimate,input.document.businessName,input.document.template).title,operationId:estimateOperationId}};}
   case 'finance':{const d=input.document,common={businessName:d.businessName,title:d.title,draftCount:d.report.draftCount,rows:d.report.rows};const payload:FinancePayload=d.reportFlavor===CASH_REPORT_FLAVOR?{...common,reportFlavor:CASH_REPORT_FLAVOR,period:d.cash.period,cashRows:d.cash.rows}:common;return {...base,kind:input.kind,payload};}
-  case 'purchase':return {...base,kind:input.kind,payload:{businessName:input.document.businessName,title:input.document.title,trackedCount:input.document.trackedCount,untrackedCount:input.document.untrackedCount,rows:input.document.rows}};
+  case 'purchase':return {...base,kind:input.kind,payload:{businessName:input.document.businessName,title:input.document.title,trackedCount:input.document.trackedCount,untrackedCount:input.document.untrackedCount,rows:input.document.rows,...(input.document.asOfDay?{asOfDay:input.document.asOfDay}:{})}};
  }
 }
 /** Frozen aggregate rows are validated structurally and arithmetically,
@@ -84,8 +85,8 @@ export function planningOriginal(row:SavedPlanningRecord,workspace:Workspace,ver
   }
   case 'purchase':{
    const p=row.payload;
-   if(row.sourceId!=='purchase'||!exact(p,['businessName','title','trackedCount','untrackedCount','rows'])||!nonnegative(p.trackedCount)||!nonnegative(p.untrackedCount)||p.trackedCount+p.untrackedCount>maxRows||!Array.isArray(p.rows)||p.rows.length>p.trackedCount||!p.rows.every(validPurchaseRow)||new Set(p.rows.map(r=>r.catalogId)).size!==p.rows.length)throw invalid();
-   const document=purchaseDocumentRows(row.businessId,p.businessName,row.sourceRevision,p.rows,p.trackedCount,p.untrackedCount,template,history);if(document.title!==p.title)throw invalid();return {kind:'purchase',document};
+   if(row.sourceId!=='purchase'||!exact(p,['businessName','title','trackedCount','untrackedCount','rows',...(Object.hasOwn(p,'asOfDay')?['asOfDay']:[])])||!nonnegative(p.trackedCount)||!nonnegative(p.untrackedCount)||p.trackedCount+p.untrackedCount>maxRows||!Array.isArray(p.rows)||p.rows.length>p.trackedCount||!p.rows.every(validPurchaseRow)||new Set(p.rows.map(r=>r.catalogId)).size!==p.rows.length)throw invalid();
+   const document=purchaseDocumentRows(row.businessId,p.businessName,row.sourceRevision,p.rows,p.trackedCount,p.untrackedCount,template,history);if(document.title!==p.title||document.asOfDay!==p.asOfDay)throw invalid();return {kind:'purchase',document};
   }
  }
 }

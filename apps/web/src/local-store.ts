@@ -17,8 +17,8 @@ import { createOrderStores,makeOrderStore,type LocalOrderStore } from './order-s
 import { createDirectoryStores,makeDirectoryStore,type LocalDirectoryStore } from './directory-store.ts';
 import {createStockStore,type LocalStockStore} from './stock-store.ts';
 import {createCostingStore,type LocalCostingStore} from './costing-store.ts';
-import {makeFullBackupStore,validateBackup,hasStockOrderMetadata,readRestoreGeneration,RESTORE_GENERATION_KEY,RestoreGenerationError,type TransactionGuard,type TransactionRead,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type FullBackupV4,type SettingsBackup,type BackupPreview} from './local-backup.ts';
-export {validateBackup,RestoreGenerationError,QuickSaleRejectedError,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type FullBackupV4,type SettingsBackup,type BackupPreview} from './local-backup.ts';
+import {makeFullBackupStore,localStockCivilDay,validateBackup,hasStockOrderMetadata,readRestoreGeneration,RESTORE_GENERATION_KEY,RestoreGenerationError,type TransactionGuard,type TransactionRead,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type FullBackupV4,type FullBackupV5,type SettingsBackup,type BackupPreview} from './local-backup.ts';
+export {validateBackup,RestoreGenerationError,QuickSaleRejectedError,type LocalBackup,type FullBackup,type FullBackupV2,type FullBackupV3,type FullBackupV4,type FullBackupV5,type SettingsBackup,type BackupPreview} from './local-backup.ts';
 
 export type StateRecord = { readonly revision: number; readonly state: WorkspaceState };
 export type SetupDraft = { readonly name: string; readonly profile: ProfileId };
@@ -45,7 +45,7 @@ const KEY = 'current';
 const DRAFT_KEY = 'setup_draft';
 const journalKey = (revision: number) => 'journal:' + String(revision).padStart(16,'0');
 // Material confirmations retire v7 writers. No rows or stores are rewritten.
-const DB_VERSION = 19; // Purchase plan versions; additive store, retire old writers.
+const DB_VERSION = 20; // Purchase plan versions; additive store, retire old writers.
 const initialRecord = (): StateRecord => ({ revision: 0, state: initialState() });
 function validateRecord(value: unknown): StateRecord {
   if (typeof value !== 'object' || value === null || !('revision' in value) || !('state' in value) ||
@@ -105,13 +105,14 @@ export interface LocalStore extends LocalOrderStore,LocalDirectoryStore,LocalSto
   exportBackup(version:2): Promise<FullBackupV2>;
   exportBackup(version:3): Promise<FullBackupV3>;
   exportBackup(version:4): Promise<FullBackupV4>;
+  exportBackup(version:5): Promise<FullBackupV5>;
   exportBackup(version:'full'): Promise<FullBackup>;
   previewBackup(input:unknown):Promise<BackupPreview>;
   restoreBackup(input: unknown, expectedRevision: number|BackupPreview): Promise<StateRecord>;
   readRestoreReserve():Promise<FullBackup|null>;
   close(): void;
 }
-export function openLocalStore(factory: IDBFactory = indexedDB, name = 'business-helper-local'): Promise<LocalStore> {
+export function openLocalStore(factory: IDBFactory = indexedDB, name = 'business-helper-local',today:()=>string=localStockCivilDay): Promise<LocalStore> {
   return new Promise((resolve, reject) => {
     const request = factory.open(name, DB_VERSION);
     let refused = false;
@@ -153,12 +154,12 @@ export function openLocalStore(factory: IDBFactory = indexedDB, name = 'business
       let generation=0,failure:unknown,invalidated=false;
       db.onversionchange=()=>{invalidated=true;db.close();};
       get.onsuccess=()=>{try{generation=readRestoreGeneration(get.result);}catch(error){failure=error;try{tx.abort();}catch{}}};
-      tx.oncomplete=()=>{if(invalidated){db.close();reject(new Error('Локальная база обновлена. Откройте приложение снова.'));}else resolve(makeStore(db,generation));};
+      tx.oncomplete=()=>{if(invalidated){db.close();reject(new Error('Локальная база обновлена. Откройте приложение снова.'));}else resolve(makeStore(db,generation,today));};
       tx.onabort=()=>{db.close();reject(failure??tx.error??new Error('Не удалось подтвердить локальную базу.'));};
     };
   });
 }
-function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
+function makeStore(db: IDBDatabase,initialGeneration:number,today:()=>string): LocalStore {
   let closed = false,generation=initialGeneration;
   const guard:TransactionGuard=(tx,read,start)=>{
     const expectedGeneration=generation;
@@ -267,16 +268,18 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
     return state.state.workspace;
   };
   const readWorkspaceId=(raw:unknown)=>readWorkspace(raw).id;
-  const fullBackup=makeFullBackupStore(db,()=>closed,()=>generation,value=>{generation=value;});
+  const fullBackup=makeFullBackupStore(db,()=>closed,()=>generation,value=>{generation=value;},today);
   const orderStore=makeOrderStore(db,raw=>{const record=raw===undefined?initialRecord():validateRecord(raw),workspace=record.state.workspace;if(!workspace)throw new Error('Сначала создайте бизнес.');return {businessId:workspace.id,businessName:workspace.name,workspaceRevision:record.revision,workflow:orderWorkflow(workspace),...(workspace.documentTemplates?{documentTemplate:documentTemplate(workspace)}:{})};},()=>closed,guard,fullBackup.stockOrderAccess);
   const directoryStore=makeDirectoryStore(db,readWorkspaceId,()=>closed,guard,()=>generation,fullBackup.replacementAccess);
   function exportBackup():Promise<SettingsBackup>;
   function exportBackup(version:2):Promise<FullBackupV2>;
   function exportBackup(version:3):Promise<FullBackupV3>;
   function exportBackup(version:4):Promise<FullBackupV4>;
+  function exportBackup(version:5):Promise<FullBackupV5>;
   function exportBackup(version:'full'):Promise<FullBackup>;
-  async function exportBackup(version?:2|3|4|'full'):Promise<LocalBackup>{
+  async function exportBackup(version?:2|3|4|5|'full'):Promise<LocalBackup>{
     if(version==='full')return fullBackup.exportFullBackup();
+    if(version===5){const value=await fullBackup.exportFullBackup();if(value.formatVersion!==5)throw new Error('Нет учёта сроков годности.');return value;}
     if(version===4){
       const value=await fullBackup.exportFullBackup();
       if(value.formatVersion!==4)throw new Error('Нет сохранённых версий расчётов. Доступна полная копия формата '+value.formatVersion+'.');
@@ -284,14 +287,14 @@ function makeStore(db: IDBDatabase,initialGeneration:number): LocalStore {
     }
     if(version===3){
       const value=await fullBackup.exportFullBackup();
-      if(value.formatVersion===4)throw new Error('Сохранённые расчёты или приёмку закупок можно сохранить только в полной копии формата 4.');
+      if(value.formatVersion===4||value.formatVersion===5)throw new Error('Сохранённые расчёты или приёмку закупок можно сохранить только в полной копии формата 4.');
       if(value.formatVersion!==3)throw new Error('Копия формата 3 превышает локальный предел размера. Доступна полная копия формата 2 без склада.');
       return value;
     }
     if(version===2){
       const value=await fullBackup.exportFullBackup();
       if(value.formatVersion===2)return value;
-      if(value.formatVersion===4)throw new Error('Сохранённые расчёты или приёмку закупок можно сохранить только в полной копии формата 4.');
+      if(value.formatVersion===4||value.formatVersion===5)throw new Error('Сохранённые расчёты или приёмку закупок можно сохранить только в полной копии формата 4.');
       const {stockLedgers,...legacy}=value;
       if(stockLedgers.length||hasStockOrderMetadata(value.orders))throw new Error('Склад и подтверждённые складские связи можно сохранить только в полной копии формата 3.');
       return {...legacy,formatVersion:2};

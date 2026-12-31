@@ -1,3 +1,4 @@
+import {applyLotEvidence,eligibleStockLots,eligibleStockLotsAtDays,lotSummary,normalizeExpiryEnable,normalizeLotEvidence,selectFefo,startLots,stockCivilDay,type StockLot,type StockLotEvidence,type StockExpiryEnable,type StockExpirySummary,type LotProjection} from './stock-lots.ts';
 import {nonNegativeInteger,positiveInteger,sumIntegers} from './money.ts';
 import type {CatalogItem,CatalogLineSnapshot} from './catalog.ts';
 import type {Unit} from './orders.ts';
@@ -33,6 +34,10 @@ export type StockActionV2=StockAction
 export type StockCommandV2=StockScope & {readonly opId:string;readonly expectedRevision:number;readonly action:StockActionV2};
 export type StockEventV2=Omit<StockEvent,'action'> & {readonly action:StockActionV2};
 export type StockLedgerV2={readonly scope:StockScope;readonly events:readonly StockEventV2[]};
+export type StockActionV3=StockActionV2|StockExpiryEnable;
+export type StockCommandV3=Omit<StockCommandV2,'action'>&{readonly action:StockActionV3;readonly lot?:StockLotEvidence};
+export type StockEventV3=Omit<StockEventV2,'action'>&{readonly action:StockActionV3;readonly lot?:StockLotEvidence};
+export type StockLedgerV3={readonly scope:StockScope;readonly events:readonly StockEventV3[]};
 
 export type StockReservation={
  readonly orderId:string;readonly lineId:string;readonly catalogVersion:number;readonly confirmSequence:number;
@@ -49,6 +54,7 @@ export type MaterialReservation={
  readonly outstandingMilli:number;readonly reservedMilli:number;readonly shortMilli:number;
 };
 export type StockSummaryV2=Omit<StockSummary,'reservations'> & {readonly reservations:readonly (StockReservation|MaterialReservation)[]};
+export type StockSummaryV3=StockSummaryV2&{readonly expiry?:StockExpirySummary};
 const PHYSICAL_UNITS:readonly StockUnit[]=['piece','kg','g','liter','meter'];
 function id(value:unknown):string{
  if(typeof value!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(value))throw new Error('Некорректный идентификатор склада.');
@@ -171,11 +177,11 @@ type DirectDemand=DemandIdentity & {orderedMilli:number;fulfilledMilli:number;ca
 type MaterialDemand=DemandIdentity & {kind:'material';plannedMilli:number;closedMilli:number;consumedMilli:number;cancelledMilli:number};
 type Demand=DirectDemand|MaterialDemand;
 const material=(line:Demand):line is MaterialDemand=>'kind'in line;
-type Projection={opened:boolean;physical:number;outstanding:number;lines:Map<string,Demand>;orders:Set<string>;operations:Map<string,string>};
+type Projection={opened:boolean;physical:number;eligible?:number;outstanding:number;lines:Map<string,Demand>;orders:Set<string>;operations:Map<string,string>};
 const lineKey=(orderId:string,lineId:string)=>orderId+':'+lineId;
 const need=(line:Demand)=>material(line)?line.plannedMilli-line.closedMilli-line.cancelledMilli:line.orderedMilli-line.fulfilledMilli-line.cancelledMilli;
 function allocated(state:Projection,target:Demand):number{
- let available=state.physical;
+ let available=state.eligible??state.physical;
  // Insertion order is immutable confirm sequence, then stable line ID.
  for(const line of state.lines.values()){
   const reserved=Math.min(available,need(line));
@@ -191,9 +197,9 @@ function allocated(state:Projection,target:Demand):number{
 // No other reservation may lose even part of its pre-operation allocation.
 function settleMaterial(state:Projection,line:MaterialDemand,planned:number,actual:number):void{
  if(planned>need(line))throw new Error('Закрываемая норма больше остатка материала.');
- if(actual>state.physical)throw new Error('Расход больше физического остатка.');
+ if(actual>(state.eligible??state.physical))throw new Error('Расход больше физического остатка.');
  const consumed=sumIntegers([line.consumedMilli,actual]),physical=state.physical-actual;
- let beforeLeft=state.physical,afterLeft=physical;
+ let beforeLeft=state.eligible??state.physical,afterLeft=beforeLeft-actual;
  for(const other of state.lines.values()){
   const previous=Math.min(beforeLeft,need(other)),next=Math.min(afterLeft,need(other)-(other===line?planned:0));
   if(other!==line&&next<previous)throw new Error('Расход затронет существующий резерв другой позиции.');
@@ -303,20 +309,22 @@ export function applyStockCommandV2(ledger:StockLedgerV2,command:StockCommandV2)
 function summary(ledger:StockLedger,allowV2:false):StockSummary;
 function summary(ledger:StockLedgerV2,allowV2:true):StockSummaryV2;
 function summary(ledger:StockLedgerV2,allowV2:boolean):StockSummaryV2{
- const state=replay(ledger,allowV2);if(!state.opened)throw new Error('Начальный остаток ещё не задан.');
- let available=state.physical;
+ return summarize(replay(ledger,allowV2),ledger.events.length);
+}
+function summarize(state:Projection,revision:number):StockSummaryV2{if(!state.opened)throw new Error('Начальный остаток ещё не задан.');
+ let available=state.eligible??state.physical;
  const reservations=[...state.lines.values()].map(line=>{
   const outstandingMilli=need(line),reservedMilli=Math.min(available,outstandingMilli);
   available-=reservedMilli;
   return {...line,outstandingMilli,reservedMilli,shortMilli:outstandingMilli-reservedMilli};
  });
- const reserved=state.physical-available;
- return {revision:ledger.events.length,physicalMilli:state.physical,reservedMilli:reserved,availableMilli:available,
+ const reserved=(state.eligible??state.physical)-available;
+ return {revision,physicalMilli:state.physical,reservedMilli:reserved,availableMilli:available,
   shortMilli:state.outstanding-reserved,outstandingMilli:state.outstanding,reservations};
 }
 
 export function stockSummary(ledger:StockLedger):StockSummary{return summary(ledger,false);}
-export function stockSummaryV2(ledger:StockLedgerV2):StockSummaryV2{return summary(ledger,true);}
+export function stockSummaryV2(ledger:StockLedgerV3):StockSummaryV2{return summary(ledger as StockLedgerV2,true);}
 /** Historical aggregate balances from one validated replay, without storing
  * repeated arrays of reservations or reparsing every event prefix. */
 export function stockPurchaseBalancesAt(ledger:StockLedgerV2,revisions:ReadonlySet<number>):ReadonlyMap<number,Pick<StockSummaryV2,'availableMilli'|'shortMilli'>>{
@@ -326,6 +334,50 @@ export function stockPurchaseBalancesAt(ledger:StockLedgerV2,revisions:ReadonlyS
  if(result.size!==revisions.size)throw Error('Версия склада не подтверждена.');return result;
 }
 
+
+type IssuedLot={lot:StockLot;returnableMilli:number};
+type ProjectionV3={aggregate:Projection;lots:LotProjection|null;issued:Map<string,Map<string,IssuedLot>>;legacyReturnable:Map<string,number>};
+function normalizeV3(scope:StockScope,value:unknown):StockActionV3{return typeof value==='object'&&value!==null&&'type'in value&&value.type==='expiry_enable'?normalizeExpiryEnable(value,scope.unit):normalize(scope,value,true);}
+function fingerprintV3(scope:StockScope,opId:string,action:StockActionV3,lot?:StockLotEvidence):string{return JSON.stringify([scope.businessId,scope.catalogId,scope.unit,opId,action,...(lot?[lot]:[])]);}
+export function stockCommandFingerprintV3(scope:StockScope,command:StockCommandV3):string{const checked=scopeOf(scope);sameScope(checked,command);return fingerprintV3(checked,id(command.opId),normalizeV3(checked,command.action),Object.hasOwn(command,'lot')?normalizeLotEvidence(command.lot,checked.unit):undefined);}
+export function stockLedgerExpiryDay(ledger:StockLedgerV3):string|undefined{const event=ledger.events.at(-1);return event?.action.type==='expiry_enable'?event.action.day:event?.lot?.day;}
+function initializeV3():ProjectionV3{return {aggregate:{opened:false,physical:0,outstanding:0,lines:new Map(),orders:new Set(),operations:new Map()},lots:null,issued:new Map(),legacyReturnable:new Map()};}
+function recordIssue(state:ProjectionV3,action:{orderId:string;lineId:string},e:StockLotEvidence){const key=lineKey(action.orderId,action.lineId),issued=state.issued.get(key)??new Map<string,IssuedLot>();for(const lot of e.lots){const old=issued.get(lot.id);issued.set(lot.id,{lot:{...lot,quantityMilli:0},returnableMilli:sumIntegers([old?.returnableMilli??0,lot.quantityMilli])});}state.issued.set(key,issued);}
+function proveReturn(state:ProjectionV3,action:{orderId:string;lineId:string},e:StockLotEvidence,opId:string){const key=lineKey(action.orderId,action.lineId),issued=state.issued.get(key),legacy=state.legacyReturnable.get(key)??0;let unknown=0;for(const row of e.lots){const old=issued?.get(row.id);if(old){if(old.lot.expiresOn!==row.expiresOn||row.quantityMilli>old.returnableMilli)throw Error('Возврат больше выданного количества партии.');old.returnableMilli-=row.quantityMilli;}else{if(row.expiresOn!==null||row.id!==opId||state.lots?.lots.has(row.id))throw Error('Для старой выдачи без партии допустим только неизвестный срок новой партии операции.');unknown=sumIntegers([unknown,row.quantityMilli]);}}if(unknown>legacy)throw Error('Возврат без партии превышает старую выдачу.');state.legacyReturnable.set(key,legacy-unknown);}
+function reduceV3(state:ProjectionV3,scope:StockScope,action:StockActionV3,sequence:number,opId:string,e?:StockLotEvidence){
+ const {aggregate}=state;if(action.type==='expiry_enable'){if(!aggregate.opened||state.lots||e)throw Error('Учёт сроков можно включить только один раз для открытого склада.');state.lots=startLots(action,aggregate.physical);for(const [key,line] of aggregate.lines)if(!material(line))state.legacyReturnable.set(key,line.fulfilledMilli-line.returnedMilli);aggregate.eligible=eligibleStockLots(state.lots,action.day);return;}
+ if(!state.lots){if(e)throw Error('Сначала включите учёт сроков.');reduce(aggregate,action,sequence);return;}
+ if(!e||action.type==='opening')throw Error('Не указаны партии и дата складского действия.');
+ aggregate.eligible=eligibleStockLots(state.lots,e.day);
+ let kind:StockLotEvidence['kind']='none',qty=0;if(action.type==='intake'||action.type==='purchase_intake'||action.type==='return'){kind='add';qty=action.quantityMilli;}else if(action.type==='adjust'){kind='count';qty=action.physicalMilli;}else if(action.type==='writeoff'||action.type==='fulfill'){kind='take';qty=action.quantityMilli;}else if(action.type==='material_settle'){kind='take';qty=action.actualMilli;}
+ if(action.type==='fulfill'||action.type==='material_settle'){const wanted=normalizeLotEvidence({day:e.day,kind:'take',lots:selectFefo(state.lots,e.day,qty)},scope.unit);if(JSON.stringify(wanted)!==JSON.stringify(e))throw Error('Для выдачи или расхода требуется порядок ближайшего срока годности.');}
+ if(action.type==='return')proveReturn(state,action,e,opId);
+ reduce(aggregate,action,sequence);applyLotEvidence(state.lots,e,kind,qty);if(state.lots.physicalMilli!==aggregate.physical)throw Error('Физический остаток и партии не согласованы.');aggregate.eligible=state.lots.eligibleMilli;if(action.type==='fulfill')recordIssue(state,action,e);
+}
+function replayV3(ledger:StockLedgerV3,observe?:(revision:number,state:ProjectionV3)=>void):ProjectionV3{
+ if(!exact(ledger,['scope','events'])||!Array.isArray(ledger.events)||Object.keys(ledger.events).length!==ledger.events.length)throw Error('Некорректная история склада.');const scope=scopeOf(ledger.scope),state=initializeV3();
+ for(const [index,event] of ledger.events.entries()){const hasLot=Object.hasOwn(event,'lot');if(!exact(event,hasLot?['opId','revision','fingerprint','action','lot']:['opId','revision','fingerprint','action'])||event.revision!==index+1)throw Error('Нарушена последовательность операций склада.');const opId=id(event.opId),action=normalizeV3(scope,event.action),lot=hasLot?normalizeLotEvidence(event.lot,scope.unit):undefined,key=fingerprintV3(scope,opId,action,lot);if(state.aggregate.operations.has(opId)||event.fingerprint!==key)throw Error('История операций склада не согласована.');reduceV3(state,scope,action,event.revision,opId,lot);state.aggregate.operations.set(opId,key);observe?.(event.revision,state);}
+ return state;
+}
+export function applyStockCommandV3(ledger:StockLedgerV3,command:StockCommandV3):StockLedgerV3{
+ const hasLot=Object.hasOwn(command,'lot');if(!exact(command,hasLot?['businessId','catalogId','unit','opId','expectedRevision','action','lot']:['businessId','catalogId','unit','opId','expectedRevision','action']))throw Error('Некорректная команда склада.');
+ const state=replayV3(ledger),scope=scopeOf(ledger.scope);sameScope(scope,command);const opId=id(command.opId),expected=nonNegativeInteger(command.expectedRevision,'Версия склада'),action=normalizeV3(scope,command.action),lot=hasLot?normalizeLotEvidence(command.lot,scope.unit):undefined,key=fingerprintV3(scope,opId,action,lot),previous=state.aggregate.operations.get(opId);
+ if(previous!==undefined){if(previous!==key)throw Error('Идентификатор операции склада уже занят другими данными.');return ledger;}
+ if(expected!==ledger.events.length)throw Error('Версия склада изменилась. Проверьте текущие данные.');const revision=positiveInteger(ledger.events.length+1,'Версия склада');reduceV3(state,scope,action,revision,opId,lot);return {scope,events:[...ledger.events,{opId,revision,fingerprint:key,action,...(lot?{lot}:{})}]};
+}
+export function stockSummaryV3(ledger:StockLedgerV3,asOfDay?:string):StockSummaryV3{if(asOfDay!==undefined)stockCivilDay(asOfDay);const state=replayV3(ledger);if(!state.lots)return summarize(state.aggregate,ledger.events.length);const expiry=lotSummary(state.lots,stockCivilDay(asOfDay));state.aggregate.eligible=expiry.eligibleMilli;return {...summarize(state.aggregate,ledger.events.length),expiry};}
+export function planStockFefo(ledger:StockLedgerV3,day:string,quantityMilli:number):StockLot[]{const state=replayV3(ledger);if(!state.lots)throw Error('Учёт сроков не включён.');return selectFefo(state.lots,day,quantityMilli);}
+export function stockReturnLots(ledger:StockLedgerV3,orderId:string,lineId:string):{lots:StockLot[];legacyMilli:number}|undefined{
+ const state=replayV3(ledger);if(!state.lots)return undefined;const key=lineKey(orderId,lineId);return {lots:[...(state.issued.get(key)?.values()??[])].filter(r=>r.returnableMilli>0).map(r=>({...r.lot,quantityMilli:r.returnableMilli})),legacyMilli:state.legacyReturnable.get(key)??0};
+}
+export type StockBalancePoint={readonly revision:number;readonly day?:string};
+export type StockPlanningFacts=Pick<StockSummaryV3,'availableMilli'|'shortMilli'|'reservedMilli'|'outstandingMilli'>;
+export function stockPlanningFactsAtV3(ledger:StockLedgerV3,points:readonly StockBalancePoint[]):ReadonlyMap<string,StockPlanningFacts>{
+ const grouped=new Map<number,StockBalancePoint[]>(),result=new Map<string,StockPlanningFacts>();for(const p of points){if(!Number.isSafeInteger(p.revision)||p.revision<1||p.revision>ledger.events.length)throw Error('Некорректная версия склада.');const list=grouped.get(p.revision)??[];list.push(p);grouped.set(p.revision,list);}
+ replayV3(ledger,(revision,state)=>{const list=grouped.get(revision);if(!list)return;const {aggregate,lots}=state;if(!aggregate.opened)throw Error('Начальный остаток ещё не задан.');const quantities=lots?eligibleStockLotsAtDays(lots,list.map(p=>stockCivilDay(p.day))):null;for(const p of list){if(!lots&&p.day!==undefined)throw Error('Дата указана для склада без сроков.');const eligible=quantities?quantities.get(p.day!)!:aggregate.physical,reservedMilli=Math.min(eligible,aggregate.outstanding);result.set(JSON.stringify([p.revision,p.day??null]),{availableMilli:eligible-reservedMilli,shortMilli:aggregate.outstanding-reservedMilli,reservedMilli,outstandingMilli:aggregate.outstanding});}});
+ return result;
+}
+export function stockPurchaseBalancesAtV3(ledger:StockLedgerV3,points:readonly StockBalancePoint[]):ReadonlyMap<string,Pick<StockPlanningFacts,'availableMilli'|'shortMilli'>>{return new Map([...stockPlanningFactsAtV3(ledger,points)].map(([key,{availableMilli,shortMilli}])=>[key,{availableMilli,shortMilli}]));}
 
 /** The total is the explicitly agreed, already representable material plan.
  * The caller supplies cumulative output closed by production/unmade
